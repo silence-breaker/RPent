@@ -28,6 +28,7 @@ import contextlib
 import dataclasses
 import json
 import queue
+import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -165,7 +166,9 @@ class ClaudeCodePlanner(Planner):
         ):
 
             def emit(message: Any) -> None:
-                write_jsonl(raw, _message_to_json(message))
+                event = _message_to_json(message)
+                event["planner_elapsed_s"] = time.monotonic() - artifacts.started
+                write_jsonl(raw, event)
                 if rendered := recorder.observe(message):
                     output.write(rendered)
                     output.flush()
@@ -427,6 +430,9 @@ class _Recorder:
     turns: int = 0
     _seen_assistant_ids: set[str] = field(default_factory=set)
     tool_calls: int = 0
+    tool_feedback_images: int = 0
+    tool_feedback_bytes: int = 0
+    compact_events: int = 0
     tool_names: dict[str, str] = field(default_factory=dict)
     usage: dict[str, int] = field(
         default_factory=lambda: {
@@ -450,6 +456,9 @@ class _Recorder:
         return {
             "turns_used": self.turns,
             "tool_calls": self.tool_calls,
+            "tool_feedback_images": self.tool_feedback_images,
+            "tool_feedback_bytes": self.tool_feedback_bytes,
+            "compact_events": self.compact_events,
             "total_cost_usd": self.total_cost_usd,
             **self.usage,
         }
@@ -484,6 +493,8 @@ class _Recorder:
 
     def _system(self, message: Any) -> str:
         subtype = get_field(message, "subtype", "")
+        if subtype == "compact_boundary":
+            self.compact_events += 1
         if subtype == "thinking_tokens":
             return ""
         data = get_field(message, "data", {})
@@ -565,8 +576,11 @@ class _Recorder:
     ) -> str:
         self.tool_calls += 1
         name = self.tool_names.get(tool_use_id, "tool_result")
-        summary: dict[str, Any] = {"size": _payload_size(content)}
+        size = _payload_size(content)
         image_count = _content_image_count(content)
+        self.tool_feedback_bytes += size
+        self.tool_feedback_images += image_count
+        summary: dict[str, Any] = {"size": size}
         if image_count:
             summary["images"] = image_count
         if is_error:
@@ -795,8 +809,8 @@ def _payload_size(value: Any) -> int:
     if value is None:
         return 0
     if isinstance(value, str):
-        return len(value)
-    return len(json.dumps(value, ensure_ascii=False, default=str))
+        return len(value.encode())
+    return len(json.dumps(value, ensure_ascii=False, default=str).encode())
 
 
 def _content_image_count(value: Any) -> int:

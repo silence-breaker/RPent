@@ -306,6 +306,15 @@ def test_successful_fake_sdk_stream_accounts_for_finish_and_hides_image_payload(
     assert result.stats["turns_used"] == 1
     assert result.stats["tool_calls"] == 1
     assert result.stats["total_input_tokens"] == 5
+    assert result.stats["tool_feedback_images"] == 1
+    assert result.stats["tool_feedback_bytes"] >= len(embedded)
+    events = [
+        json.loads(line)
+        for line in Path(result.stats["raw_stream_path"]).read_text().splitlines()
+    ]
+    elapsed = [event["planner_elapsed_s"] for event in events]
+    assert len(elapsed) >= 2
+    assert elapsed == sorted(elapsed) and elapsed[0] >= 0
     assert result.stats["total_output_tokens"] == 2
     transcript = json.dumps(result.messages)
     assert "working" in transcript
