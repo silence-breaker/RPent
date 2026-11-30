@@ -58,9 +58,9 @@ LIBERO 在步记录中保存机械臂位姿、夹爪开度、动作结果和环�
 
 ## 直线拉动技能
 
-在 `--policy-mode code --no-am` 下用 `--libero-pull-skill` 开启 `robo.pull_from_image`。适用条件是横杆式把手与同一滑动面板都可见，面板近似竖直，机构沿面板法向直线滑动。系统提示和 `stream` 首帧都提示 planner 优先试用技能。Planner 从当前校准的 `agentview` 图像选一个横杆中心 `[row, col]`。技能拟合附近多个深度小块，根据面板与把手的空间关系确定拉轴和夹爪姿态。面板证据有歧义时，可在同一帧补选同一滑动面板的 `face_point`。 [技能提示](../robots/libero/skills/linear_pull/prompts.py) · [几何与控制实现](../robots/libero/skills/linear_pull/tools.py)
+在 `--policy-mode code --no-am` 下用 `--libero-pull-skill` 开启 `robo.pull_from_image`。`stream` 首帧列出当前注册技能及其适用条件。Planner 根据任务目标和所见场景决定哪一步可交给技能，并在输入齐备时调用。Pull 适用于可见的横杆把手和近似竖直、沿法向滑动的面板。Planner 在校准的 `agentview` 中选择横杆中心 `[row, col]`。技能拟合附近的深度数据，根据把手与面板关系确定拉轴。面板有歧义时，可在同一帧补选同一滑动面板的 `face_point`。 [技能提示](../robots/libero/skills/linear_pull/prompts.py) · [几何与控制实现](../robots/libero/skills/linear_pull/tools.py)
 
-控制按接近、闭合和分段拉动执行。夹爪先移到把手前上方，再在准备位姿转腕。接近时检查位姿误差，闭合后检查夹爪开度。每段拉动后用同一固定相机的新深度帧查验面板位移。动作不收敛、失去夹持或深度证据不足时，技能返回当前阶段和观测。拉动距离默认上限为 0.18 米，原生 `terminated` 来自环境。 [位姿控制](../robots/libero/tools.py)
+夹爪先移到把手前上方并转腕，再用 `move_to` 分开下降、前移和最后接触。每段检查位置与姿态误差，夹持后检查开度和面板随动。任务仍活跃且技能停止时，`log.result` 提供 `needs_continuation`、停点、目标位姿、夹爪命令和已确认的行程，供 planner 结合新观测用基础原语继续。拉动距离默认上限为 0.18 米，任务成功由环境原生 `terminated` 判定。 [位姿控制](../robots/libero/tools.py)
 
 ## 运行 LIBERO-PRO
 
@@ -181,3 +181,18 @@ LIBERO-PRO 配对覆盖任务扰动下的奶油奶酪盒（`libero_object_task` 
 | PRO 位置扰动中层 | 1 | 14 → 3 | 成功 279.9 / 248.51 → 成功 89.0 / 65.66 |
 
 原生成功从 2/8 增至 3/8。三次成功均在第 3 个 cell 用单点 Pull 完成。本轮成功样本的最低 planner 等待占比为 50.6%。四个底层样本到达了准备位姿，下降时的最终位置残差为 53–65 毫米。每对首帧 RGB 有 7.2%–21.5% 的像素变化。两轮运行时间和并发请求分布不同，因此耗时变化同时包含场景和模型采样波动。 [逐次结果](/data/wj/RPent/results/agent-async-linear-pull-first.RjiRQ4/summary.csv)
+
+#### 任务选择与原语接力
+
+同时开放 Pull 和 Transfer，用相同 Claude 模型和预算重跑八组标准 LIBERO 与 LIBERO-PRO 任务。该轮包含技能选择和分段接近，跑完后补了 `needs_continuation` 状态，在单测中验证了停滞交接。 [逐次结果](/data/wj/RPent/results/agent-async-skill-selection.uyfOaV/summary.csv)
+
+| 场景 | 原生成功 | 端到端 / Planner 等待（秒） | 观察 |
+| --- | ---: | --- | --- |
+| 标准中层，seed 0、1 | 2/2 | 252.6 / 207.10、243.7 / 196.46 | seed 0 由 Pull 完成。seed 1 拉动 0.111 米并松爪，planner 从新观测重新夹持，用 `move_to` 完成剩余行程 |
+| PRO 位置扰动中层，seed 1 | 1/1 | 92.1 / 58.72 | 在第 7 个 cell 调用 Pull 并成功 |
+| 标准底层，seed 0、1 | 0/2 | 317.1 / 276.91、328.7 / 262.38 | 首次面板拟合被拒绝。重选后在独立下降阶段停住，位置残差约 63 毫米 |
+| PRO 底层，seed 0 | 0/1 | 317.1 / 269.46 | 首次面板拟合被拒绝。重选后下降残差为 50 毫米 |
+| 番茄酱罐入篮，seed 0 | 1/1 | 48.1 / 10.20 | 第 1 个 cell 调用 Transfer，等待占比为 21.2% |
+| 碗放上盘，seed 1 | 0/1 | 317.6 / 267.14 | Planner 试用了入容器技能，顶抓测量被拒绝。随后 `pick_place` 下探残差约 21 毫米 |
+
+两项中层成功在调用前仍做了超过 200 次反投影。底层的复测说明，仅用平移原语拆分下降无法跨过当前位姿瓶颈。碗放上盘需要独立验证顶抓几何和支撑面放置。 [标准中层接力轨迹](/data/wj/RPent/results/agent-async-skill-selection.uyfOaV/libero_goal_t0_s1/run/code_policy/calls.jsonl)
