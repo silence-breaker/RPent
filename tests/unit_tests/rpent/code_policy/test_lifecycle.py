@@ -321,42 +321,6 @@ def test_stream_finishes_only_after_a_new_native_success(tmp_path, monkeypatch):
         provider.close()
 
 
-def test_grasp_review_is_read_only_and_pins_episode(tmp_path, monkeypatch):
-    monkeypatch.setattr(logging_module, "_output_dir", tmp_path)
-    robot = _BlockingToolkit(tmp_path / "robot")
-    for episode in ("previous", "current", "current"):
-        with robot.state.record_step(state={}, extras={"episode_id": episode}):
-            robot.state.save("wrist.png", np.zeros((2, 2, 3), dtype=np.uint8))
-    requests = []
-
-    class Reviewer:
-        def check(self, target, images):
-            requests.append((target, images))
-            return {"verdict": "held"}
-
-    provider = CodePolicyTools(robot, output_dir=tmp_path, grasp_reviewer=Reviewer())
-    try:
-        result = provider.execute_tool(
-            "python",
-            {
-                "code": (
-                    "assert robo.check_grasp(target='can', before_step=0, after_step=2, "
-                    "artifact='wrist.png')['reason'] == 'different_or_unknown_episode'\n"
-                    "assert robo.check_grasp(target='can', before_step=1, after_step=2, "
-                    "artifact='wrist.png')['verdict'] == 'held'\n"
-                    "assert robo.check_grasp(target='can', before_step=1, after_step=2, "
-                    "artifact='wrist.png')['reason'] == 'review_budget_exhausted'"
-                )
-            },
-        )
-        assert result.data["exception"] is None
-        assert len(requests) == 1
-        assert robot.state.latest_step == 2 and robot.observations == []
-        assert not result.images
-    finally:
-        provider.close()
-
-
 @pytest.mark.parametrize("code", ["while True: pass", "import os; os._exit(2)"])
 def test_worker_failure_or_timeout_allows_a_fresh_cell(policy, code):
     provider, robot = policy

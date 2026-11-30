@@ -23,9 +23,9 @@ import time
 from dataclasses import replace
 from functools import partial
 from pathlib import Path
-from typing import TYPE_CHECKING, Annotated, Any, Literal
+from typing import Any, Literal
 
-from pydantic import Field, ValidationError
+from pydantic import ValidationError
 
 from rpent.code_policy.runtime import CodeSession
 from rpent.dashboard.events import NullDashboardEventSink
@@ -33,9 +33,6 @@ from rpent.session import Payload
 from rpent.session.env_capture import ToolCallCapture, current_tool_call
 from rpent.tools.base import Tool, ToolResult, finish_payload, tool
 from rpent.tools.toolkit import Toolkit
-
-if TYPE_CHECKING:
-    from rpent.planner.grasp_review import GraspReviewer
 
 MEMORY_TOOLS = frozenset({"read_text_file", "write_text_file", "list_dir"})
 # Operator requests wait for a person, which can outlast a cell's time limit.
@@ -68,7 +65,6 @@ class CodePolicyTools(Toolkit):
         compact_feedback: bool = False,
         stream_feedback: bool = False,
         isolate_planner: bool = False,
-        grasp_reviewer: GraspReviewer | None = None,
     ) -> None:
         if not math.isfinite(timeout_s) or timeout_s <= 0:
             raise ValueError("code timeout must be finite and positive")
@@ -84,13 +80,9 @@ class CodePolicyTools(Toolkit):
         self._compact_feedback = compact_feedback or stream_feedback
         self._stream_feedback = stream_feedback
         self._isolate_planner = stream_feedback or isolate_planner
-        self._grasp_reviewer = grasp_reviewer
-        self._grasp_review_used = False
         self._cell_tools: dict[str, Tool] = {}
         if self._compact_feedback and include_images:
             self._cell_tools["request_image"] = self._request_image
-        if grasp_reviewer is not None and include_images:
-            self._cell_tools["check_grasp"] = self._check_grasp
         if ({"python"} | self._cell_tools.keys()) & self._declarations.keys():
             raise ValueError("Robot tools conflict with the code-policy API")
         self._timeout_s = timeout_s
@@ -192,62 +184,6 @@ class CodePolicyTools(Toolkit):
         self._images.append(image)
         return ToolResult(data=metadata)
 
-    @tool(name="check_grasp", readonly=True)
-    def _check_grasp(
-        self,
-        target: Annotated[str, Field(min_length=1, max_length=160)],
-        before_step: Annotated[int, Field(ge=0)],
-        after_step: Annotated[int, Field(ge=0)],
-        artifact: str,
-    ) -> ToolResult:
-        """Ask a read-only visual reviewer whether the selected target was lifted.
-
-        Args:
-            target: Short description of the object already selected for grasping.
-            before_step: Observation step immediately before closing the gripper.
-            after_step: Current observation step, after the lift.
-            artifact: Exact PNG name for the same camera at both steps.
-        """
-
-        def uncertain(reason: str) -> ToolResult:
-            return ToolResult(data={"verdict": "uncertain", "reason": reason})
-
-        if self._grasp_review_used:
-            return uncertain("review_budget_exhausted")
-        latest = self.state.latest_record()
-        if latest is None or latest.step_idx != after_step or before_step >= after_step:
-            return uncertain("stale_or_unordered_evidence")
-        try:
-            before = self.state.get(before_step)
-            episode = latest.extras.get("episode_id")
-            if not episode or before.extras.get("episode_id") != episode:
-                return uncertain("different_or_unknown_episode")
-            if not artifact.endswith(".png") or any(
-                artifact not in record.artifacts for record in (before, latest)
-            ):
-                return uncertain("missing_evidence")
-            remaining = MAX_REQUESTED_IMAGE_BYTES
-            images = []
-            for step in (before_step, after_step):
-                with self.state.artifact_path(artifact, step=step).open("rb") as file:
-                    image = file.read(remaining + 1)
-                if len(image) > remaining:
-                    return uncertain("evidence_budget_exceeded")
-                if len(image) < 24 or image[:16] != b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR":
-                    return uncertain("invalid_evidence")
-                images.append(image)
-                remaining -= len(image)
-        except (LookupError, OSError, ValueError):
-            return uncertain("missing_evidence")
-        assert self._grasp_reviewer is not None
-        self._grasp_review_used = True
-        started = time.perf_counter()
-        result = self._grasp_reviewer.check(target, (images[0], images[1]))
-        elapsed = time.perf_counter() - started
-        if self.state.latest_record() is not latest:
-            result = {"verdict": "uncertain", "reason": "stale_evidence"}
-        return ToolResult(data={**result, "subplanner_elapsed_s": elapsed})
-
     @tool
     def python(self, code: str) -> ToolResult:
         """Execute Python with the robot API `robo` in a persistent session.
@@ -256,7 +192,6 @@ class CodePolicyTools(Toolkit):
             code: Python source. Prefer bounded loops with explicit feedback checks.
         """
         self._calls = 0
-        self._grasp_review_used = False
         self._images = []
         self._requested_images = {}
         self._last_result = None
