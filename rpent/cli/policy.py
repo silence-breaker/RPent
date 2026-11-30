@@ -36,16 +36,6 @@ def validate_policy_options(args: Namespace, robot: RobotSpec) -> None:
         args.policy_mode != "code" or args.planner != "claude_code"
     ):
         raise ValueError("--code-isolate-planner requires code policy with Claude Code")
-    if getattr(args, "code_grasp_review", False) and (
-        args.policy_mode != "code"
-        or args.planner != "claude_code"
-        or not args.model
-        or args.no_images
-    ):
-        raise ValueError(
-            "--code-grasp-review requires code policy, the Claude Code planner, "
-            "an explicit model and enabled images"
-        )
     if not args.no_am:
         return
     if args.policy_mode != "code":
@@ -78,12 +68,6 @@ def planner_policy(
 
     feedback = getattr(args, "code_feedback", "legacy")
     with ExitStack() as stack:
-        reviewer = None
-        if getattr(args, "code_grasp_review", False):
-            from rpent.planner.grasp_review import GraspReviewer
-
-            reviewer = GraspReviewer(args.model)
-            stack.callback(reviewer.close)
         policy = CodePolicyTools(
             toolkit,
             output_dir=output_dir,
@@ -93,7 +77,6 @@ def planner_policy(
             compact_feedback=feedback == "compact",
             stream_feedback=feedback == "stream",
             isolate_planner=getattr(args, "code_isolate_planner", False),
-            grasp_reviewer=reviewer,
         )
         stack.callback(policy.close)
         yield (
