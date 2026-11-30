@@ -88,3 +88,22 @@ LIBERO-PRO 配对覆盖任务扰动下的奶油奶酪盒（`libero_object_task` 
 用真实感知服务直调语义技能时，四组短描述都返回候选并停在 step 0。两个奶油奶酪盒缺少可用的 SAM3 文本分割掩码，两个番茄酱罐的 Molmo 点落在旁边的烧烤酱瓶上。按图确认后，两个番茄酱样本和一个奶油奶酪样本原生成功，另一个奶油奶酪样本在抬升时滑落。目标描述中加入能从图像核对的外观和位置有助于区分相似物体。夹持稳定性仍需独立衡量。 [首帧定位图](/data/wj/RPent/results/agent-async-pro-transfer.sCz5dc/molmo-first-frame-points.jpg) · [滑落记录](/data/wj/RPent/results/agent-async-pro-transfer.sCz5dc/confirmed-cream-s1/console.log)
 
 评测读取 transcript 的 `environment_success` 和 `elapsed_s`。Planner 等待用 `stats.elapsed_s` 减去该次会话中 `code_policy/cell_*.json` 的 `elapsed_s` 总和，占比再除以任务端到端时间。Molmo 和 SAM3 在 cell 内的耗时计入端到端时间，可在 `code_policy/calls.jsonl` 的搬运证据中查看。
+
+### 标准 LIBERO 回包模式对照
+
+用 `e6ebc63` 在标准 LIBERO 跑了 18 次联机实验。每个任务选 seed 0、1，各跑 `legacy`、`compact`、`stream` 一次。三个模式均使用 Claude Code `deepseek-v4.1-flash-1017`、`--reasoning-effort none`、`--policy-mode code --no-am` 和相同的宿主工具隔离。搬运技能、Molmo 和批量深度探测关闭。每轮限 30 次 planner 工具调用、300 秒 planner 墙钟和 900 个仿真步。每个任务和 seed 固定用一张 A100，六组覆盖三种模式的六种运行顺序。 [配置与顺序](/data/wj/RPent/results/agent-async-feedback-matrix.0p8O7o/matrix.json) · [启动脚本](/data/wj/RPent/results/agent-async-feedback-matrix.0p8O7o/run_matrix.py)
+
+表中每个单元格依次为原生结果、端到端秒数和 planner 等待秒数。
+
+| 任务 | Seed | `legacy` | `compact` | `stream` |
+| --- | ---: | --- | --- | --- |
+| `libero_object` task 5，罐入篮 | 0 | 成功 237.1 / 189.11 | 成功 258.8 / 203.60 | 失败 308.1 / 255.41 |
+| `libero_object` task 5，罐入篮 | 1 | 成功 134.2 / 98.94 | 成功 212.3 / 163.02 | 成功 120.7 / 87.47 |
+| `libero_spatial` task 1，碗放上盘 | 0 | 失败 268.9 / 215.55 | 失败 308.8 / 266.75 | 失败 314.1 / 251.16 |
+| `libero_spatial` task 1，碗放上盘 | 1 | 失败 314.9 / 260.21 | 失败 314.6 / 264.63 | 成功 224.0 / 180.30 |
+| `libero_goal` task 0，打开中层抽屉 | 0 | 失败 313.9 / 281.50 | 成功 281.9 / 236.64 | 失败 314.5 / 289.48 |
+| `libero_goal` task 0，打开中层抽屉 | 1 | 失败 325.1 / 285.13 | 失败 314.0 / 287.45 | 失败 317.0 / 290.35 |
+
+`legacy`、`compact`、`stream` 的原生成功分别为 2/6、3/6、2/6，图像数中位数分别为 18、7.5、7.5 张（含首图）。11 次失败中，10 次触及 300 秒 planner 上限，另一次耗尽 30 次调用预算。18 次运行的最低 planner 等待占比为 72.5%。番茄酱 seed 1 是唯一三个模式都原生成功的配对，`stream` 同时用时最短。成功样本覆盖的任务不同，汇总耗时无法单独用于选定默认模式。 [逐次结果](/data/wj/RPent/results/agent-async-feedback-matrix.0p8O7o/summary.csv)
+
+番茄酱配对的三份初始概览逐像素一致。碗和抽屉配对的初始机械臂状态相同，初始概览有 13.5%–22.1% 的像素发生变化。每组只跑一次，且同一任务的两个 seed 以相同模式开跑。结果保留这两项限制，以及模型采样与并行请求负载带来的波动。
