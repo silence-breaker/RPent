@@ -107,3 +107,20 @@ LIBERO-PRO 配对覆盖任务扰动下的奶油奶酪盒（`libero_object_task` 
 `legacy`、`compact`、`stream` 的原生成功分别为 2/6、3/6、2/6，图像数中位数分别为 18、7.5、7.5 张（含首图）。11 次失败中，10 次触及 300 秒 planner 上限，另一次耗尽 30 次调用预算。18 次运行的最低 planner 等待占比为 72.5%。番茄酱 seed 1 是唯一三个模式都原生成功的配对，`stream` 同时用时最短。成功样本覆盖的任务不同，汇总耗时无法单独用于选定默认模式。 [逐次结果](/data/wj/RPent/results/agent-async-feedback-matrix.0p8O7o/summary.csv)
 
 番茄酱配对的三份初始概览逐像素一致。碗和抽屉配对的初始机械臂状态相同，初始概览有 13.5%–22.1% 的像素发生变化。每组只跑一次，且同一任务的两个 seed 以相同模式开跑。结果保留这两项限制，以及模型采样与并行请求负载带来的波动。
+
+### 标准 LIBERO 的 Stream 与搬运技能
+
+在 `5a48d52` 上重跑上述六组 `stream` 命令，仅增加 `--libero-transfer-skill` 并更换输出目录。两轮的运行时代码、任务、seed、GPU、Claude 模型、工具权限和预算一致。本轮使用像素入口，Molmo 和批量深度探测均关闭。 [配置](/data/wj/RPent/results/agent-async-stream-skill.I3HtZQ/config.json) · [启动脚本](/data/wj/RPent/results/agent-async-stream-skill.I3HtZQ/run_skill.py)
+
+| 任务 | Seed | `stream`<br>原生结果、端到端秒数 / Planner 等待秒数 | `stream + skill`<br>原生结果、端到端秒数 / Planner 等待秒数 | Planner 等待占比<br>开启技能后 | 开启技能后的执行路径 |
+| --- | ---: | --- | --- | ---: | --- |
+| `libero_object` task 5，罐入篮 | 0 | 失败 308.1 / 255.41 | 成功 31.8 / 9.95 | 31.3% | 第 1 个 cell 调用像素搬运并成功 |
+| `libero_object` task 5，罐入篮 | 1 | 成功 120.7 / 87.47 | 成功 50.4 / 26.47 | 52.5% | 第 5 个 cell 调用像素搬运并成功 |
+| `libero_spatial` task 1，碗放上盘 | 0 | 失败 314.1 / 251.16 | 成功 171.8 / 131.58 | 76.6% | 顶抓定位拒绝，基础动作完成 |
+| `libero_spatial` task 1，碗放上盘 | 1 | 成功 224.0 / 180.30 | 成功 264.1 / 216.05 | 81.8% | 顶抓定位拒绝，基础动作完成 |
+| `libero_goal` task 0，打开中层抽屉 | 0 | 失败 314.5 / 289.48 | 失败 325.4 / 285.52 | 87.7% | 未调用搬运技能，Planner 超时 |
+| `libero_goal` task 0，打开中层抽屉 | 1 | 失败 317.0 / 290.35 | 失败 314.1 / 290.50 | 92.5% | 未调用搬运技能，Planner 超时 |
+
+原生成功从 2/6 变为 4/6。两轮均成功的两个配对中，番茄酱罐 seed 1 的端到端耗时减少 70.3 秒，planner 等待减少 61.0 秒。碗 seed 1 的端到端耗时增加 40.1 秒，planner 等待增加 35.7 秒。两个碗样本的 SAM3 分割均找到了候选，候选的顶面尺寸超出顶抓检查范围，技能在机械臂移动前退出。番茄酱罐 seed 0 是唯一达到 40% 目标的样本。 [六组原始记录](/data/wj/RPent/results/agent-async-stream-skill.I3HtZQ)
+
+每对的初始机械臂状态一致。两组番茄酱罐的初始 RGB 图像逐像素一致，碗和抽屉的初始 RGB 图像有 11.3%–18.2% 的像素变化。两轮按固定顺序运行，且并发请求分布不同，每个配置与 seed 组合只执行一次。当前加速证据集中在技能直接完成的罐入篮任务。
