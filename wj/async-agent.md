@@ -1,4 +1,4 @@
-# RPent 异步执行与搬运技能
+# RPent 异步执行与 LIBERO 技能
 
 `RPent-agent-async` 的 `feat/agent-async` 分支通过 PyRUA 把一连串机器人操作放进同一个 Python cell。Planner 可以在 cell 内根据动作和感知结果继续执行。性能验收以原生任务成功、端到端耗时和 planner 等待秒数为主，planner 等待占比低于 40% 是优化目标。联机实验使用 Claude Code 和 `deepseek-v4.1-flash-1017`，覆盖标准 LIBERO 与 LIBERO-PRO。
 
@@ -11,7 +11,7 @@ flowchart LR
     Worker -->|"robo 工具调用"| Policy
     Policy --> Toolkit["LIBERO Toolkit"]
     Toolkit --> Env["仿真与运动原语"]
-    Toolkit --> Skills["搬运与感知工具"]
+    Toolkit --> Skills["搬运、直线拉动与感知工具"]
     Skills --> Env
     Skills --> Perception["SAM3 · 可选 Molmo"]
     Env -->|"动作结果与观测"| Toolkit
@@ -55,6 +55,12 @@ LIBERO 在步记录中保存机械臂位姿、夹爪开度、动作结果和环�
 | `robo.transfer` | 再提供 `--molmo-endpoint`。传入当前观测、目标描述和目的地描述，可继续使用像素入口。 | 本地 Molmo 返回描述对应的图像坐标，SAM3 返回目标掩码。两者一致后用同一份 RGB-D 数据计算位姿。 |
 
 两种入口都检查观测是否仍属于当前 episode 和 step。对可见的水平支撑面，顶抓高度会考虑物体的实际厚度。执行阶段依次检查接近、下探、抬升、搬运和释放，根据动作收敛和夹爪开度决定是否继续。语义定位有分歧时返回 `needs_confirmation` 和标注图，机械臂保持原位。Planner 可为同一帧确认 `target_point` 或 `destination_point`。 [搬运实现](../robots/libero/skills/transfer/tools.py) · [抓取几何与运动原语](../robots/libero/tools.py)
+
+## 直线拉动技能
+
+在 `--policy-mode code --no-am` 下用 `--libero-pull-skill` 开启 `robo.pull_from_image`。适用条件是横杆式把手与同一滑动面板都可见，面板近似竖直，机构沿面板法向直线滑动。Planner 在当前校准的 `agentview` 观测里指定横杆中心和同一面板上一处平坦区域，均使用 `[row, col]`。技能用对应世界坐标图拟合面板法向，根据把手的凸出方向决定向外侧，并计算夹爪姿态。定位歧义会在移动前返回原因。 [技能提示](../robots/libero/skills/linear_pull/prompts.py) · [几何与控制实现](../robots/libero/skills/linear_pull/tools.py)
+
+控制按接近、闭合和分段拉动执行。接近时检查位姿误差，闭合后检查夹爪开度。每段拉动后用同一固定相机的新深度帧查验面板位移。动作不收敛、失去夹持或深度证据不足时，技能返回当前阶段和观测。拉动距离默认上限为 0.18 米，原生 `terminated` 来自环境。 [位姿控制](../robots/libero/tools.py)
 
 ## 运行 LIBERO-PRO
 
@@ -124,3 +130,37 @@ LIBERO-PRO 配对覆盖任务扰动下的奶油奶酪盒（`libero_object_task` 
 原生成功从 2/6 变为 4/6。两轮均成功的两个配对中，番茄酱罐 seed 1 的端到端耗时减少 70.3 秒，planner 等待减少 61.0 秒。碗 seed 1 的端到端耗时增加 40.1 秒，planner 等待增加 35.7 秒。两个碗样本的 SAM3 分割均找到了候选，候选的顶面尺寸超出顶抓检查范围，技能在机械臂移动前退出。番茄酱罐 seed 0 是唯一达到 40% 目标的样本。 [六组原始记录](/data/wj/RPent/results/agent-async-stream-skill.I3HtZQ)
 
 每对的初始机械臂状态一致。两组番茄酱罐的初始 RGB 图像逐像素一致，碗和抽屉的初始 RGB 图像有 11.3%–18.2% 的像素变化。两轮按固定顺序运行，且并发请求分布不同，每个配置与 seed 组合只执行一次。当前加速证据集中在技能直接完成的罐入篮任务。
+
+### LIBERO 直线拉动配对
+
+用 `c305843` 在八张 A100 上对比 `stream` 与 `stream + pull`。每对的模型、工具权限、任务、seed、GPU 和预算一致。两种配置均使用 Claude Code `deepseek-v4.1-flash-1017`、`--reasoning-effort none`，上限为 30 次工具调用、300 秒 planner 墙钟和 900 个仿真步。Seed 0 先跑基线，seed 1 先跑技能。 [配对配置](/data/wj/RPent/results/agent-async-linear-pull.Ocm18Q/cases.json) · [启动脚本](/data/wj/RPent/results/agent-async-linear-pull.Ocm18Q/run_pairs.py)
+
+| 官方任务 | Seed | `stream`<br>结果、端到端秒数 / Planner 等待秒数 | `stream + pull`<br>结果、端到端秒数 / Planner 等待秒数 | 技能执行结果 |
+| --- | ---: | --- | --- | --- |
+| 标准 `libero_goal` task 0，中层 | 0 | 失败 287.0 / 228.89 | 失败 313.3 / 277.68 | 面板定位拒绝 |
+| 标准 `libero_goal` task 0，中层 | 1 | 失败 313.5 / 300.15 | 失败 317.6 / 280.62 | 抽屉随动 0.135 米，未达原生成功 |
+| 标准 `libero_90` task 6，底层 | 0 | 失败 314.6 / 273.17 | 失败 315.0 / 278.49 | 接近位姿未收敛 |
+| 标准 `libero_90` task 6，底层 | 1 | 失败 325.6 / 297.13 | 失败 316.2 / 292.76 | 未调用技能 |
+| PRO `libero_goal_task` task 0，底层 | 0 | 失败 314.5 / 274.42 | 失败 313.6 / 290.61 | 观测引用和面板定位分别被拒绝 |
+| PRO `libero_goal_task` task 0，底层 | 1 | 失败 314.1 / 285.79 | 失败 316.8 / 281.04 | 接近位姿未收敛 |
+| PRO `libero_goal_swap` task 0，中层 | 0 | 失败 314.6 / 296.29 | 成功 280.0 / 247.65 | 第 20 个 cell 调用技能并成功 |
+| PRO `libero_goal_swap` task 0，中层 | 1 | 失败 313.6 / 287.40 | 成功 279.9 / 248.51 | 第 14 个 cell 调用技能并成功 |
+
+官方任务的原生成功从 0/8 变为 2/8。两次成功的 planner 等待占比分别为 88.5% 和 88.8%，两轮没有共同成功的配对。两组底层任务的控制失败发生在接近阶段。每个配置与 seed 组合只跑一次。首帧 RGB 有 8.1%–21.9% 的像素变化，配对仍受初始场景与模型采样波动影响。 [逐次结果](/data/wj/RPent/results/agent-async-linear-pull.Ocm18Q/summary.csv)
+
+#### 柜体旋转验证
+
+官方任务的柜体偏航配置一致。用独立 BDDL 副本把标准中层任务和 PRO 底层任务的柜体分别旋转 +20° 和 −20°，沿用两者的原始任务判定，并在每个角度跑 seed 0、1 配对。离线用人工标注的像素回放两张原配置首帧和四张 −20° 首帧。原配置的估计方向分别为 4.07° 和 −0.10°，−20° 四张首帧的估计方向为 −20.10° 至 −20.08°。 [场景配置生成](/data/wj/RPent/results/agent-async-linear-pull.Ocm18Q/prepare_yaw.py) · [离线几何回放](/data/wj/RPent/results/agent-async-linear-pull.Ocm18Q/replay_geometry.jsonl)
+
+| 相对旋转 | 任务 | Seed | `stream`<br>端到端秒数 / Planner 等待秒数 | `stream + pull`<br>端到端秒数 / Planner 等待秒数 |
+| --- | --- | ---: | ---: | ---: |
+| +20° | 标准中层 | 0 | 314.3 / 257.44 | 313.9 / 289.98 |
+| +20° | 标准中层 | 1 | 313.9 / 292.87 | 314.4 / 292.57 |
+| +20° | PRO 底层 | 0 | 313.9 / 285.88 | 314.4 / 291.93 |
+| +20° | PRO 底层 | 1 | 313.7 / 290.31 | 314.1 / 296.27 |
+| −20° | 标准中层 | 0 | 313.7 / 282.17 | 313.8 / 272.52 |
+| −20° | 标准中层 | 1 | 314.2 / 285.89 | 314.4 / 296.99 |
+| −20° | PRO 底层 | 0 | 313.8 / 278.44 | 314.0 / 267.19 |
+| −20° | PRO 底层 | 1 | 313.4 / 291.11 | 314.2 / 271.39 |
+
+旋转场景的两种模式均为 0/8。+20° 的固定视角中柜体侧面遮挡了大部分面板，四个开启技能的样本均未调用。−20° 中有两组调用了技能，测出约 −20° 的拉动方向，接近位姿均未收敛。另用实时画面人工指定两组点，标准中层和 PRO 底层也均在接近阶段停止，目标位置残差分别为 31.0 和 64.7 毫米。实测泛化止于可见面板的拉轴估计，机器人接近路径和 planner 的技能采用率仍限制端到端效果。 [旋转配对脚本](/data/wj/RPent/results/agent-async-linear-pull.Ocm18Q/run_yaw.py) · [标准直调](/data/wj/RPent/results/agent-async-linear-pull.Ocm18Q/direct-yaw-minus-standard.log) · [PRO 直调](/data/wj/RPent/results/agent-async-linear-pull.Ocm18Q/direct-yaw-minus-pro.log)
