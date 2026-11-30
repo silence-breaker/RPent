@@ -297,7 +297,6 @@ class ClaudeCodePlanner(Planner):
                 "initial_observation_images": len(observation.images)
                 if observation
                 else 0,
-
                 "turns_used": toolkit.tool_calls_used,
                 **({"claude_trace": capture.stats} if capture else {}),
             },
