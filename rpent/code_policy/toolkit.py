@@ -64,7 +64,6 @@ class CodePolicyTools(Toolkit):
         include_images: bool = True,
         compact_feedback: bool = False,
         stream_feedback: bool = False,
-        isolate_planner: bool = False,
     ) -> None:
         if not math.isfinite(timeout_s) or timeout_s <= 0:
             raise ValueError("code timeout must be finite and positive")
@@ -79,7 +78,6 @@ class CodePolicyTools(Toolkit):
         self._include_images = include_images
         self._compact_feedback = compact_feedback or stream_feedback
         self._stream_feedback = stream_feedback
-        self._isolate_planner = stream_feedback or isolate_planner
         self._cell_tools: dict[str, Tool] = {}
         if self._compact_feedback and include_images:
             self._cell_tools["request_image"] = self._request_image
@@ -133,8 +131,8 @@ class CodePolicyTools(Toolkit):
 
     @property
     def allow_planner_host_tools(self) -> bool:
-        """Limit isolated planner sessions to the RPent toolbox."""
-        return not self._isolate_planner and self._toolkit.allow_planner_host_tools
+        """Keep planner tool access within the code-policy toolbox."""
+        return False
 
     def initial_planner_observation(
         self, *, requested: bool = False

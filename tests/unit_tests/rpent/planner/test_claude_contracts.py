@@ -19,6 +19,7 @@ import base64
 import json
 import queue
 import threading
+from argparse import Namespace
 from pathlib import Path
 from typing import Any
 from unittest.mock import Mock
@@ -28,6 +29,7 @@ import pytest
 from claude_agent_sdk._internal.transport.subprocess_cli import SubprocessCLITransport
 from mcp.shared.memory import create_connected_server_and_client_session
 
+from rpent.cli.policy import planner_policy
 from rpent.dashboard.events import TranscriptEvent, UsageEvent
 from rpent.memory import MemoryManager
 from rpent.planner.claude_code import (
@@ -220,6 +222,29 @@ def test_options_construct_with_the_installed_claude_sdk(tmp_path: Path) -> None
         "mcp__rpent__inspect_scene",
         "mcp__rpent__finish",
     ]
+
+
+@pytest.mark.parametrize("feedback", ["legacy", "compact", "stream"])
+def test_code_policy_disables_claude_host_tools(tmp_path, feedback):
+    sink = RecordingSink()
+    robot = Toolkit(
+        state=EnvState(tmp_path / "state"), dashboard_events=sink, memory=None
+    )
+    planner = make_planner(tmp_path, sink)
+    args = Namespace(
+        policy_mode="code",
+        code_feedback=feedback,
+        code_timeout_s=10,
+        code_max_calls=4,
+        no_images=False,
+    )
+
+    with planner_policy(robot, args, tmp_path, {}) as (policy, _):
+        options = planner._build_options(FakeSdkTools(), toolkit=policy)
+
+    assert options["tools"] == []
+    assert options["strict_mcp_config"]
+    assert options["allowed_tools"] == ["mcp__rpent__python"]
 
 
 def test_first_query_can_include_recorded_observation(tmp_path, monkeypatch):

@@ -202,11 +202,6 @@ def _build_argparser() -> argparse.ArgumentParser:
         help="Cell feedback: automatic images, compact status, or compact status with an initial observation.",
     )
     ap.add_argument(
-        "--code-isolate-planner",
-        action="store_true",
-        help="Limit the Claude Code planner to RPent tools in any code feedback mode.",
-    )
-    ap.add_argument(
         "--model",
         default=None,
         help="Model id. For the 'api' planner, prefix the provider "
@@ -978,7 +973,6 @@ def main() -> int:
         "code_timeout_s": args.code_timeout_s,
         "code_max_calls": args.code_max_calls,
         "code_feedback": args.code_feedback,
-        "code_isolate_planner": getattr(args, "code_isolate_planner", False),
         "elapsed_s": round(elapsed, 1),
         "finish": finish_result,
         "error": agent_error,
