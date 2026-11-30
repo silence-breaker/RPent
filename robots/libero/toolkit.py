@@ -27,11 +27,13 @@ from functools import partial
 from io import BytesIO
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any, Literal
+from uuid import uuid4
 
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageDraw
 from pydantic import Field
 
+from components.tools.rgbd.observation import RGBDFrameRef
 from robots.libero import tools as libero_tools
 from rpent.dashboard.events import DashboardEventSink
 from rpent.session import EnvState, StepRecord
@@ -41,7 +43,7 @@ from rpent.tools.base import tool
 from rpent.tools.direct_action import direct_action_tool
 from rpent.tools.toolkit import Toolkit
 from rpent.utils.logging import get_logger, get_output_dir
-from components.tools.rgbd.observation import RGBDFrameRef
+from rpent.utils.rpc import RpcError
 
 if TYPE_CHECKING:
     from components.tools.rgbd.geometry.local_point_agent import VisualGrounder
@@ -67,6 +69,7 @@ class LiberoToolkit(Toolkit):
         policy_kind: str | None = "vla",
         generic_tools: bool = False,
         geometry_grounder: VisualGrounder | None = None,
+        transfer_grounder: VisualGrounder | None = None,
         enable_pick_place: bool = False,
         enable_depth_probe: bool = False,
     ) -> None:
@@ -92,6 +95,7 @@ class LiberoToolkit(Toolkit):
         # Bound the resettable attempts owned by this planner session.
         self._attempts_per_session: int = max(0, int(attempts_per_session))
         self._session_attempt: int = 1
+        self._transfer_grounder = transfer_grounder
         self.init_primitives(runtime_kwargs=runtime_kwargs)
         self._register_libero_tools(
             generic_tools=generic_tools,
@@ -183,6 +187,8 @@ class LiberoToolkit(Toolkit):
             self.add_tool(definition)
         if enable_pick_place and not generic_tools:
             self.add_tool(self._transfer_from_image)
+            if self._transfer_grounder is not None:
+                self.add_tool(self._transfer)
         if self._mode == "exploration":
             self.add_tool(self._reset_episode)
             finish = self._tools["finish"]
@@ -229,6 +235,47 @@ class LiberoToolkit(Toolkit):
             clearance_z: Optional travel height in metres. Defaults to 0.08 m
                 above the higher measured tool pose for a clear tabletop route.
         """
+        if error := self._transfer_frame_error(observation):
+            return error
+        record = self.state.get(observation.step)
+        step = observation.step
+        words = f" {' '.join(re.findall(r'[a-z0-9]+', destination.lower()))} "
+        labels = [
+            re.sub(r"_\d+$", "", name).replace("_", " ").lower()
+            for name in record.state.get("object_names", ())
+        ]
+        matching = [label for label in labels if f" {label} " in words]
+        if len(matching) == 1:
+            destination = matching[0]
+        poses = {}
+        for role, options in (
+            ("top_grasp", {"point": point}),
+            ("container_opening", {"prompt": destination}),
+        ):
+            self.raise_if_cancelled()
+            result = self._primitives.segment(
+                state=self.state,
+                step=step,
+                camera=observation.camera,
+                resolution=observation.resolution,
+                measure=role,
+                **options,
+            )
+            measure = result.data.get("measurement") or {}
+            if result.is_error or "xyz" not in measure:
+                return ToolResult(
+                    data={
+                        "error": f"{role} measurement unavailable",
+                        "phase": "localize",
+                        "measurement": measure,
+                        "segment": result.data,
+                    },
+                    capture_observation=False,
+                )
+            poses[role] = measure["xyz"]
+        return self._execute_transfer(step, poses, clearance_z)
+
+    def _transfer_frame_error(self, observation: RGBDFrameRef) -> ToolResult | None:
         record = self.state.latest_record()
         step = observation.step
         if (
@@ -266,40 +313,11 @@ class LiberoToolkit(Toolkit):
                 data={"error": "Episode ended before transfer"},
                 capture_observation=False,
             )
-        words = f" {' '.join(re.findall(r'[a-z0-9]+', destination.lower()))} "
-        labels = [
-            re.sub(r"_\d+$", "", name).replace("_", " ").lower()
-            for name in record.state.get("object_names", ())
-        ]
-        matching = [label for label in labels if f" {label} " in words]
-        if len(matching) == 1:
-            destination = matching[0]
-        poses = {}
-        for role, options in (
-            ("top_grasp", {"point": point}),
-            ("container_opening", {"prompt": destination}),
-        ):
-            self.raise_if_cancelled()
-            result = self._primitives.segment(
-                state=self.state,
-                step=step,
-                camera=observation.camera,
-                resolution=observation.resolution,
-                measure=role,
-                **options,
-            )
-            measure = result.data.get("measurement") or {}
-            if result.is_error or "xyz" not in measure:
-                return ToolResult(
-                    data={
-                        "error": f"{role} measurement unavailable",
-                        "phase": "localize",
-                        "measurement": measure,
-                        "segment": result.data,
-                    },
-                    capture_observation=False,
-                )
-            poses[role] = measure["xyz"]
+        return None
+
+    def _execute_transfer(
+        self, step: int, poses: dict[str, list[float]], clearance_z: float | None
+    ) -> ToolResult:
         pick, place = poses["top_grasp"], poses["container_opening"]
         if np.linalg.norm(np.subtract(place[:2], pick[:2])) < 0.03:
             return ToolResult(
@@ -317,6 +335,99 @@ class LiberoToolkit(Toolkit):
         )
         transfer.data["poses"] = poses
         return transfer
+
+    @tool(name="transfer")
+    def _transfer(
+        self,
+        observation: RGBDFrameRef,
+        target: Annotated[str, Field(min_length=1, max_length=256, pattern=r"\S")],
+        destination: Annotated[str, Field(min_length=1, max_length=256, pattern=r"\S")],
+        target_point: Annotated[list[int], Field(min_length=2, max_length=2)]
+        | None = None,
+        destination_point: Annotated[list[int], Field(min_length=2, max_length=2)]
+        | None = None,
+        clearance_z: float | None = None,
+    ) -> ToolResult:
+        """Locate and transfer a pinchable object to a visible receiving opening.
+
+        Args:
+            observation: Current calibrated RGB-D frame reference.
+            target: Describe the object, including identifying appearance or context.
+            destination: Describe the intended receiving location in the scene.
+            target_point: Confirmed [row, col] on the target in this frame.
+            destination_point: Confirmed [row, col] on the recipient's visible rim.
+            clearance_z: Optional travel height in metres for the route.
+        """
+        if error := self._transfer_frame_error(observation):
+            return error
+        assert self._transfer_grounder is not None
+        step = observation.step
+        suffix = "_high" if observation.resolution == "high" else ""
+        image_bytes = self.state.load_bytes(
+            f"{observation.camera}{suffix}.png", step=step
+        )
+        world = self.state.load(f"{observation.camera}_world{suffix}.npz", step=step)
+        evidence = {}
+        poses = {}
+        for name, description, point, role in (
+            ("target", target, target_point, "top_grasp"),
+            ("destination", destination, destination_point, "container_opening"),
+        ):
+            self.raise_if_cancelled()
+            try:
+                measure, candidates = self._primitives.measure_transfer_target(
+                    image_bytes,
+                    world,
+                    self._transfer_grounder,
+                    description,
+                    point,
+                    role,
+                )
+            except (RpcError, TimeoutError) as exc:
+                return ToolResult(
+                    data={
+                        "error": f"{name} localization failed: {exc}",
+                        "phase": "localize",
+                        "step": step,
+                    },
+                    capture_observation=False,
+                )
+            evidence[name] = {"measurement": measure, "candidates": candidates}
+            if "xyz" in measure:
+                poses[role] = measure["xyz"]
+        if len(poses) == 2:
+            return self._execute_transfer(step, poses, clearance_z)
+
+        image = Image.open(BytesIO(image_bytes)).convert("RGB")
+        draw = ImageDraw.Draw(image)
+        for name, details in evidence.items():
+            for candidate in details["candidates"]:
+                row, col = candidate["point"]
+                label = f"{name} {candidate['source']}"
+                draw.ellipse(
+                    (col - 5, row - 5, col + 5, row + 5), outline="yellow", width=3
+                )
+                draw.text(
+                    (max(0, col - 60), max(0, row - 22)),
+                    label,
+                    fill="yellow",
+                    stroke_width=2,
+                    stroke_fill="black",
+                )
+        artifact = self.state.save(
+            f"transfer_candidates_{uuid4().hex[:12]}.png", np.asarray(image), step=step
+        )
+        return ToolResult(
+            data={
+                "status": "needs_confirmation",
+                "phase": "localize",
+                "step": step,
+                "candidate_artifact": artifact,
+                "evidence": evidence,
+            },
+            images=[self.state.load_bytes(artifact, step=step)] if artifact else [],
+            capture_observation=False,
+        )
 
     def _native_finish(self, inner: Any, **kwargs: Any) -> ToolResult:
         """Require native task success before accepting a success claim."""

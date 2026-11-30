@@ -102,7 +102,13 @@ def _resolve_dashboard(args: argparse.Namespace) -> DashboardSpec:
                 "label": "Molmo",
                 "scope": "shared",
                 **(
-                    {} if getattr(args, "geometry", False) else {"planners": ("flash",)}
+                    {}
+                    if getattr(args, "geometry", False)
+                    or (
+                        getattr(args, "libero_transfer_skill", False)
+                        and getattr(args, "molmo_endpoint", None)
+                    )
+                    else {"planners": ("flash",)}
                 ),
             },
         ),
@@ -203,11 +209,13 @@ def get_toolkit(
 
     primitive_kwargs = dict(runtime_kwargs)
     geometry_grounder = primitive_kwargs.pop("geometry_grounder", None)
+    transfer_grounder = primitive_kwargs.pop("transfer_grounder", None)
 
     return LiberoToolkit(
         runtime_kwargs=primitive_kwargs,
         generic_tools=config.prompt_vars.get("generic_tools", False),
         geometry_grounder=geometry_grounder,
+        transfer_grounder=transfer_grounder,
         dashboard_events=dashboard_events,
         memory=memory,
         enable_direct_action=config.enable_direct_action,
@@ -388,8 +396,10 @@ def _parse_config(args: argparse.Namespace) -> RunConfig:
     elif getattr(args, "geometry", False):
         if args.molmo_endpoint is None:
             raise ValueError("--geometry requires --molmo-endpoint")
-    elif args.molmo_endpoint is not None:
-        raise ValueError("--molmo-endpoint requires --planner flash or --geometry")
+    elif args.molmo_endpoint is not None and not transfer_skill:
+        raise ValueError(
+            "--molmo-endpoint requires --planner flash, --geometry or --libero-transfer-skill"
+        )
 
     recipe_tag = f"{args.suite.replace('libero_', '')}_t{args.task}_s{args.seed}"
     explore = bool(getattr(args, "explore", False))
@@ -445,6 +455,7 @@ def _parse_config(args: argparse.Namespace) -> RunConfig:
             )
     prompt_vars = {
         "libero_transfer_skill": transfer_skill,
+        "libero_semantic_transfer": transfer_skill and args.molmo_endpoint is not None,
         "libero_depth_probe": depth_probe,
         "generic_tools": bool(
             getattr(args, "rgbd_tools", False) or getattr(args, "geometry", False)
@@ -647,6 +658,10 @@ def _molmo_clients(args: argparse.Namespace, rpc: RpcClient) -> dict[str, Any]:
 
         clients["geometry_grounder"] = LocalPointAgent(
             MolmoClient(rpc, point_mode="native")
+        )
+    if getattr(args, "libero_transfer_skill", False):
+        clients["transfer_grounder"] = MolmoClient(
+            rpc, point_mode="native", timeout_s=10.0
         )
     return clients
 

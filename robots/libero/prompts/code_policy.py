@@ -116,6 +116,22 @@ checked motion. Read the observation reference from the supplied overview or
 and select a current camera if needed for recovery.
 """
 
+SEMANTIC_TRANSFER = """
+For a compatible tabletop transfer, start with
+robo.transfer(observation=<current RGB-D reference>, target=<object description>,
+destination=<receiving opening description>). Include appearance or spatial
+context needed to distinguish similar instances. It checks visual identity and
+measures the grasp and release using the referenced frame before moving.
+On needs_confirmation, use the returned evidence and candidate_artifact.
+In compact feedback, attach that PNG in the same cell with
+robo.request_image(step=result["step"], artifact=result["candidate_artifact"])
+when candidate_artifact is available.
+Continue with the same reference and the confirmed target_point or
+destination_point in [row, col] pixels. The agreed point for the other role
+can be supplied in the same call. Use the basic tools when the required
+motion or placement is outside this skill's capabilities.
+"""
+
 
 def system_prompt(
     *,
@@ -123,6 +139,7 @@ def system_prompt(
     compact_images: bool = False,
     stream_feedback: bool = False,
     transfer_skill: bool = False,
+    semantic_transfer: bool = False,
     depth_probe: bool = False,
 ) -> dict[str, PromptNode]:
     """Return LIBERO conventions and the selected control strategy."""
@@ -138,6 +155,7 @@ def system_prompt(
             "vla": VLA_SKILLS,
         }[policy_kind],
         "Tabletop transfer skill": TRANSFER_SKILL if transfer_skill else None,
+        "Semantic transfer": SEMANTIC_TRANSFER if semantic_transfer else None,
         "Depth measurements": DEPTH_PROBE
         if depth_probe and stream_feedback and compact_images
         else None,

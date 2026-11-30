@@ -29,6 +29,7 @@ from typing import Any
 import numpy as np
 import pytest
 
+from components.models.molmo.client import MolmoResult
 from components.models.sam3.client import Sam3Result
 from robots.libero import prompt_bundle, robot_spec, toolkit
 from robots.libero.observations import LiberoGeometryObservations
@@ -467,10 +468,17 @@ def test_rgbd_menu_preserves_the_planners_task_and_memory_instructions(settings)
             assert actual[key] == baseline[key]
 
 
-@pytest.mark.parametrize("enable_skill", [False, True])
+@pytest.mark.parametrize(
+    ("enable_skill", "enable_semantic"), [(False, False), (True, False), (True, True)]
+)
 @pytest.mark.parametrize("enable_probe", [False, True])
 def test_optional_code_tools_registration_is_independent_of_feedback(
-    tmp_path, monkeypatch, fake_single_arm_primitives, enable_skill, enable_probe
+    tmp_path,
+    monkeypatch,
+    fake_single_arm_primitives,
+    enable_skill,
+    enable_semantic,
+    enable_probe,
 ):
     monkeypatch.setattr(
         templates, "default_variables", lambda: {"output_dir": str(tmp_path)}
@@ -494,14 +502,19 @@ def test_optional_code_tools_registration_is_independent_of_feedback(
         argv.append("--libero-transfer-skill")
     if enable_probe:
         argv.append("--libero-depth-probe")
+    if enable_semantic:
+        argv.extend(["--molmo-endpoint", "http://127.0.0.1:8115"])
     args = parser.parse_args(argv)
+    runtime_kwargs = {"env": object()}
+    if enable_semantic:
+        runtime_kwargs.update(robot_spec._molmo_clients(args, object()))
     tools_by_feedback = []
     for feedback in ("legacy", "stream"):
         args.code_feedback = feedback
         config = configure_policy(spec.parse_config(args), args)
         robot = robot_spec.get_toolkit(
             config=config,
-            runtime_kwargs={"env": object()},
+            runtime_kwargs=runtime_kwargs,
             dashboard_events=NullDashboardEventSink(),
             state_output_dir=tmp_path / feedback,
         )
@@ -516,6 +529,8 @@ def test_optional_code_tools_registration_is_independent_of_feedback(
         )
         assert bool(guidance["Tabletop transfer skill"]) is enable_skill
         assert ("transfer_from_image" in tools_by_feedback[-1]) is enable_skill
+        assert bool(guidance["Semantic transfer"]) is enable_semantic
+        assert ("transfer" in tools_by_feedback[-1]) is enable_semantic
         assert bool(guidance["Depth measurements"]) is (
             enable_probe and feedback == "stream"
         )
@@ -739,6 +754,79 @@ def test_transfer_rejections_preserve_the_observation_step(tmp_path):
     stale = robot.execute_tool("transfer_from_image", args)
     assert "stale" in stale.data["error"]
     assert state.latest_step == 0
+
+
+@pytest.mark.parametrize("ambiguous", [False, True])
+def test_semantic_transfer_requires_same_frame_identity(tmp_path, ambiguous):
+    state = EnvState(tmp_path)
+    rows, cols = np.indices((96, 96))
+    target = (rows >= 12) & (rows < 28) & (cols >= 12) & (cols < 28)
+    receiver = (rows >= 55) & (rows < 85) & (cols >= 55) & (cols < 85)
+    world = np.stack(
+        (cols * 0.004, rows * 0.004, 0.1 + target * 0.018 + receiver * 0.09), -1
+    )
+    with state.record_step(state={}, extras={"episode_id": "episode-a"}):
+        state.save("agentview_high.png", np.zeros((96, 96, 3), dtype=np.uint8))
+        state.save("agentview_world_high.npz", world)
+    robot = object.__new__(toolkit.LiberoToolkit)
+    Toolkit.__init__(
+        robot, state=state, memory=None, dashboard_events=NullDashboardEventSink()
+    )
+    args = {
+        "observation": {
+            "episode": "episode-a",
+            "step": 0,
+            "camera": "agentview",
+            "resolution": "high",
+        },
+        "target": "carton next to the cup",
+        "destination": "woven container by the wall",
+    }
+    calls = []
+
+    def segment(image, *, text_prompt, point):
+        is_target = text_prompt == args["target"] or point == [20, 20]
+        return Sam3Result(found=True, mask=target if is_target else receiver)
+
+    def ground(image, query):
+        if query == args["target"]:
+            xy = (38, 22) if ambiguous else (20, 20)
+        else:
+            xy = (70, 70)
+        return MolmoResult(found=True, point_xy=xy, image_size=(96, 96))
+
+    def pick_place(**kwargs):
+        calls.append(kwargs)
+        return ToolResult(data={"terminated": True})
+
+    robot._transfer_grounder = SimpleNamespace(ground=ground)
+    robot._primitives = toolkit.libero_tools.LiberoPrimitives(
+        env=SimpleNamespace(terminated=False, truncated=False),
+        model=None,
+        sam3_client=SimpleNamespace(segment=segment),
+        check_cancelled=robot.raise_if_cancelled,
+    )
+    robot._primitives.pick_place = pick_place
+    robot.add_tool(robot._transfer)
+    robot.get_env_state = lambda **kwargs: ToolResult(data={})
+
+    result = robot.execute_tool("transfer", args)
+    if ambiguous:
+        assert calls == []
+        assert state.latest_step == 0
+        assert result.data["status"] == "needs_confirmation"
+        assert len(result.data["evidence"]["target"]["candidates"]) == 2
+        assert result.data["candidate_artifact"] in state.get(0).artifacts
+        assert result.images
+        confirmation = {"target_point": [20, 20], "destination_point": [70, 70]}
+        wrong_episode = {**args["observation"], "episode": "previous-episode"}
+        assert robot.execute_tool(
+            "transfer", {**args, **confirmation, "observation": wrong_episode}
+        ).is_error
+        result = robot.execute_tool("transfer", {**args, **confirmation})
+    assert len(calls) == 1
+    assert calls[0]["pick_xyz"] == pytest.approx([0.078, 0.078, 0.109])
+    assert calls[0]["place_xyz"] == pytest.approx([0.278, 0.278, 0.225])
 
 
 def test_parallel_segments_preserve_artifacts_without_capturing_state(
