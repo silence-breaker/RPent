@@ -31,6 +31,7 @@ import numpy as np
 from PIL import Image
 
 from robots.libero import tools as libero_tools
+from robots.libero.skills.linear_pull.tools import LinearPullSkill
 from robots.libero.skills.transfer.tools import TransferSkill
 from rpent.dashboard.events import DashboardEventSink
 from rpent.session import EnvState, StepRecord
@@ -68,6 +69,7 @@ class LiberoToolkit(Toolkit):
         transfer_grounder: VisualGrounder | None = None,
         enable_pick_place: bool = False,
         enable_depth_probe: bool = False,
+        enable_pull_skill: bool = False,
     ) -> None:
         if mode not in {"evaluation", "exploration"}:
             raise ValueError(f"unsupported LIBERO toolkit mode: {mode!r}")
@@ -108,6 +110,8 @@ class LiberoToolkit(Toolkit):
             self.add_tool(transfer.transfer_from_image)
             if transfer_grounder is not None:
                 self.add_tool(transfer.transfer)
+        if enable_pull_skill:
+            self.add_tool(LinearPullSkill(state, self._primitives).pull_from_image)
         self._geometry = None
         if generic_tools:
             from components.tools.rgbd.back_project import back_project

@@ -142,6 +142,17 @@ class LiberoPrimitives:
         self._step_env(action)
         return ToolResult(data={"executed_steps": 1})
 
+    def camera_world_map(self, camera: str, size: int) -> tuple[np.ndarray, dict]:
+        """Render calibrated depth and back-project it without saving a step."""
+        self._check_cancelled()
+        _, depth = self.env.render_camera(camera, height=size, width=size, depth=True)
+        calibration = self.env.get_camera_meta(camera, size, size)
+        if calibration is None:
+            raise ValueError(f"Camera {camera} has no calibration")
+        return _world_from_depth(
+            _metric_depth(depth, calibration)[::-1], calibration
+        ), calibration
+
     def reset_episode(self, reason: str = "") -> dict:
         """Restart an episode and return an explore-tool-compatible result."""
         self.reset()
@@ -645,6 +656,8 @@ class LiberoPrimitives:
         *,
         target_pitch: float | None = None,
         target_yaw: float | None = None,
+        target_quat: Annotated[list[float], Field(min_length=4, max_length=4)]
+        | None = None,
         gripper: float = -1.0,
         step_clip: float = 0.02,
         pitch_step: float = 0.08,
@@ -660,6 +673,7 @@ class LiberoPrimitives:
             xyz: World-frame target [x, y, z] in meters
             target_pitch: Absolute pitch target, rad
             target_yaw: Absolute yaw target, rad
+            target_quat: World-frame XYZW quaternion, exclusive with pitch and yaw.
             gripper: Gripper command held during the move (default -1)
             step_clip: Per-step Δxyz cap, m (default 0.02)
             pitch_step: Per-step pitch clip, rad (default 0.08)
@@ -670,6 +684,12 @@ class LiberoPrimitives:
             max_steps: Step budget (default 150)
         """
         from scipy.spatial.transform import Rotation as _R
+
+        orientation = None
+        if target_quat is not None:
+            if target_pitch is not None or target_yaw is not None:
+                raise ValueError("Use target_quat or pitch/yaw angles")
+            orientation = _R.from_quat(target_quat)
 
         def _pitch_of(q):
             R = _R.from_quat([q[0], q[1], q[2], q[3]]).as_matrix()
@@ -705,7 +725,17 @@ class LiberoPrimitives:
                     "p_err": round(p_err, 3),
                 }
             )
-            if dist < tol and abs(p_err) < ori_tol and abs(y_err) < ori_tol:
+            rotvec = (
+                (orientation * _R.from_quat(q).inv()).as_rotvec()
+                if orientation is not None
+                else None
+            )
+            rotation_error = (
+                np.linalg.norm(rotvec)
+                if rotvec is not None
+                else max(abs(p_err), abs(y_err))
+            )
+            if dist < tol and rotation_error < ori_tol:
                 break
             action = np.zeros(7, dtype=np.float32)
             sd = np.clip(diff, -step_clip, step_clip)
@@ -716,6 +746,8 @@ class LiberoPrimitives:
             action[5] = float(
                 np.clip(np.clip(y_err, -yaw_step, yaw_step) / 0.10, -1.0, 1.0)
             )
+            if orientation is not None:
+                action[3:6] = np.clip(rotvec, -pitch_step, pitch_step) / 0.5
             action[6] = float(gripper)
             self._step_env(action)
             if self.env.terminated or self.env.truncated:
@@ -728,6 +760,15 @@ class LiberoPrimitives:
                 "final_eef_pos": [round(float(x), 4) for x in final],
                 "final_dist_m": round(float(np.linalg.norm(target - final)), 4),
                 "final_pitch": round(_pitch_of(fq), 4),
+                **(
+                    {
+                        "final_rotation_error_rad": float(
+                            (orientation * _R.from_quat(fq).inv()).magnitude()
+                        )
+                    }
+                    if orientation is not None
+                    else {}
+                ),
                 "steps_used": step + 1,
                 "terminated": self.env.terminated,
                 "truncated": self.env.truncated,
