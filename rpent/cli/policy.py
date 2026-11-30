@@ -16,7 +16,7 @@
 
 from argparse import Namespace
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -32,6 +32,16 @@ def validate_policy_options(args: Namespace, robot: RobotSpec) -> None:
     """Check policy capabilities before starting robot services."""
     if args.policy_mode == "code":
         bubblewrap()
+    if getattr(args, "code_grasp_review", False) and (
+        args.policy_mode != "code"
+        or args.planner != "claude_code"
+        or not args.model
+        or args.no_images
+    ):
+        raise ValueError(
+            "--code-grasp-review requires code policy, the Claude Code planner, "
+            "an explicit model and enabled images"
+        )
     if not args.no_am:
         return
     if args.policy_mode != "code":
@@ -63,16 +73,24 @@ def planner_policy(
         return
 
     feedback = getattr(args, "code_feedback", "legacy")
-    policy = CodePolicyTools(
-        toolkit,
-        output_dir=output_dir,
-        timeout_s=args.code_timeout_s,
-        max_calls=args.code_max_calls,
-        include_images=not args.no_images,
-        compact_feedback=feedback == "compact",
-        stream_feedback=feedback == "stream",
-    )
-    try:
+    with ExitStack() as stack:
+        reviewer = None
+        if getattr(args, "code_grasp_review", False):
+            from rpent.planner.grasp_review import GraspReviewer
+
+            reviewer = GraspReviewer(args.model)
+            stack.callback(reviewer.close)
+        policy = CodePolicyTools(
+            toolkit,
+            output_dir=output_dir,
+            timeout_s=args.code_timeout_s,
+            max_calls=args.code_max_calls,
+            include_images=not args.no_images,
+            compact_feedback=feedback == "compact",
+            stream_feedback=feedback == "stream",
+            grasp_reviewer=reviewer,
+        )
+        stack.callback(policy.close)
         yield (
             policy,
             {
@@ -83,5 +101,3 @@ def planner_policy(
                 "code_policy_api": code_policy_api_reference(policy.robot_tools()),
             },
         )
-    finally:
-        policy.close()

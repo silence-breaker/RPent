@@ -157,3 +157,11 @@ done
 当前 `--code-feedback stream` 启用首图、紧凑反馈、显式返图和后端认证的自动结束，并在 Claude 路径关闭宿主工具。复跑既有技能实验时追加 `--libero-transfer-skill`，实验记录会保存该配置。对照组和实验组可使用相同的机器人动作工具集合。
 
 下一组消融在固定模型、任务、初始状态、原生判定和动作工具集合的条件下成对比较反馈模式。首图、图像预算、会话压缩和上下文用量是待测因素。技能组单独统计，主要实验覆盖圆柱、扁盒和不同动作结构，并保留恢复与失败。报告原生成功率、端到端秒数、planner 等待秒数及轮数，等待占比作为辅助指标。
+
+## 10. 只读抓取判断
+
+`--code-grasp-review` 在 Claude Code 和 PyRUA 模式下显式启用实验工具。任务启动时预热一个独立 Claude SDK 进程。每次判断只提交目标短描述、夹紧前和抬升后的同名相机 PNG。第二次及后续判断先发本地 `/clear`，验证会话 ID 改变且清空未调用模型。检查进程没有宿主工具或 MCP 服务，关闭会话持久化，使用单独的临时目录。主 planner 的上下文以及内层判断图像不会经这个工具转发给另一方。
+
+每个 cell 最多发一次视觉判断，等待上限为 8 秒。输入需来自同一已记录 episode，抬升后的 step 必须是当前观测。缺图、旧观测、隔离失败、非法输出和超时返回 `uncertain`。模型给出的 `held` 与 `not_held` 是辅助证据。工具只读取录制帧，cell 继续负责分支和恢复。已发出的检查在 `code_policy/calls.jsonl` 保留 `subplanner_elapsed_s`，汇报总决策等待时把它加回主 planner 非 cell 等待。
+
+用 `deepseek-v4.1-flash-1017` 验证，同一进程连接约 0.36 秒，`/clear` 约 0.05 秒、API 时间为 0。清空后会话 ID 改变，模型无法复述清空前人工植入的随机值。使用历史仿真录制帧，低分辨率主视图两次成功抓取判断分别为 `not_held` 和 8 秒超时，一次空抓返回 `not_held`，耗时约 3.9 秒。腕部原图的成功抓取判断正确，耗时约 5.8 秒，空抓被判为 `held`，耗时约 4.0 秒。样本包括空抓后的回放端点，尚未构成系统的判定标注集。185 项定向测试通过，视觉判断默认关闭。 [抓稳样本](/data/wj/RPent/results/agent-async-local-replay.brJDar/compact/states.json) · [空抓样本](/data/wj/RPent/results/agent-async-pick-place-replay.ox3wHk/console.log)
