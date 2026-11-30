@@ -238,3 +238,11 @@ done
 | `libero_object` / 0，字母汤罐 | 0 | 8 | 122.0 s | 94.64 s | 77.6% | [transcript](/data/wj/RPent/results/agent-async-grasp-plane-can.aEo6lV/run/transcript_object_t0_s0.json) |
 
 旧奶油奶酪盒 seed 0 运行在 planner 调用基础工具恢复后成功，耗时 146.2 秒、planner 等待 111.59 秒。新旧运行的提示、GPU 分配和 planner 选择的像素点有差异，耗时只作历史参考。字母汤罐的 8 轮主要花在首次动作前的目标消歧和几何复核。适用范围为可从上方夹取且周边支撑面可见的桌面物体。本轮通过 180 项定向单测与代码、机器人检查。
+
+## 14. 合并上游与语义搬运
+
+`feat/agent-async` 合入上游 `main` 的 `7c9e26f`。合并保留新组件路径、安装流程、ACP 共用会话与任务工具预算，并保留 PyRUA 的 Python 执行、首图、隔离配置和原生成功处理。第 10 节保留为历史实验记录。视觉抓取复核进程、`--code-grasp-review` 和 `robo.check_grasp` 已移除。
+
+模型无关的 LIBERO code policy 可组合 `--libero-transfer-skill --molmo-endpoint "$MOLMO_ENDPOINT"` 启用 `robo.transfer(observation, target, destination)`。两个描述使用任务中的自然语言。Molmo 像素与 SAM3 掩码一致时，工具从同一帧测量抓放位姿，沿用顶抓和容器开口的执行能力。目的地关系由 planner 根据任务决定。出现分歧时，两路候选点和标注 PNG 绑定当前观测，机器人保持原位。紧凑回包模式下可在同一 cell 用 `robo.request_image` 附图。planner 可回传所选的 `target_point` 和 `destination_point`，过期观测会被拒绝。
+
+全量单测通过 2810 项、跳过 8 项。最后补充的配置暴露与定位超时处理通过 218 项定向测试，代码、机器人和双语文档检查通过。合并后的 LIBERO-PRO 奶油奶酪任务用 Claude Code `deepseek-v4.1-flash-1017`、seed 0、隔离 stream 和基础工具达到原生成功，16 个 cell，端到端 203.4 秒，planner 等待 153.89 秒。这是合并回归。当前宿主缺少可用 Molmo 服务，语义搬运只验证了离线合同，字母汤罐与番茄酱罐的联机配对数据待测。 [合并回归](/data/wj/RPent/results/agent-async-upstream-smoke.v6r4Dn/run/transcript_object_task_t0_s0.json)
