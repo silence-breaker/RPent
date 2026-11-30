@@ -342,8 +342,8 @@ def _parse_config(args: argparse.Namespace) -> RunConfig:
     planner = getattr(args, "planner", None)
     args.libero_type = resolve_libero_type(args.suite, args.libero_type)
     no_am = getattr(args, "no_am", False)
-    if no_am and args.libero_type != "standard":
-        raise ValueError("--no-am supports standard LIBERO")
+    if no_am and args.libero_type not in ("standard", "pro"):
+        raise ValueError("--no-am supports standard LIBERO and LIBERO-PRO")
     am = select_optional_am(args, "libero")
     wam = am if am is not None and am.is_wam else None
     policy_kind = None if no_am else "wam" if wam else "vla"

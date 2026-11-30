@@ -130,6 +130,22 @@ done
 
 ## 8. 审查修复与迁移
 
-像素搬运接收显式 `observation`，包含 `episode`、`step`、`camera` 和 `resolution`。首图从存在完整配对的 RGB-D 数据中选择，并带上实际尺寸。恢复时可通过 `view_env_state` 获取引用。任务内 reset 会生成新的 episode 标识，分割使用固定分辨率，坐标图缺失时返回错误。定向测试覆盖首图回退和固定引用拒绝回退。
+像素搬运接收显式 `observation`，包含 `episode`、`step`、`camera` 和 `resolution`。首图从存在完整配对的 RGB-D 数据中选择，并带上实际尺寸。恢复时可通过 `view_env_state` 获取引用。任务内 reset 会生成新的 episode 标识，分割使用固定分辨率，坐标图缺失时返回错误。188 项定向测试通过，覆盖首图回退和固定引用拒绝回退。
 
-搬运工具在动作前拒绝过期引用、缺失坐标或不可信测量时保留当前 step，工具调用记录仍包含错误。已进入动作执行的故障继续采集现场。自动结束由 Toolkit 的 `native_completion` 为新观测给出成功摘要，标准 LIBERO 以吸收式终止认证成功。
+搬运工具在动作前拒绝过期引用、缺失坐标或不可信测量时保留当前 step，工具调用记录仍包含错误。已进入动作执行的故障继续采集现场。自动结束由 Toolkit 的 `native_completion` 为新观测给出成功摘要，标准 LIBERO 以吸收式终止认证成功。113 项相关测试通过。
+
+迁移范围限于 RPent 已有的 benchmark。LIBERO-PRO 共用当前的 LIBERO Toolkit、控制原语和原生终止判定，开放无动作模型配置后可以使用同一条 PyRUA 路径。
+
+### LIBERO-PRO 验证
+
+标准 LIBERO 和 PRO 都使用 Claude Code `deepseek-v4.1-flash-1017`、`--policy-mode code --no-am --code-feedback stream`。任务和 seed 均为 0，原生步数上限为 900，planner 轮数上限为 30，超时为 300 秒。PRO 环境使用宿主已有的 LIBERO-PRO 包和 `LIBERO_CONFIG_PATH=/data/wj/RPent/cosmos/liberopro-config`，启动日志确认实际启用了相应语言和任务扰动。
+
+| Suite | 任务变体 | 原生成功 | Planner 轮数 | 端到端 | Planner 等待 | 占比 |
+| --- | --- | --- | ---: | ---: | ---: | ---: |
+| `libero_object` | 标准回归 | 是 | 1 | 33.3 s | 10.05 s | 30.2% |
+| `libero_object_lan` | 语言扰动 | 是 | 3 | 51.6 s | 27.71 s | 53.7% |
+| `libero_object_task` | 搬运奶油奶酪 | 是 | 15 | 146.2 s | 111.59 s | 76.3% |
+
+语言扰动运行确认了带引用的搬运工具可以直接完成动作。奶油奶酪运行在首次下探未收敛后通过基础工具恢复。两个 PRO 变体验证了功能迁移，planner 占比均超过 40%。单次运行未构成 PRO 性能 A/B。 [标准回归](/data/wj/RPent/results/agent-async-rgbd-regression.vQFOVE/run/transcript_object_t0_s0.json) · [语言扰动](/data/wj/RPent/results/agent-async-pro-lan.ckEgKt/run/transcript_object_lan_t0_s0.json) · [任务扰动](/data/wj/RPent/results/agent-async-pro.w1EPLM/run/transcript_object_task_t0_s0.json)
+
+191 项定向测试通过，覆盖标准 LIBERO 和 PRO 的无动作模型服务选择、工具契约和 PyRUA 执行。最终全量单测 2648 项通过、8 项跳过。复跑 PRO 时，沿用第 6 节的命令，把类型改为 `pro`，suite 设为 `libero_object_lan` 或 `libero_object_task`。

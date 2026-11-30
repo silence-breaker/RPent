@@ -137,7 +137,12 @@ def test_wam_configuration_and_toolkit_use_local_memory(tmp_path, monkeypatch, b
 
 
 @pytest.mark.parametrize("backend", ["pi05", "cosmos-policy"])
-def test_no_am_runtime_starts_only_environment_and_sam3(tmp_path, monkeypatch, backend):
+@pytest.mark.parametrize(
+    "suite, variant", [("libero_object", "standard"), ("libero_object_task", "pro")]
+)
+def test_no_am_runtime_starts_only_environment_and_sam3(
+    tmp_path, monkeypatch, backend, suite, variant
+):
     parser = argparse.ArgumentParser()
     parser.add_argument("--output-dir")
     parser.add_argument("--memory-profile")
@@ -147,9 +152,10 @@ def test_no_am_runtime_starts_only_environment_and_sam3(tmp_path, monkeypatch, b
     spec = robot_spec.get_robot_spec()
     spec.add_cli_args(parser, False)
     args = parser.parse_args(
-        ["--suite", "libero_object", "--task", "0", "--no-am", "--am-backend", backend]
+        ["--suite", suite, "--task", "0", "--no-am", "--am-backend", backend]
     )
     config = spec.parse_config(args)
+    assert args.libero_type == variant
     assert config.task_desc["policy_kind"] is None
     assert config.task_desc["policy_backend"] is None
     components = {
