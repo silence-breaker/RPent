@@ -14,14 +14,19 @@
 
 """Planner guidance for the LIBERO linear pull skill."""
 
-LINEAR_PULL = """
-For a visible handle on a sliding drawer, use the calibrated agentview image.
-In a single cell call
-robo.pull_from_image(observation=<current reference>, handle_point=[row, col],
-face_point=[row, col]).
-Select the center of the exposed bar and a flat patch on that same moving
-drawer front, to one side of the bar at about the same world height. Avoid
-the fixed cabinet frame, seams, and neighboring drawers. The skill estimates the approach and
-pull direction from depth, then checks whether the drawer moves with the
-gripper. Use basic tools when the handle or the front face is occluded.
+LINEAR_PULL_FIRST_ACTION = (
+    "If the task calls for pulling a sliding drawer and its handle is visible, "
+    "call robo.pull_from_image(observation=<reference in this overview>, "
+    "handle_point=[row, col]) in your first cell. Click the target handle's bar "
+    "center on this image. The skill measures depth and executes the pull."
+)
+
+LINEAR_PULL = (
+    LINEAR_PULL_FIRST_ACTION
+    + """
+For this task, start with the skill before segment, back_project, or motion
+primitives. Use the default travel limit. If localization asks for a face_point,
+retry with a flat patch beside the handle on the same moving panel. Inspect a
+fresh observation after motion before attempting recovery.
 """
+)

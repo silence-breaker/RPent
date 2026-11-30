@@ -61,28 +61,79 @@ def _finite(points: np.ndarray) -> np.ndarray:
 
 
 def measure_pull_geometry(
-    world: np.ndarray, handle_point: list[int], face_point: list[int]
+    world: np.ndarray, handle_point: list[int], face_point: list[int] | None = None
 ) -> PullGeometry:
     """Fit a vertical face around a selected pixel and locate its protruding handle.
 
     Args:
         world: Calibrated array of world XYZ per pixel in metres.
         handle_point: Row and column on the center of a visible handle.
-        face_point: Row and column on the same moving front, beside the handle.
+        face_point: Optional point on the moving front. Otherwise fit nearby patches.
 
     Raises:
         ValueError: A selection is invalid or its geometry is ambiguous.
     """
-    face = _finite(_patch(world, face_point, max(2, world.shape[0] // 100)))
     handle_patch = _patch(world, handle_point, max(1, world.shape[0] // 256))
     anchor = world[tuple(handle_point)].astype(float)
     handle = _finite(
         handle_patch[np.linalg.norm(handle_patch - anchor, axis=1) < 0.012]
     )
-    if len(face) < 12 or len(handle) < 3:
-        raise ValueError("Insufficient depth on the front or handle")
-    surface = np.median(face, axis=0)
+    if len(handle) < 3:
+        raise ValueError("Insufficient depth on the handle")
     center = np.median(handle, axis=0)
+    radius = max(2, world.shape[0] // 100)
+    if face_point is not None:
+        return _fit_front(_finite(_patch(world, face_point, radius)), center)
+
+    row, col = handle_point
+    height, width = world.shape[:2]
+    candidates = []
+    for r in range(max(0, row - 7 * radius), min(height, row + 7 * radius + 1), radius):
+        for c in range(
+            max(0, col - 7 * radius), min(width, col + 7 * radius + 1), radius
+        ):
+            if abs(float(world[r, c, 2]) - center[2]) > 0.023:
+                continue
+            try:
+                candidate = _fit_front(_finite(_patch(world, [r, c], radius)), center)
+            except ValueError:
+                continue
+            distance = np.linalg.norm(candidate.surface - center)
+            if distance <= 0.11 and abs(candidate.surface[2] - center[2]) <= 0.023:
+                candidates.append(candidate)
+
+    if candidates:
+        axes = np.stack([candidate.axis for candidate in candidates])
+        offsets = np.array([candidate.protrusion for candidate in candidates])
+        agreement = (axes @ axes.T > 0.985) & (
+            np.abs(offsets[:, None] - offsets) < 0.008
+        )
+        votes = agreement.sum(axis=1)
+        best = votes.argmax()
+        if votes[best] >= 3 and 2 * votes[best] > len(candidates):
+            consistent = agreement[best]
+            axis = np.median(axes[consistent], axis=0)
+            axis /= np.linalg.norm(axis)
+            protrusion = float(np.median(offsets[consistent]))
+            surface = min(
+                (
+                    candidate.surface
+                    for candidate, keep in zip(candidates, consistent, strict=True)
+                    if keep
+                ),
+                key=lambda point: abs(np.linalg.norm(point - center) - 0.04),
+            )
+            surface = surface + (float((center - surface) @ axis) - protrusion) * axis
+            return PullGeometry(surface, center, axis, protrusion)
+    raise ValueError(
+        "Front plane is ambiguous. Select face_point on the same moving panel"
+    )
+
+
+def _fit_front(face: np.ndarray, center: np.ndarray) -> PullGeometry:
+    if len(face) < 12:
+        raise ValueError("Insufficient depth on the front")
+    surface = np.median(face, axis=0)
     face = face[np.linalg.norm(face - surface, axis=1) < 0.06]
     if len(face) < 12 or np.linalg.norm(center - surface) > 0.20:
         raise ValueError("Select a flat front patch beside the handle")
@@ -110,7 +161,8 @@ class LinearPullSkill:
         self,
         observation: RGBDFrameRef,
         handle_point: Annotated[list[int], Field(min_length=2, max_length=2)],
-        face_point: Annotated[list[int], Field(min_length=2, max_length=2)],
+        face_point: Annotated[list[int], Field(min_length=2, max_length=2)]
+        | None = None,
         travel_m: Annotated[float, Field(ge=0.035, le=0.22)] = 0.18,
     ) -> ToolResult:
         """Grasp a visible horizontal bar on a sliding front and pull it outward.
@@ -118,7 +170,8 @@ class LinearPullSkill:
         Args:
             observation: Current calibrated agentview RGB-D frame reference.
             handle_point: [row, col] centered on the exposed handle bar.
-            face_point: [row, col] on the same moving front, beside the bar.
+            face_point: Optional [row, col] on the same moving front. Use when
+                automatic plane fitting returns an ambiguity.
             travel_m: Upper bound on the pull distance in metres.
         """
         record = self._state.latest_record()
@@ -171,7 +224,7 @@ class LinearPullSkill:
         )
         grasp = geometry.handle - min(0.018, geometry.protrusion * 0.55) * axis
         pregrasp = geometry.handle + 0.065 * axis
-        ready = pregrasp + 0.07 * up
+        ready = geometry.handle + 0.105 * axis + 0.12 * up
         moves = []
         phase = "approach"
 
@@ -188,6 +241,19 @@ class LinearPullSkill:
             if error and not env.terminated:
                 data["error"] = error
             return ToolResult(data=data)
+
+        move = primitives.move_to(
+            xyz=ready.tolist(),
+            gripper=-1,
+            tol=0.012,
+            step_clip=0.018,
+            max_steps=100,
+        ).data
+        moves.append(move)
+        if env.terminated or env.truncated:
+            return outcome()
+        if move["final_dist_m"] > 0.015:
+            return outcome("Clearance waypoint did not converge")
 
         for target in (ready, pregrasp, grasp):
             move = primitives.move_pose(

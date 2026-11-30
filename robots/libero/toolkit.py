@@ -31,6 +31,7 @@ import numpy as np
 from PIL import Image
 
 from robots.libero import tools as libero_tools
+from robots.libero.skills.linear_pull.prompts import LINEAR_PULL_FIRST_ACTION
 from robots.libero.skills.linear_pull.tools import LinearPullSkill
 from robots.libero.skills.transfer.tools import TransferSkill
 from rpent.dashboard.events import DashboardEventSink
@@ -361,6 +362,11 @@ class LiberoToolkit(Toolkit):
                         "eef_xyz": record.state.get("robot0_eef_pos"),
                         "gripper_qpos": record.state.get("robot0_gripper_qpos"),
                         "object_names": record.state.get("object_names"),
+                        **(
+                            {"skill_guidance": LINEAR_PULL_FIRST_ACTION}
+                            if "pull_from_image" in self._tools
+                            else {}
+                        ),
                     },
                     images=[image],
                 )

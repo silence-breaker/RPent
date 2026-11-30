@@ -640,6 +640,7 @@ def test_initial_rgbd_frame_requires_matching_projection(tmp_path):
         state.save("agentview_world.npz", np.ones((4, 6, 3)))
     robot = object.__new__(toolkit.LiberoToolkit)
     robot._state = state
+    robot._tools = {}
     result = robot.initial_planner_observation(requested=True)
     assert result.data["image_size"] == [4, 6]
     assert result.data["observation"] == {
@@ -648,6 +649,12 @@ def test_initial_rgbd_frame_requires_matching_projection(tmp_path):
         "camera": "agentview",
         "resolution": "low",
     }
+    assert "skill_guidance" not in result.data
+    robot._tools["pull_from_image"] = toolkit.LinearPullSkill.pull_from_image
+    assert (
+        "robo.pull_from_image"
+        in robot.initial_planner_observation(requested=True).data["skill_guidance"]
+    )
 
 
 def test_depth_probe_pins_frame_and_loads_projection_once(tmp_path, monkeypatch):

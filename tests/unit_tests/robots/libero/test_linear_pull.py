@@ -22,7 +22,10 @@ from robots.libero.skills.linear_pull.tools import measure_pull_geometry
 
 
 @pytest.mark.parametrize("yaw", [-75, 0, 34, 165])
-def test_linear_pull_follows_front_normal(yaw: float) -> None:
+@pytest.mark.parametrize("face_point", [[60, 75], None])
+def test_linear_pull_follows_front_normal(
+    yaw: float, face_point: list[int] | None
+) -> None:
     row, col = np.mgrid[:100, :100]
     world = np.stack((col * 0.002, np.zeros_like(row), 1 + row * 0.002), axis=-1)
     world[55:66, 35:56, 1] = 0.027
@@ -31,7 +34,7 @@ def test_linear_pull_follows_front_normal(yaw: float) -> None:
     measured = measure_pull_geometry(
         rotation.apply(world.reshape(-1, 3)).reshape(world.shape) + offset,
         [60, 45],
-        [60, 75],
+        face_point,
     )
     np.testing.assert_allclose(measured.axis, rotation.apply([0, 1, 0]), atol=1e-6)
     np.testing.assert_allclose(
