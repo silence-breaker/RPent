@@ -18,11 +18,14 @@ from __future__ import annotations
 
 import json
 import math
+import struct
 import time
 from dataclasses import replace
 from functools import partial
 from pathlib import Path
 from typing import Any, Literal
+
+from pydantic import ValidationError
 
 from rpent.code_policy.runtime import CodeSession
 from rpent.dashboard.events import NullDashboardEventSink
@@ -36,6 +39,9 @@ MEMORY_TOOLS = frozenset({"read_text_file", "write_text_file", "list_dir"})
 OPERATOR_TOOLS = frozenset({"request_scene_reset", "request_operator_verdict"})
 MAX_IMAGES = 8
 MAX_IMAGE_BYTES = 16 * 1024 * 1024
+MAX_REQUESTED_IMAGES = 2
+MAX_REQUESTED_IMAGE_BYTES = 2 * 1024 * 1024
+MAX_COMPACT_OUTPUT_CHARS = 4096
 
 
 class CodePolicyTools(Toolkit):
@@ -56,6 +62,8 @@ class CodePolicyTools(Toolkit):
         timeout_s: float = 120.0,
         max_calls: int = 100,
         include_images: bool = True,
+        compact_feedback: bool = False,
+        stream_feedback: bool = False,
     ) -> None:
         if not math.isfinite(timeout_s) or timeout_s <= 0:
             raise ValueError("code timeout must be finite and positive")
@@ -67,9 +75,15 @@ class CodePolicyTools(Toolkit):
             for item in toolkit.list_tools()
             if item.name not in MEMORY_TOOLS
         }
-        if "python" in self._declarations:
+        if "python" in self._declarations or (
+            (compact_feedback or stream_feedback)
+            and include_images
+            and "request_image" in self._declarations
+        ):
             raise ValueError("Robot tools conflict with the code-policy API")
         self._include_images = include_images
+        self._compact_feedback = compact_feedback or stream_feedback
+        self._stream_feedback = stream_feedback
         self._timeout_s = timeout_s
         self._max_calls = max_calls
         self._output_dir = Path(output_dir) / "code_policy"
@@ -78,7 +92,9 @@ class CodePolicyTools(Toolkit):
         self._cancel_error: Exception | None = None
         self._calls = 0
         self._images: list[bytes] = []
+        self._requested_images: dict[tuple[int, str], dict[str, Any]] = {}
         self._last_result: dict[str, Any] | None = None
+        self._last_tool: str | None = None
         self._finish_result: dict[str, Any] | None = None
         super().__init__(
             dashboard_events=NullDashboardEventSink(),
@@ -106,12 +122,68 @@ class CodePolicyTools(Toolkit):
                 )
 
     def robot_tools(self) -> tuple[Tool, ...]:
-        """Return the original declarations available through the Python proxy."""
-        return tuple(
+        """Return the declarations available through the Python proxy."""
+        declarations = tuple(
             item
             for item in self._declarations.values()
             if item.name not in OPERATOR_TOOLS
         )
+        if self._compact_feedback and self._include_images:
+            return (*declarations, self._request_image)
+        return declarations
+
+    @property
+    def allow_planner_host_tools(self) -> bool:
+        """Use the Python toolbox as the execution path in stream mode."""
+        return not self._stream_feedback and self._toolkit.allow_planner_host_tools
+
+    def initial_planner_observation(
+        self, *, requested: bool = False
+    ) -> ToolResult | None:
+        """Expose the recorded bootstrap observation in stream mode."""
+        if not self._stream_feedback or not self._include_images:
+            return None
+        return self._toolkit.initial_planner_observation(requested=True)
+
+    @tool(name="request_image", readonly=True)
+    def _request_image(self, step: int, artifact: str) -> ToolResult:
+        """Attach one recorded PNG to this cell's feedback, at native resolution.
+
+        Args:
+            step: Observation step. Use the step returned by a robot tool.
+            artifact: Exact PNG name from that observation's artifact list.
+        """
+        try:
+            record = self.state.get(step)
+            key = record.step_idx, artifact
+            if key in self._requested_images:
+                return ToolResult(data=self._requested_images[key])
+            if len(self._requested_images) >= MAX_REQUESTED_IMAGES:
+                return ToolResult(data={"error": "Cell can attach at most two images"})
+            if not artifact.endswith(".png") or artifact not in record.artifacts:
+                raise FileNotFoundError(artifact)
+            path = self.state.artifact_path(artifact, step=record.step_idx)
+            remaining = MAX_REQUESTED_IMAGE_BYTES - sum(map(len, self._images))
+            with path.open("rb") as file:
+                image = file.read(remaining + 1)
+            if len(image) > remaining:
+                return ToolResult(data={"error": "Cell image budget exceeded (2 MiB)"})
+            if len(image) < 24 or image[:16] != b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR":
+                return ToolResult(data={"error": f"Invalid PNG artifact {artifact!r}"})
+        except (LookupError, ValueError, OSError) as exc:
+            return ToolResult(
+                data={"error": f"Image unavailable at step {step}: {exc}"}
+            )
+        width, height = struct.unpack_from(">II", image, 16)
+        metadata = {
+            "step": record.step_idx,
+            "artifact": artifact,
+            "width": width,
+            "height": height,
+        }
+        self._requested_images[key] = metadata
+        self._images.append(image)
+        return ToolResult(data=metadata)
 
     @tool
     def python(self, code: str) -> ToolResult:
@@ -122,8 +194,28 @@ class CodePolicyTools(Toolkit):
         """
         self._calls = 0
         self._images = []
+        self._requested_images = {}
         self._last_result = None
+        self._last_tool = None
+        starting_step = self.state.latest_step
         result = self._session.execute(code, timeout_s=self._timeout_s)
+        if (
+            self._stream_feedback
+            and self._toolkit.finish_on_native_termination
+            and self._finish_result is None
+            and not result["interrupted"]
+            and self._calls < self._max_calls
+            and (record := self.state.latest_record()) is not None
+            and record.step_idx != starting_step
+            and record.terminated
+        ):
+            self._dispatch(
+                "finish",
+                {
+                    "status": "success",
+                    "summary": "Native environment reported success.",
+                },
+            )
         result.update(
             primitive_call_count=self._calls,
             last_tool_result=self._last_result,
@@ -137,7 +229,44 @@ class CodePolicyTools(Toolkit):
         if self._finish_result is not None:
             # Planners end on the finish payload; later cells are rejected.
             self._scheduler.cancel(close=True)
-            return ToolResult(data=self._finish_result, images=self._images)
+            return ToolResult(
+                data=self._finish_result,
+                images=[] if self._compact_feedback else self._images,
+            )
+        if self._compact_feedback:
+            for channel in ("stdout", "stderr"):
+                if len(result[channel]) > MAX_COMPACT_OUTPUT_CHARS:
+                    result[channel] = (
+                        result[channel][:MAX_COMPACT_OUTPUT_CHARS]
+                        + "\n[truncated; full output in the cell log]"
+                    )
+            record = self.state.latest_record()
+            if record is not None:
+                result.update(
+                    step=record.step_idx,
+                    terminated=record.terminated,
+                    truncated=record.truncated,
+                )
+            if self._last_result is not None:
+                result["last_tool_result"] = {
+                    "tool": self._last_tool,
+                    **{
+                        key: self._last_result[key]
+                        for key in (
+                            "error",
+                            "code",
+                            "success",
+                            "interrupted",
+                            "next_action",
+                            "found",
+                            "world_error",
+                            "step",
+                        )
+                        if key in self._last_result
+                    },
+                }
+            if self._requested_images:
+                result["images"] = list(self._requested_images.values())
         return ToolResult(data=result, images=self._images)
 
     def execute_tool(self, name: str, input_dict: dict[str, Any]) -> ToolResult:
@@ -168,7 +297,7 @@ class CodePolicyTools(Toolkit):
                 raise RuntimeError("Code-policy execution was cancelled")
         if self._finish_result is not None:
             raise RuntimeError("The task has finished; no further robot calls")
-        if not self._declarations[name].readonly:
+        if not self._compact_feedback and not self._declarations[name].readonly:
             self._images = []
         if self._calls >= self._max_calls:
             raise RuntimeError("Primitive call budget exhausted for this cell")
@@ -181,12 +310,29 @@ class CodePolicyTools(Toolkit):
             "arguments": arguments,
         }
         try:
+            if (
+                self._compact_feedback
+                and self._include_images
+                and name == "request_image"
+            ):
+                try:
+                    params = self._request_image.args_schema.model_validate(
+                        arguments, strict=True
+                    )
+                except ValidationError:
+                    entry["result"] = {
+                        "error": "request_image expects an integer step and PNG artifact name"
+                    }
+                else:
+                    entry["result"] = self._request_image(**params.model_dump()).data
+                return entry["result"]
             result = self._execute_robot_call(name, arguments)
             self._last_result = result.to_dict()
+            self._last_tool = name
             if verdict := finish_payload(name, result.data, is_error=result.is_error):
                 self._finish_result = verdict
             entry["result"] = self._last_result
-            if self._include_images and result.images:
+            if self._include_images and not self._compact_feedback and result.images:
                 images = []
                 size = 0
                 for image in result.images[:MAX_IMAGES]:

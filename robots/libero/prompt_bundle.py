@@ -42,8 +42,15 @@ def system_prompt(
 
 def code_system_prompt(variables: Mapping[str, object] | None = None) -> PromptNode:
     """Return operating guidance for Python cells."""
+    variables = variables or {}
     return code_parts.system_prompt(
-        policy_kind=(variables or {}).get("policy_kind", "vla")
+        policy_kind=variables.get("policy_kind", "vla"),
+        stream_feedback=bool(variables.get("stream_code_feedback")),
+        compact_images=bool(
+            variables.get("compact_code_feedback")
+            and variables.get("code_feedback_images")
+            and not (variables.get("generic_tools") or variables.get("geometry"))
+        ),
     )
 
 

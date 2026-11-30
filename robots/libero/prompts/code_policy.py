@@ -63,13 +63,61 @@ above. Use bounded `pi0_doubled` calls for contact-rich motion with scripted
 alignment between calls.
 """
 
+COMPACT_NO_AM = """
+For a pick-and-place task, use cells for localization, grasp and lift, and
+transport and release. Combine phases when their prerequisites are confirmed.
+In the initial cell, read `robo.view_env_state(step=-1, include_images=False)`,
+print `task_language`, and attach only `agentview_high.png` at that step
+(or `agentview.png` when the high-resolution view is absent).
 
-def system_prompt(*, policy_kind: str | None = "vla") -> dict[str, PromptNode]:
+Localize both the source and destination against that same step in one cell.
+Describe discriminative appearance or position in each SAM3 query. The score
+measures mask confidence; confirm the task identity from the selected view.
+If two queries select the same region or a mask disagrees with the view, use a
+positive point or one back-projection window on the visible object or container.
+For `back_project`, row is y down from the top, column is x from the left.
+Use the step, camera and resolution of the supplied PNG. A mask's world_xyz is
+a visible surface sample and can be biased toward the camera; use confirmed
+geometry to choose the grasp and release points.
+
+Put the approach, descent, close and lift in one bounded cell. Check the motion
+error and episode flags after each move. If the aperture or pose leaves the
+grasp uncertain, attach the wrist at the lift step before attempting transport.
+Put the clearance move, transfer, descent and release in one bounded cell.
+Stop as soon as native termination is reported and call finish in that cell.
+"""
+
+STREAM_NO_AM = """
+Use the recorded task, step and overview in the first message. For an upright
+cylindrical target and open container, select a visible point on the target lid
+by appearance. Pixel coordinates are [row, col] at the overview's dimensions.
+For this task shape, the first cell calls
+robo.transfer_from_image(step=step, point=[row, col], destination=<container>).
+It measures the lid, container opening and travel height, then performs
+checked motion. Use the initial state and overview already supplied.
+
+Native termination during the cell completes the task. On an unsuccessful
+transfer print the stop phase from log.result and select a current camera
+if needed for recovery. Use the standard primitives for other task shapes.
+When the initial overview is missing, request the calibrated agentview PNG.
+"""
+
+
+def system_prompt(
+    *,
+    policy_kind: str | None = "vla",
+    compact_images: bool = False,
+    stream_feedback: bool = False,
+) -> dict[str, PromptNode]:
     """Return LIBERO conventions and the selected control strategy."""
     return {
         "Observation, perception and motion": CONTROL,
         "Grasp strategy": {
-            None: SCRIPTED_GRASP,
+            None: STREAM_NO_AM
+            if compact_images and stream_feedback
+            else COMPACT_NO_AM
+            if compact_images
+            else SCRIPTED_GRASP,
             "wam": "Use bounded `robo.wam_act` chunks and check native termination.",
             "vla": VLA_SKILLS,
         }[policy_kind],

@@ -315,6 +315,22 @@ class Toolkit:
             for tool in self._tools.values()
         )
 
+    @property
+    def allow_planner_host_tools(self) -> bool:
+        """Allow the planner to expose its own filesystem and command tools."""
+        return True
+
+    @property
+    def finish_on_native_termination(self) -> bool:
+        """Whether native termination certifies task success."""
+        return False
+
+    def initial_planner_observation(
+        self, *, requested: bool = False
+    ) -> ToolResult | None:
+        """Return an opt-in observation for the initial planner request."""
+        return None
+
     def execute_tool(self, name: str, input_dict: dict[str, Any]) -> ToolResult:
         """Validate one call, execute it, and capture state for advancing tools."""
         tool = self._tools.get(name)

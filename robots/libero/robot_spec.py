@@ -213,6 +213,10 @@ def get_toolkit(
         attempts_per_session=attempts_per_session,
         state_output_dir=state_output_dir,
         policy_kind=config.task_desc.get("policy_kind", "vla"),
+        enable_pick_place=(
+            config.task_desc.get("policy_kind") is None
+            and config.prompt_vars.get("stream_code_feedback", False)
+        ),
     )
 
 

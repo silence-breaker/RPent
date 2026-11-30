@@ -24,12 +24,13 @@ no backend state of its own.
 from __future__ import annotations
 
 import asyncio
+import base64
 import contextlib
 import dataclasses
 import json
 import queue
 import time
-from collections.abc import Callable
+from collections.abc import AsyncIterable, Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -121,11 +122,17 @@ class ClaudeCodePlanner(Planner):
             raise ValueError(
                 "input_queue and dashboard_interaction cannot be used together"
             )
-        prompt = f"{system_prompt}\n\n{user_message}" if system_prompt else user_message
+        separate_system = not toolkit.allow_planner_host_tools
+        prompt = (
+            f"{system_prompt}\n\n{user_message}"
+            if system_prompt and not separate_system
+            else user_message
+        )
         return asyncio.run(
             self._solve_async(
                 prompt,
                 toolkit=toolkit,
+                system_prompt=system_prompt if separate_system else None,
                 max_turns=max_turns,
                 input_queue=input_queue,
                 dashboard_interaction=dashboard_interaction,
@@ -140,6 +147,7 @@ class ClaudeCodePlanner(Planner):
         *,
         toolkit: Toolkit,
         max_turns: int,
+        system_prompt: str | None = None,
         input_queue: queue.Queue[str | None] | None = None,
         dashboard_interaction: DashboardInteractionPort | None = None,
     ) -> PlannerResult:
@@ -149,6 +157,7 @@ class ClaudeCodePlanner(Planner):
         recorder = _Recorder(
             max_turns=max_turns, dashboard_events=self._dashboard_events
         )
+        observation = toolkit.initial_planner_observation()
         terminal = TerminalInteraction(input_queue) if input_queue is not None else None
         interaction = terminal if terminal is not None else dashboard_interaction
         init_output_dir(self._output_dir)
@@ -205,6 +214,7 @@ class ClaudeCodePlanner(Planner):
                     claude_agent_sdk,
                     toolkit=toolkit,
                     max_turns=max_turns,
+                    system_prompt=system_prompt,
                     on_tool_result=recorder.observe_tool_result,
                     run_id=run_id,
                 )
@@ -222,7 +232,9 @@ class ClaudeCodePlanner(Planner):
                     reader = asyncio.create_task(terminal.read_input())
                 # Human-supervised terminal sessions have no wall-clock cap.
                 await asyncio.wait_for(
-                    driver.run(prompt),
+                    driver.run(
+                        _initial_query(prompt, observation) if observation else prompt
+                    ),
                     timeout=None if terminal is not None else self._timeout_s,
                 )
                 error = recorder.error or driver.error
@@ -250,6 +262,9 @@ class ClaudeCodePlanner(Planner):
             final_response=None,
             stats={
                 **recorder.stats(),
+                "initial_observation_images": len(observation.images)
+                if observation
+                else 0,
                 **({"claude_trace": capture.stats} if capture else {}),
             },
             error=error or recorder.error,
@@ -263,12 +278,15 @@ class ClaudeCodePlanner(Planner):
         *,
         toolkit: Toolkit,
         max_turns: int,
+        system_prompt: str | None = None,
         on_tool_result: Callable[[str, ToolResult], None] | None = None,
         run_id: str | None = None,
     ) -> Any:
-        allowed = [
-            part for part in self._allowed_tools.replace(",", " ").split() if part
-        ]
+        allowed = (
+            self._allowed_tools.replace(",", " ").split()
+            if toolkit.allow_planner_host_tools
+            else []
+        )
         builtins = [name for name in allowed if "__" not in name]
         allowed.extend(
             add_mcp_prefix(declaration.name) for declaration in toolkit.list_tools()
@@ -279,10 +297,11 @@ class ClaudeCodePlanner(Planner):
         return sdk.ClaudeAgentOptions(
             cwd=self._repo_root,
             model=self._model,
+            system_prompt=system_prompt,
             max_turns=max_turns,
             max_budget_usd=self._max_budget_usd,
             max_buffer_size=_MAX_STREAM_BUFFER_BYTES,
-            tools=builtins or None,
+            tools=(builtins or None) if toolkit.allow_planner_host_tools else [],
             allowed_tools=list(dict.fromkeys(allowed)),
             mcp_servers={
                 "rpent": _build_rpent_server(
@@ -304,6 +323,35 @@ class ClaudeCodePlanner(Planner):
 # ---------------------------------------------------------------------------
 # SDK session driver
 # ---------------------------------------------------------------------------
+
+
+async def _initial_query(
+    prompt: str, observation: ToolResult
+) -> AsyncIterable[dict[str, Any]]:
+    yield {
+        "type": "user",
+        "message": {
+            "role": "user",
+            "content": [
+                {
+                    "type": "text",
+                    "text": f"{prompt}\n\nInitial recorded observation:\n{observation.to_text()}",
+                },
+                *[
+                    {
+                        "type": "image",
+                        "source": {
+                            "type": "base64",
+                            "media_type": "image/png",
+                            "data": base64.b64encode(image).decode("ascii"),
+                        },
+                    }
+                    for image in observation.images
+                ],
+            ],
+        },
+        "parent_tool_use_id": None,
+    }
 
 
 class _ClaudeSessionDriver:
@@ -331,7 +379,7 @@ class _ClaudeSessionDriver:
         self._interrupting = False
         self.error: str | None = None
 
-    async def run(self, prompt: str) -> None:
+    async def run(self, prompt: str | AsyncIterable[dict[str, Any]]) -> None:
         """Run one turn without input, or keep the same client for queued turns."""
         tasks: list[asyncio.Task[Any]] = []
         # Enter and exit the SDK context in the same task: its transport owns
@@ -364,7 +412,7 @@ class _ClaudeSessionDriver:
                     await asyncio.gather(*tasks, return_exceptions=True)
                     self._client = None
 
-    async def query(self, text: str) -> None:
+    async def query(self, text: str | AsyncIterable[dict[str, Any]]) -> None:
         """Submit one user turn after the previous turn has drained."""
         if not self._turn_done.is_set():
             raise RuntimeError("Cannot submit while a Claude turn is active")

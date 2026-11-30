@@ -559,9 +559,9 @@ def test_parallel_segments_preserve_artifacts_without_capturing_state(
     projection_barrier = threading.Barrier(calls, timeout=5)
     project = toolkit.libero_tools._mask_to_world
 
-    def project_together(mask, world_map):
+    def project_together(mask, world_map, *, measure=None):
         projection_barrier.wait()
-        return project(mask, world_map)
+        return project(mask, world_map, measure=measure)
 
     monkeypatch.setattr(toolkit.libero_tools, "_mask_to_world", project_together)
 

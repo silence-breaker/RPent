@@ -29,6 +29,7 @@ from rpent.planner.utils import agent_session as interactive
 from rpent.planner.utils.agent_runtime import AgentArtifacts
 from rpent.tools import ToolResult
 from rpent.tools.common import CommonTools
+from rpent.tools.toolkit import Toolkit as BaseToolkit
 
 
 @pytest.fixture
@@ -89,7 +90,10 @@ def test_queue_interrupt_and_continuation_share_one_session(
     sessions = []
     input_queue = queue.Queue()
 
-    class Toolkit:
+    class Toolkit(BaseToolkit):
+        def __init__(self):
+            super().__init__(dashboard_events=NullDashboardEventSink(), memory=None)
+
         @property
         def state(self):
             raise RuntimeError("toolkit has no environment state")
@@ -307,7 +311,10 @@ def test_claude_confirmed_finish_does_not_send_pending_input(
     queries = []
     verdict = {"_finish": True, "status": "failure", "summary": "operator aborted"}
 
-    class Toolkit:
+    class Toolkit(BaseToolkit):
+        def __init__(self):
+            super().__init__(dashboard_events=NullDashboardEventSink(), memory=None)
+
         @property
         def state(self):
             raise RuntimeError("toolkit has no environment state")

@@ -45,6 +45,8 @@ def configure_policy(config: RunConfig, args: Namespace) -> RunConfig:
     if getattr(args, "policy_mode", "tools") != "code":
         return config
     prompt_vars = {**config.prompt_vars, "policy_mode": "code"}
+    if getattr(args, "code_feedback", "legacy") == "stream":
+        prompt_vars["stream_code_feedback"] = True
     for name in ("memory_dir", "memory_inbox"):
         prompt_vars.pop(name, None)
     return replace(config, prompt_vars=prompt_vars, use_memory=False)
@@ -62,18 +64,24 @@ def planner_policy(
         yield toolkit, prompt_vars
         return
 
+    feedback = getattr(args, "code_feedback", "legacy")
     policy = CodePolicyTools(
         toolkit,
         output_dir=output_dir,
         timeout_s=args.code_timeout_s,
         max_calls=args.code_max_calls,
         include_images=not args.no_images,
+        compact_feedback=feedback == "compact",
+        stream_feedback=feedback == "stream",
     )
     try:
         yield (
             policy,
             {
                 **prompt_vars,
+                "compact_code_feedback": feedback != "legacy",
+                "stream_code_feedback": feedback == "stream",
+                "code_feedback_images": not args.no_images,
                 "code_policy_api": code_policy_api_reference(policy.robot_tools()),
             },
         )

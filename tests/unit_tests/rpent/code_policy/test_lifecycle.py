@@ -3,6 +3,7 @@
 
 """Persistent Python execution and cancellation across a real child process."""
 
+import json
 import socket
 import threading
 import time
@@ -11,6 +12,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 
 from rpent.cli.policy import planner_policy
@@ -216,6 +218,104 @@ def test_nested_call_cancelled_before_admission_has_no_execution_times(policy):
     assert child.started_at is None and child.ended_at is None
     assert child.feedback.data["code"] == "tool_cancelled"
     assert robot.observations == []
+
+
+def test_compact_cell_keeps_raw_results_and_attaches_only_selected_snapshots(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(logging_module, "_output_dir", tmp_path)
+    robot = _BlockingToolkit(tmp_path / "robot")
+    for shade in (0, 255):
+        with robot.state.record_step(state={}, terminated=bool(shade)):
+            robot.state.save("wrist.png", np.full((3, 5, 3), shade, dtype=np.uint8))
+            robot.state.save("agentview.png", np.zeros((3, 5, 3), dtype=np.uint8))
+    args = Namespace(
+        policy_mode="code",
+        code_feedback="compact",
+        code_timeout_s=10,
+        code_max_calls=10,
+        no_images=False,
+    )
+    with planner_policy(robot, args, tmp_path, {"policy_mode": "code"}) as (
+        provider,
+        variables,
+    ):
+        assert "robo.request_image" in variables["code_policy_api"]
+        assert "request_image" not in {item.name for item in provider.list_tools()}
+        no_image = provider.execute_tool("python", {"code": "robo.move(distance=1)"})
+        assert not no_image.images
+        result = provider.execute_tool(
+            "python",
+            {
+                "code": "first = robo.request_image(step=0, artifact='wrist.png')\n"
+                "print(first['width'], first['height'])\n"
+                "print(robo.move(distance=42)['distance'])\n"
+                "assert 'error' in robo.request_image(step=8, artifact='wrist.png')\n"
+                "assert 'error' in robo.request_image(step='0', artifact='wrist.png')\n"
+                "assert 'error' in robo.request_image(step=0, artifact='../wrist.png')\n"
+                "assert robo.request_image(step=0, artifact='wrist.png') == first\n"
+                "robo.request_image(step=-1, artifact='wrist.png')\n"
+                "assert 'error' in robo.request_image(step=0, artifact='agentview.png')\n"
+            },
+        )
+        end = provider.execute_tool(
+            "python",
+            {"code": "robo.request_image(step=0, artifact='wrist.png')\nrobo.finish()"},
+        )
+        assert end.data["_finish"] is True and not end.images
+    assert result.data["exception"] is None
+    assert result.data["stdout"] == "5 3\n42\n"
+    assert result.data["last_tool_result"] == {"tool": "move"}
+    assert result.data["step"] == 1 and result.data["terminated"]
+    assert result.data["images"] == [
+        {"step": step, "artifact": "wrist.png", "width": 5, "height": 3}
+        for step in (0, 1)
+    ]
+    assert result.images == [
+        robot.state.load_bytes("wrist.png", step=step) for step in (0, 1)
+    ]
+    cell_log = json.loads((tmp_path / "code_policy" / "cell_000002.json").read_text())
+    assert cell_log["last_tool_result"] == {"distance": 42}
+
+
+def test_stream_finishes_only_after_a_new_native_success(tmp_path, monkeypatch):
+    monkeypatch.setattr(logging_module, "_output_dir", tmp_path)
+
+    class Robot(_BlockingToolkit):
+        finish_on_native_termination = True
+
+        @tool
+        def finish(self, status: str, summary: str) -> ToolResult:
+            return ToolResult(
+                data={"_finish": True, "status": status, "summary": summary}
+            )
+
+        def get_env_state(self, *, command, result, elapsed_s):
+            if command["action"] == "move":
+                with self.state.record_step(
+                    state={}, terminated=command["distance"] == 2
+                ):
+                    pass
+            return ToolResult(data=result)
+
+    robot = Robot(tmp_path / "robot")
+    with robot.state.record_step(state={}, terminated=True):
+        pass
+    provider = CodePolicyTools(robot, output_dir=tmp_path, stream_feedback=True)
+    try:
+        assert "_finish" not in _run(provider, "print('initial observation')")
+        assert "_finish" not in _run(provider, "robo.move(distance=1)")
+        result = _run(provider, "robo.move(distance=2)")
+        assert result["_finish"] and result["status"] == "success"
+        calls = [
+            json.loads(line)["tool"]
+            for line in (tmp_path / "code_policy" / "calls.jsonl")
+            .read_text()
+            .splitlines()
+        ]
+        assert calls == ["move", "move", "finish"]
+    finally:
+        provider.close()
 
 
 @pytest.mark.parametrize("code", ["while True: pass", "import os; os._exit(2)"])

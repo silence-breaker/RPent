@@ -1,0 +1,129 @@
+# async-agent 开发计划
+
+## 1. 基线与目标
+
+开发分支为 `feat/agent-async`，基点为 RPent PR #371 的 `4837d0d`。首个实验使用标准 LIBERO、`--policy-mode code --no-am`，主 planner 使用 Claude Code 和 `deepseek-v4.1-flash-1017`。Python worker 继续负责执行 cell，机器人 Toolkit 继续负责动作、调度、取消和观测。 [PR #371](https://github.com/RLinf/RPent/pull/371)
+
+旧原型在 `libero_object` task 0、seed 0 的任务耗时为 128.20 秒。主 planner 会话扣除 cell 执行为 88.07 秒，占 68.7%。16 个 cell 中有 6 个带图，共 16 张。旧 trace 来自沙箱加入前，用于定位瓶颈。实施前在当前基点重跑。 [任务计时](/data/wj/RPent/results/libero-no-vla-code-aZNPV5/run/transcript_object_t0_s0.json) · [返图记录](/data/wj/RPent/results/libero-no-vla-code-aZNPV5/run/run.log)
+
+验收看三个结果：主 planner 会话扣除 cell 执行后占任务墙钟 **低于 40%**，端到端任务时间和决策等待的绝对秒数同时下降，LIBERO 原生成功率维持。按旧 trace 估算，如果其他部分仍占 40.13 秒，主 planner 这部分需压到 26.76 秒以内。单靠替换一次视觉检查很难达到这个目标，主要收益应来自减少决策往返和缩小每轮输入。
+
+## 2. 执行链路
+
+```mermaid
+flowchart TD
+    P["主 planner"] -->|"提交 Python cell"| C["PyRUA cell"]
+    C -->|"原生动作"| T["机器人 Toolkit"]
+    T -->|"采集固定 step"| O["观测快照"]
+    T -->|"动作结果和 step"| C
+    C -->|"遇到抓取检查点"| S["只读 subplanner"]
+    O -->|"抓取前和抬升后两帧"| S
+    S -->|"held / not_held / uncertain"| C
+    C -->|"cell 摘要；必要时附单张或两张图"| P
+    O -->|"独立生命周期"| D["后台编码和持久化"]
+```
+
+先把旧轨迹拆成少量可连续执行的阶段。把单独取图移到前一个动作 cell 末尾。在抓取阶段，cell 已有接近、夹紧、小幅抬升、检查和后续分支，subplanner 只负责其中的视觉判断。搬运和放置继续用已有动作工具和原生成功信号。首版在检查点等待视觉结果，等待期间暂停后续动作。异步编码可与 planner 或 cell 执行重叠。真正耗时的阶段由 trace 决定是否值得继续并发。
+
+## 3. 上下文与接口
+
+| 接收方 | 默认输入或回包 | 需要更多信息时 |
+| --- | --- | --- |
+| **Python cell** | 工具结果字典、动作误差和状态、观测 step。抓取检查额外返回枚举判定。 | cell 可以读取指定 step 的状态，或将指定视角加入给主 planner 的回包。 |
+| **Subplanner** | 一个判断问题、目标短描述、同一 episode 中抓取前和抬升后的两帧。运行时固定 step 和 camera，用于校验和复查。 | 优先使用同一腕部视角。只在回放验证有效后启用目标裁剪。证据不足返回 `uncertain`。 |
+| **主 planner** | 完整任务指令、已知阶段、最近 cell 摘要、关键动作结果和观测 step。 | 初始识别、显式看图或升级检查时，附决定下一步所需的视角和原因。正常通过的检查只汇总判定。 |
+| **运行记录和 Dashboard** | 已采集的完整观测、实际调用、异常、检查证据引用及计时。 | 用原有观测和轨迹读取接口查看细节。 |
+
+**抓取检查。** 拟新增 `robo.check_grasp(target, before_step, after_step)`，由 RPent 主进程按 step 读取后端定义的腕部图像。最初只接标准 LIBERO。工具名和参数放进现有 PyRUA API reference。模型每次接收一个独立请求，支持时关闭 reasoning，限制输出 token，不在检查内部重试。模型输出只包含：
+
+```json
+{"verdict":"held"}
+```
+
+合法值为 `held`、`not_held`、`uncertain`。判断问题固定为目标是否随夹爪抬升。遮挡或目标身份不明时选择 `uncertain`。主进程记录步骤、耗时、失败原因和证据引用，这些字段由运行时生成。缺图、超时、格式错误或结果对应旧快照时，运行时向 cell 返回 `uncertain`。动作错误、误差超限、取消或 episode 结束由 Toolkit 和 cell 的确定性条件先处理。
+
+**显式返图。** 拟新增 `robo.request_image(step, camera)` 作为代码模式的回包辅助工具。它指定本 cell 希望附给主 planner 的观测，原始工具结果和图像仍可通过现有接口留档。抓取检查读取的图只供该次请求使用。需要升级时，由 cell 显式指定证据，或由回包处理层附检查用图。每次回包先按 `step / camera` 去重，首轮实验以最多两张图为上限，具体字节预算在基线测量后确定。保留高分辨率原图供几何查询，模型输入可用缩放副本。像素需要拿来反投影时，回复必须注明所属观测和分辨率。
+
+## 4. 代码结构与 review 顺序
+
+下面的文件名和签名是拟议结构。每一阶段都可以独立对照相应的入口和测试。新功能通过实验配置启用，默认路径沿用现有工具响应。
+
+| 阶段 | 文件与入口 | 拟改内容和 review 重点 |
+| --- | --- | --- |
+| **A. 计时与基线** | [rpent/code_policy/toolkit.py](../rpent/code_policy/toolkit.py)、[rpent/planner/claude_code.py](../rpent/planner/claude_code.py)、[rpent/planner/utils/agent_runtime.py](../rpent/planner/utils/agent_runtime.py) | 复用 cell 的 `elapsed_s` 与工具调用记录。在能观测的 SDK 边界补充发起、首次输出、工具返回和会话结束时间，记录主 planner 图像数、字节数和输入 token。若 SDK 只提供工具往返和会话时间，以实际可见的边界命名。 |
+| **B. 主 planner 回包** | [rpent/code_policy/toolkit.py](../rpent/code_policy/toolkit.py) 的 `python`、`_dispatch`、`robot_tools`，[robots/libero/tools.py](../robots/libero/tools.py) 的 `view_env_state` | cell 内继续用原工具结果做判断。外层 `python()` 统一生成紧凑摘要，把显式选中的图放入 `ToolResult.images`。现有 CLI 拦截、操作员工具、取消和 `finish` 语义沿用原路径。用后端现有相机命名解析 `step / camera`，常规模式保持原有 `view_env_state` 行为。 |
+| **C. 抓取 subplanner** | 新增 `rpent/planner/subplanner/runner.py`、`prompts.py`、`tools.py` 和包入口 | `runner.py` 负责一次视觉请求、截止时间和枚举校验，优先复用 [build_api_model](../rpent/planner/base.py) 的模型解析。`prompts.py` 保存短任务 prompt。`tools.py` 负责 `check_grasp`、对指定快照的只读取证和生成判定结果，模型本身通过运行时提供的证据作答。 |
+| **C. 运行接入** | [rpent/cli/policy.py](../rpent/cli/policy.py) 的 `planner_policy`，调用方 [CLI](../rpent/cli/main.py) 与 [Dashboard](../rpent/cli/dashboard.py)，以及 [CodePolicyTools](../rpent/code_policy/toolkit.py) | 由共享策略入口配置单次任务的视觉模型、超时与工具注册。只在启用时将检查工具加入 cell API，由主进程处理，只读操作走现有工具校验、预算和调用记录。视觉模型连接随策略会话释放，迟到响应在取消后丢弃。首次实验的接入集中在 code policy，避免把后端判断写进 planner adapter。 |
+| **D. 存储复用** | [RPent-store 的 EnvState](../../RPent-store/RPent/rpent/session/base.py)、[ArtifactWriter](../../RPent-store/RPent/rpent/session/artifact_writer.py)、[LIBERO 观测工具](../../RPent-store/RPent/robots/libero/tools.py) | 对照 PR #378 的快照、后台写入和按需读取。若已进入共同基线则直接复用。否则独立评估适配补丁，让 B、C 能先在同步存储上验证。所有消费方按固定 step 取证。验证后台写入、容量背压、结束 flush 以及写入失败可见性。 |
+
+外层保持各 planner 通用的 `ToolResult`。真正发给模型的内容在该边界统一裁剪，避免给 Claude Code、Codex、Gemini CLI 和 API 分别维护返图规则。首版只跑 Claude Code 性能对照，其余 planner 通过现有工具回包测试核对兼容。
+
+## 5. 实验与验收
+
+| 顺序 | 对照 | 主要判据 |
+| --- | --- | --- |
+| 1 | 用当前代码重跑旧任务并标记抓取前后 step，离线回放 `check_grasp` | 记录 `held`、`not_held`、`uncertain`、超时率和延迟，人工核对抓稳与失败样本。重点审查误把未抓住判为抓稳的样本。 |
+| 2 | **A0** 当前基线、**A1** cell 分段和精简回包、**A2** A1 加抓取 subplanner | 固定任务、seed、环境配置、主模型与原生成功条件。先重复旧案例，再用多组相同 seed 的配对运行验证。比较成功率、主 planner 轮数、实际返图数和任务耗时。 |
+| 3 | **A3** A2 加后台存储，或在同一存储基线上重跑 A0–A2 | 记录 I/O 等待和后台积压，区分工具执行收益与模型输入收益。存储与返图变动的版本要写进结果，便于复核。 |
+
+- **主指标** = （主 planner 会话墙钟时间 − Python cell 执行墙钟时间）÷ 任务墙钟时间，占比低于 40%。若未来 cell 能跨会话边界并发，按时间区间的交集计算，不叠加重叠片段。
+- **决策等待**同时记录主 planner 在工具之间的等待，以及 subplanner 阻塞动作的时间。共享时间段只算一次。同步记录三项的绝对秒数，确认总任务更快。
+- **回包与 prefill**记录实际发送的图像数、图像字节、已缓存和未缓存的输入 token、可观测的请求到首次输出时间、compact 事件。首个输出时间包含请求和服务端处理，只有 provider 暴露 prefill 指标时才报告单独的 prefill。
+- **回归覆盖**验证无图默认回包、显式选择相机、两路读同一快照、旧结果拒绝、超时和取消后的迟到结果、格式错误、轨迹和原生成功判定。日志和实验产物写入 `/data/wj/RPent/`。
+
+首版交付后，用实际数据决定是否增加目标消歧、放置确认或跨 cell 并行。抓取检查接口先围绕一个明确问题和三种结果收敛。
+
+## 6. 续跑记录
+
+A0 在标准 LIBERO 的 `libero_object` task 0、seed 0 上耗时 300.9 秒。Claude SDK 会话 282.3 秒，18 个 Python cell 合计 13.55 秒，主 planner 非 cell 时间约 268.75 秒，占任务墙钟 89.3%。SDK 单独记录的 API 时间为 270.259 秒。运行达到 30 轮上限，LIBERO 原生成功为 false。65 次底层调用全部用于读取观测、分割和反投影。任务名和干扰物名称的 SAM3 查询曾落到同一块区域。 [任务记录](/data/wj/RPent/results/agent-async-baseline.InHaT1/run/transcript_object_t0_s0.json) · [首个分割结果](/data/wj/RPent/results/agent-async-baseline.InHaT1/run/segment_00.json/00.json)
+
+A1 通过 `--code-feedback compact` 启用。Python 仍可读取完整工具字典。外层回包包含最新观测 step、episode 标志、最近一次工具的状态和有限长度的输出。按 `robo.request_image(step, artifact)` 选择已有 PNG，图像元数据包含原始尺寸。使用观测记录中的 PNG 名称，可同时引用标定相机图像和分割 overlay。每个 cell 最多附两张图，合计限制为 2 MiB。标准 LIBERO 的 no-AM 提示把定位、抓取检查和搬运拆成有数值反馈的阶段。
+
+| 同一初始观测的离线回放 | 旧回包 | 紧凑回包 |
+| --- | ---: | ---: |
+| PNG 数量 | 3 | 1 |
+| PNG 体积 | 1,598,517 B | 939,516 B |
+| MCP JSON 体积 | 2,132,962 B | 1,253,440 B |
+| 已预热的本地处理时间中位数（30 次） | 3.53 ms | 2.48 ms |
+
+离线回放使用固定 cell、真实观测 PNG、PyRUA worker 协议和 Claude MCP 序列化。最初的受限会话无法嵌套创建 Bubblewrap 的网络命名空间，回放直接启动 worker 来执行两段固定代码。主视图文件的字节一致。后续宿主验证使用了真实 Bubblewrap。
+
+在原实验环境配置下运行 A/B。使用独立的结果目录，每组使用同一模型、轮数上限、任务和 seed。
+
+```bash
+for feedback in legacy compact stream; do
+    run_dir=$(mktemp -d "/data/wj/RPent/results/agent-async-${feedback}.XXXXXX")
+    python -m rpent.cli.main --robot libero --libero-type standard \
+        --suite libero_object --task 0 --seed 0 --max-episode-steps 900 \
+        --planner claude_code --model deepseek-v4.1-flash-1017 \
+        --policy-mode code --no-am --code-feedback "$feedback" \
+        --max-turns 30 --planner-timeout-s 300 \
+        --env-cuda-device 2 --sam3-cuda-device 3 --output-dir "$run_dir"
+done
+```
+
+用 transcript 的 `elapsed_s` 和 `stats.elapsed_s`，以及本次运行的 `code_policy/cell_*.json` 中 `elapsed_s` 的累计值计算主指标。配对结果同时比较原生成功率、任务墙钟和决策等待秒数。
+
+宿主机上运行了 67 项相关单测，全部通过，包含真实 Bubblewrap worker、Claude MCP 回包和 LIBERO Toolkit。A100 上用旧成功轨迹的 11 个动作进行了纯本地回放。两组使用相同初始状态、相同动作及两个动作 cell，均在 step 11 达到原生成功。旧模式两个 cell 各附 3 张图，紧凑模式各附 1 张。两组单次本地墙钟分别为 27.992 秒和 27.694 秒。这组回放不含在线定位和模型决策。 [回放结果](/data/wj/RPent/results/agent-async-local-replay.brJDar/console.log)
+
+## 7. 联机优化结果
+
+联机实验均使用标准 LIBERO `libero_object` task 0、Claude Code 和 `deepseek-v4.1-flash-1017`。相机图与投影数组使用当前观测 step。紧凑回包先减少模型输入。此后将首图和任务指令随首次请求提供，关闭 Claude 的宿主文件和命令工具，再把抓取、搬运、检查和释放交给现有控制器。
+
+`--code-feedback stream` 下的 `robo.transfer_from_image` 适用于直立圆柱物体到开放容器的桌面搬运。模型从图像选择物体顶面的像素和容器名称，运行时使用 SAM3 和标定世界坐标图估计两个末端位姿。运行时拒绝过期观测和不可信的几何测量，并在动作误差或夹爪开度异常时停下。确定性原生成功通过已有 `finish` 工具记账，省掉另一次模型请求。默认搬运高度为较高目标位姿上方 8 厘米，适用于路径无额外障碍的桌面任务。更复杂的路径可以提供高度或继续使用基础动作。
+
+| 版本 | Seed | 原生成功 | Claude 轮数 | 任务墙钟 | 主 planner 等待 | 占比 |
+| --- | ---: | :---: | ---: | ---: | ---: | ---: |
+| 当前基线 | 0 | 否 | 30 | 300.9 s | 268.75 s | 89.3% |
+| 紧凑回包 | 0 | 否 | 30 | 207.9 s | 176.38 s | 84.8% |
+| 首图 | 0 | 是 | 18 | 201.3 s | 146.96 s | 73.0% |
+| 首图和搬运程序 | 0 | 是 | 14 | 168.3 s | 127.19 s | 75.6% |
+| 本地抓取和容器测量 | 0 | 是 | 4 | 42.7 s | 17.69 s | 41.4% |
+| 测量、搬运合并为一次调用 | 0 | 是 | 1 | 35.6 s | 12.31 s | 34.6% |
+| 当前实现 | 0 | 是 | 1 | 32.7 s | 9.97 s | 30.5% |
+| 当前实现 | 1 | 是 | 4 | 38.9 s | 15.65 s | 40.2% |
+| 当前实现复跑 | 1 | 是 | 1 | 30.5 s | 8.20 s | 26.9% |
+
+结果按第 5 节的墙钟口径统计。当前实现三次原生成功，合计 planner 等待 33.81 秒，任务墙钟 102.1 秒，占比 33.1%。单次结果介于 26.9% 和 40.2%，验证范围为同一任务的两个 seed。当前实现的 seed 0 与加沙箱前的成功原型相比，任务墙钟从 128.20 秒降到 32.7 秒，planner 等待从 88.07 秒降到 9.97 秒。历史原型和当前实现的运行条件存在差异，比较用于追踪变化幅度。 [旧成功原型](/data/wj/RPent/results/libero-no-vla-code-aZNPV5/run/transcript_object_t0_s0.json) · [首图](/data/wj/RPent/results/agent-async-stream.qsFji9/run/transcript_object_t0_s0.json) · [本地测量](/data/wj/RPent/results/agent-async-measure.iBzH8I/run/transcript_object_t0_s0.json) · [当前 seed 0](/data/wj/RPent/results/agent-async-transfer-fixed-s0.TCuIlW/run/transcript_object_t0_s0.json) · [当前 seed 1](/data/wj/RPent/results/agent-async-transfer-fixed-s1.RTfIoe/run/transcript_object_t0_s1.json) · [当前 seed 1 复跑](/data/wj/RPent/results/agent-async-transfer-fixed-repeat-s1.H57b3f/run/transcript_object_t0_s1.json)
+
+在容器名称规范化之前，一次 seed 0 复跑因长 SAM3 查询截掉了容器远端边缘，几何检查拦截后由主 planner 恢复，最终成功，总耗时 65.0 秒、占比 54.7%。另一次试验用整条搬运走廊的高分位深度自动估计净空，结果把机械臂本身算进了障碍，已替换该计算。 [容器分割回退](/data/wj/RPent/results/agent-async-transfer-repeat-s0.8FEd3i/run/transcript_object_t0_s0.json) · [净空诊断](/data/wj/RPent/results/agent-async-transfer-depth-s0.wYeyDt/run/states.json)

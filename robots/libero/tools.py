@@ -786,6 +786,92 @@ class LiberoPrimitives:
             }
         )
 
+    @tool
+    def pick_place(
+        self,
+        step: int,
+        pick_xyz: Annotated[list[float], Field(min_length=3, max_length=3)],
+        place_xyz: Annotated[list[float], Field(min_length=3, max_length=3)],
+        clearance_z: float,
+    ) -> ToolResult:
+        """Transfer a tabletop object at confirmed world coordinates with a top-down gripper.
+
+        Args:
+            step: Current recorded step used to select the grasp and release points.
+            pick_xyz: Gripper xyz at grasp, in metres.
+            place_xyz: Gripper xyz at release, in metres.
+            clearance_z: Traversal height above scene obstacles, in metres.
+        """
+        pick = np.asarray(pick_xyz)
+        place = np.asarray(place_xyz)
+        if not np.isfinite([*pick, *place, clearance_z]).all():
+            raise ValueError("Pick, place and clearance must be finite")
+        if clearance_z < max(pick[2], place[2]) + 0.04:
+            raise ValueError("Clearance must be at least 4 cm above pick and release")
+
+        phase = "approach"
+        moves: list[dict] = []
+
+        def outcome(error: str | None = None) -> ToolResult:
+            result = {
+                "source_step": step,
+                "phase": phase,
+                "moves": moves,
+                "aperture_m": round(self._last_obs_gripper, 4),
+                "terminated": self.env.terminated,
+                "truncated": self.env.truncated,
+            }
+            if error is not None:
+                result["error"] = error
+            return ToolResult(data=result)
+
+        def move(
+            xyz: np.ndarray, gripper: float, step_clip: float
+        ) -> ToolResult | None:
+            tol = 0.009
+            res = self.move_to(
+                xyz.tolist(),
+                gripper=gripper,
+                step_clip=step_clip,
+                tol=tol,
+                max_steps=100,
+            )
+            moves.append({"phase": phase, **res.data})
+            if self.env.terminated or self.env.truncated:
+                return outcome()
+            if res.is_error or res.data["final_dist_m"] > tol:
+                return outcome(f"Motion did not converge during {phase}")
+            return None
+
+        high = max(clearance_z, float(self._last_obs_eef_pos[2]))
+        above_pick = np.array([pick[0], pick[1], high])
+        above_place = np.array([place[0], place[1], high])
+        for phase, start, end, grip, clip in (
+            ("approach", self._last_obs_eef_pos.copy(), above_pick, -1.0, 0.025),
+            ("descend", above_pick, pick, -1.0, 0.012),
+            ("lift", pick, above_pick, 1.0, 0.012),
+            ("transfer", above_pick, above_place, 1.0, 0.018),
+            ("lower", above_place, place, 1.0, 0.012),
+        ):
+            if phase == "lift":
+                open_aperture = self._last_obs_gripper
+                self.set_gripper(gripper=1.0, steps=10)
+                if self.env.terminated or self.env.truncated:
+                    return outcome()
+                if not 0.006 <= self._last_obs_gripper <= open_aperture - 0.004:
+                    return outcome("Grasp aperture does not show a held object")
+            n = max(1, int(np.ceil(np.linalg.norm((end - start)[:2]) / 0.20)))
+            if n > 8:
+                return outcome(f"Waypoint distance is out of range during {phase}")
+            for portion in np.linspace(1 / n, 1, n):
+                if stop := move(start + portion * (end - start), grip, clip):
+                    return stop
+                if grip > 0 and self._last_obs_gripper < 0.006:
+                    return outcome("Grasp aperture indicates a lost object")
+        phase = "release"
+        self.release(max_steps=25)
+        return outcome()
+
     # ---- introspection helpers (for LLM-in-the-loop) ----
 
     @tool(readonly=True, exclude=("state",))
@@ -796,6 +882,7 @@ class LiberoPrimitives:
         step: Annotated[int, Field(json_schema_extra={"default": -1})] = -1,
         point: Annotated[list[int], Field(min_length=2, max_length=2)] | None = None,
         min_score: float = 0.2,
+        measure: Literal["top_grasp", "container_opening"] | None = None,
         *,
         state: EnvState,
     ) -> ToolResult:
@@ -807,6 +894,9 @@ class LiberoPrimitives:
             step: Step to segment; -1 = latest.
             point: Optional single positive point as [row, col]. Mutually exclusive with prompt.
             min_score: Minimum accepted mask score (default 0.2).
+            measure: Estimate tool xyz in a single read. Use top_grasp for an upright
+                cylindrical object selected by a point on its visible lid, or
+                container_opening for an open receptacle whose mask includes its rim.
         """
         images: list[bytes] = []
         try:
@@ -889,7 +979,7 @@ class LiberoPrimitives:
                     "expected_world_artifact": world_name,
                 }
             else:
-                world_result = _mask_to_world(mask, world_map)
+                world_result = _mask_to_world(mask, world_map, measure=measure)
                 world_result["world_artifact"] = world_name
             overlay = _make_segment_overlay(state.load(image_name, step=nn), mask)
             if overlay is not None and state.save(
@@ -923,6 +1013,8 @@ class LiberoPrimitives:
         if not data.found:
             segment_blob["error"] = data.reason or "SAM3 found no mask"
         segment_blob.update(world_result)
+        if measure is not None:
+            segment_blob["measure"] = measure
         saved_segment = state.save(
             segment_name,
             segment_blob,
@@ -939,6 +1031,8 @@ class LiberoPrimitives:
             "world_xyz": segment_blob["world_xyz"],
             "world_error": segment_blob.get("world_error"),
         }
+        if measure is not None:
+            result["measurement"] = segment_blob.get("measurement")
         if saved_segment is None:
             result["error"] = f"failed to persist segment artifact {segment_name}"
             result["code"] = "segment_artifact_save_failed"
@@ -1306,17 +1400,18 @@ def _save_observation_artifacts(
 # ---------------------------------------------------------------------------
 
 
-@tool(readonly=True, exclude=("state", "include_images"))
+@tool(readonly=True, exclude=("state",))
 def view_env_state(
     step: Annotated[int, Field(json_schema_extra={"default": -1})] = -1,
+    include_images: bool = True,
     *,
     state: EnvState,
-    include_images: bool = True,
 ) -> ToolResult:
     """Read one recorded state and its observation artifacts. Step -1 selects the latest entry. Embeds policy, agentview, and wrist images when available. Use the calibration-frame images for pixel back-projection; JSON state alone is not enough. Use agentview for global tabletop layout and object locations; use wrist for close-range details near the gripper, occlusions, and container/cabinet interiors.
 
     Args:
         step: Step number; 0 = initial, -1 = latest.
+        include_images: Attach recorded images. Set False to read state and artifact names only.
     """
     images: list[bytes] = []
     try:
@@ -1378,7 +1473,11 @@ def _select_segment_artifacts(
 
 
 def _mask_to_world(
-    mask: np.ndarray, world_map: np.ndarray, min_valid: int = 10
+    mask: np.ndarray,
+    world_map: np.ndarray,
+    min_valid: int = 10,
+    *,
+    measure: Literal["top_grasp", "container_opening"] | None = None,
 ) -> dict:
     if world_map.ndim != 3 or world_map.shape[2] < 3:
         return {
@@ -1431,7 +1530,37 @@ def _mask_to_world(
         round(float(np.median(pts[:, 1])), 4),
         round(float(np.median(pts[:, 2])), 4),
     ]
+    if measure is not None:
+        result["measurement"] = _measure_transfer_pose(pts[:, :3], measure)
     return result
+
+
+def _measure_transfer_pose(
+    points: np.ndarray, measure: Literal["top_grasp", "container_opening"]
+) -> dict[str, Any]:
+    if measure == "top_grasp":
+        lid_z = float(np.percentile(points[:, 2], 95))
+        surface = points[points[:, 2] >= lid_z - 0.015]
+        z = lid_z - 0.025
+    else:
+        rim_band_z, rim_z = np.percentile(points[:, 2], [70, 95])
+        surface = points[points[:, 2] >= rim_band_z]
+        z = rim_z + 0.035
+    if len(surface) < 20:
+        return {"error": "Too few valid surface pixels"}
+    xy_bounds = np.percentile(surface[:, :2], [5, 95], axis=0)
+    spans = xy_bounds[1] - xy_bounds[0]
+    min_span, max_span = (0.015, 0.10) if measure == "top_grasp" else (0.04, 0.50)
+    if np.any(spans < min_span) or np.any(spans > max_span):
+        return {
+            "error": "Surface dimensions are outside the expected range",
+            "span_xy_m": spans.round(4).tolist(),
+        }
+    xy = xy_bounds.mean(axis=0)
+    return {
+        "xyz": [round(float(xy[0]), 4), round(float(xy[1]), 4), round(float(z), 4)],
+        "span_xy_m": spans.round(4).tolist(),
+    }
 
 
 def _make_segment_overlay(

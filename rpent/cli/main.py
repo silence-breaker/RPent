@@ -179,6 +179,12 @@ def _build_argparser() -> argparse.ArgumentParser:
         help="Maximum robot tool calls per Python cell in code policy mode.",
     )
     ap.add_argument(
+        "--code-feedback",
+        choices=("legacy", "compact", "stream"),
+        default="legacy",
+        help="Cell feedback: automatic images, compact status, or compact status with an initial observation.",
+    )
+    ap.add_argument(
         "--model",
         default=None,
         help="Model id. For the 'api' planner, prefix the provider "
@@ -889,6 +895,7 @@ def main() -> int:
         "policy_mode": args.policy_mode,
         "code_timeout_s": args.code_timeout_s,
         "code_max_calls": args.code_max_calls,
+        "code_feedback": args.code_feedback,
         "elapsed_s": round(elapsed, 1),
         "finish": finish_result,
         "error": agent_error,

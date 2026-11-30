@@ -92,6 +92,11 @@ class RecordingSink:
 
 
 class FakeToolkit:
+    allow_planner_host_tools = True
+
+    def initial_planner_observation(self) -> ToolResult | None:
+        return None
+
     def __init__(self, result: dict[str, Any] | None = None, *, images=None) -> None:
         self.result = result or {"value": "ok"}
         self.images = images or []
@@ -225,6 +230,41 @@ def test_options_construct_with_the_installed_claude_sdk(tmp_path: Path) -> None
         "mcp__rpent__inspect_scene",
         "mcp__rpent__finish",
     ]
+
+
+def test_first_query_can_include_recorded_observation(tmp_path, monkeypatch):
+    class StreamToolkit(FakeToolkit):
+        allow_planner_host_tools = False
+
+        def initial_planner_observation(self) -> ToolResult:
+            return ToolResult(
+                data={"step": 3, "camera": "agentview"}, images=[b"scene"]
+            )
+
+    async def stream(*, prompt, options):
+        assert options.tools == []
+        assert options.system_prompt == "System rules"
+        assert all(name.startswith("mcp__rpent__") for name in options.allowed_tools)
+        [message] = [item async for item in prompt]
+        assert message["type"] == "user"
+        text, image = message["message"]["content"]
+        assert "Task instructions" in text["text"] and '"step": 3' in text["text"]
+        assert image["source"] == {
+            "type": "base64",
+            "media_type": "image/png",
+            "data": "c2NlbmU=",
+        }
+        yield {"type": "ResultMessage", "subtype": "success"}
+
+    patch_client_stream(monkeypatch, stream)
+    result = make_planner(tmp_path, RecordingSink()).solve(
+        system_prompt="System rules",
+        user_message="Task instructions",
+        toolkit=StreamToolkit(),
+        max_turns=3,
+    )
+    assert result.error is None
+    assert result.stats["initial_observation_images"] == 1
 
 
 def test_in_process_mcp_bridge_maps_schema_dispatch_and_errors() -> None:
