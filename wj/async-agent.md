@@ -60,7 +60,7 @@ LIBERO 在步记录中保存机械臂位姿、夹爪开度、动作结果和环�
 
 在 `--policy-mode code --no-am` 下用 `--libero-pull-skill` 开启 `robo.pull_from_image`。`stream` 首帧列出当前注册技能及其适用条件。Planner 根据任务目标和所见场景决定哪一步可交给技能，并在输入齐备时调用。Pull 适用于可见的横杆把手和近似竖直、沿法向滑动的面板。Planner 在校准的 `agentview` 中选择横杆中心 `[row, col]`。技能拟合附近的深度数据，根据把手与面板关系确定拉轴。面板有歧义时，可在同一帧补选同一滑动面板的 `face_point`。 [技能提示](../robots/libero/skills/linear_pull/prompts.py) · [几何与控制实现](../robots/libero/skills/linear_pull/tools.py)
 
-夹爪先移到把手前上方并转腕，再用 `move_to` 分开下降、前移和最后接触。下降出现大残差时，技能尝试退回准备高度、分段翻腕和斜向接近。每段检查位置与姿态误差，夹持后检查开度和面板随动。任务仍活跃且技能停止时，`log.result` 提供 `needs_continuation`、停点、目标位姿、夹爪命令和已确认行程。Planner 可结合新观测继续。任务成功由环境原生 `terminated` 判定。 [位姿控制](../robots/libero/tools.py)
+技能根据深度图估计横杆范围和把手下方净空。净空较小时，从横杆侧端接近，沿横杆方向闭合两指。侧夹准备位转腕停滞时，可抬高准备位再尝试一次。常规接近使用 `move_to` 分开下降、前移和接触，下降出现大残差时尝试退回并斜向接近。夹持后检查开度和面板随动。任务仍活跃且技能停止时，`log.result` 提供 `needs_continuation`、停点、目标位姿、夹爪命令和已确认行程。任务成功由环境原生 `terminated` 判定。 [位姿控制](../robots/libero/tools.py)
 
 ## 运行 LIBERO-PRO
 
@@ -211,3 +211,17 @@ LIBERO-PRO 配对覆盖任务扰动下的奶油奶酪盒（`libero_object_task` 
 | PRO 位置扰动中层 | 1 | 成功 | 160.5 / 119.41 | 两次有效 Pull 完成 |
 
 各轮用了同一模型、工具权限和运行上限。独立重跑会改变初始物体摆放和模型采样，表里的耗时用于观察实际执行路径。底层仍需要能绕过障碍并形成稳定夹持的候选路径。 [评测入口](/data/wj/RPent/results/agent-async-skill-compose.SHiPjr/run_compose.py) · [逐次结果](/data/wj/RPent/results/agent-async-skill-compose.SHiPjr/summary.csv)
+
+#### 低位横向夹持
+
+诊断中，斜向拉动接近 140 毫米的轨迹已经夹住横杆。联机样本的 29 毫米残差发生在夹持之前。横向夹持改变了夹爪和腕部的接近姿态，两个标准初态的接触诊断均触发原生成功。正式工具只读取 RGB-D：根据横杆可见宽度选侧端夹持点，根据附近支撑面判断是否使用低净空路径。人工指定把手像素时，三个底层样本均由正式工具原生完成，夹持前接触残差为 6.0–6.4 毫米。 [诊断脚本](/data/wj/RPent/results/agent-async-low-drawer.Rq6Yx6/probe.py) · [人工选点直调](/data/wj/RPent/results/agent-async-low-drawer.Rq6Yx6/direct)
+
+| 在线任务 | Seed | 原生成功 | 端到端 / Planner 等待（秒） | Pull 所在 cell |
+| --- | ---: | --- | ---: | ---: |
+| 标准底层 | 0 | 成功 | 144.3 / 96.78 | 7 |
+| 标准底层 | 1 | 成功 | 274.6 / 223.74 | 14 |
+| PRO 底层 | 0 | 失败 | 326.0 / 278.34 | 8 |
+| PRO 底层重跑 | 0 | 成功 | 65.1 / 18.91 | 4 |
+| PRO 中层回归 | 1 | 成功 | 86.2 / 50.06 | 9 |
+
+PRO 底层首次在侧夹准备位转腕停滞，重跑直接走通侧夹，接触残差为 8 毫米。此后加入的抬高重试分支在成功轨迹中未触发，其收益仍待实测。PRO 底层重跑的 planner 等待占比为 29.0%，两个标准底层样本仍为 67.1% 和 81.5%。独立重跑会受初始摆放与模型采样影响。 [首轮在线记录](/data/wj/RPent/results/agent-async-low-drawer.Rq6Yx6/online) · [PRO 重跑记录](/data/wj/RPent/results/agent-async-low-drawer.Rq6Yx6/online-retry)
