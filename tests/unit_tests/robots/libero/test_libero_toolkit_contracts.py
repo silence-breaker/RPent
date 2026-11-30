@@ -473,6 +473,7 @@ def test_rgbd_menu_preserves_the_planners_task_and_memory_instructions(settings)
     ("enable_skill", "enable_semantic"), [(False, False), (True, False), (True, True)]
 )
 @pytest.mark.parametrize("enable_probe", [False, True])
+@pytest.mark.parametrize("enable_pull", [False, True])
 def test_optional_code_tools_registration_is_independent_of_feedback(
     tmp_path,
     monkeypatch,
@@ -480,6 +481,7 @@ def test_optional_code_tools_registration_is_independent_of_feedback(
     enable_skill,
     enable_semantic,
     enable_probe,
+    enable_pull,
 ):
     monkeypatch.setattr(
         templates, "default_variables", lambda: {"output_dir": str(tmp_path)}
@@ -503,6 +505,8 @@ def test_optional_code_tools_registration_is_independent_of_feedback(
         argv.append("--libero-transfer-skill")
     if enable_probe:
         argv.append("--libero-depth-probe")
+    if enable_pull:
+        argv.append("--libero-pull-skill")
     if enable_semantic:
         argv.extend(["--molmo-endpoint", "http://127.0.0.1:8115"])
     args = parser.parse_args(argv)
@@ -536,6 +540,8 @@ def test_optional_code_tools_registration_is_independent_of_feedback(
             enable_probe and feedback == "stream"
         )
         assert ("probe_depth" in tools_by_feedback[-1]) is enable_probe
+        assert bool(guidance["Linear pull skill"]) is enable_pull
+        assert ("pull_from_image" in tools_by_feedback[-1]) is enable_pull
     assert tools_by_feedback[0] == tools_by_feedback[1]
 
 

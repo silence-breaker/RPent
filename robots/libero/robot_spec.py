@@ -223,6 +223,7 @@ def get_toolkit(
         policy_kind=config.task_desc.get("policy_kind", "vla"),
         enable_pick_place=config.task_desc.get("libero_transfer_skill", False),
         enable_depth_probe=config.task_desc.get("libero_depth_probe", False),
+        enable_pull_skill=config.task_desc.get("libero_pull_skill", False),
     )
 
 
@@ -246,6 +247,11 @@ def _add_cli_args(parser: argparse.ArgumentParser, use_dashboard: bool) -> None:
         "--libero-transfer-skill",
         action="store_true",
         help="Enable the experimental LIBERO tabletop transfer skill in model-free code policy.",
+    )
+    parser.add_argument(
+        "--libero-pull-skill",
+        action="store_true",
+        help="Enable the LIBERO linear pull skill in model-free code policy.",
     )
     parser.add_argument(
         "--libero-depth-probe",
@@ -359,10 +365,13 @@ def _parse_config(args: argparse.Namespace) -> RunConfig:
     args.libero_type = resolve_libero_type(args.suite, args.libero_type)
     no_am = getattr(args, "no_am", False)
     transfer_skill = getattr(args, "libero_transfer_skill", False)
+    pull_skill = getattr(args, "libero_pull_skill", False)
     depth_probe = getattr(args, "libero_depth_probe", False)
     policy_mode = getattr(args, "policy_mode", "tools")
     if transfer_skill and (not no_am or policy_mode != "code"):
         raise ValueError("--libero-transfer-skill requires --policy-mode code --no-am")
+    if pull_skill and (not no_am or policy_mode != "code"):
+        raise ValueError("--libero-pull-skill requires --policy-mode code --no-am")
     if depth_probe and policy_mode != "code":
         raise ValueError("--libero-depth-probe requires --policy-mode code")
     if no_am and args.libero_type not in ("standard", "pro"):
@@ -453,6 +462,7 @@ def _parse_config(args: argparse.Namespace) -> RunConfig:
             )
     prompt_vars = {
         "libero_transfer_skill": transfer_skill,
+        "libero_pull_skill": pull_skill,
         "libero_semantic_transfer": transfer_skill and args.molmo_endpoint is not None,
         "libero_depth_probe": depth_probe,
         "generic_tools": bool(
@@ -495,6 +505,8 @@ def _parse_config(args: argparse.Namespace) -> RunConfig:
     }
     if transfer_skill:
         task_desc["libero_transfer_skill"] = True
+    if pull_skill:
+        task_desc["libero_pull_skill"] = True
     if depth_probe:
         task_desc["libero_depth_probe"] = True
 
