@@ -837,6 +837,8 @@ class LiberoPrimitives:
         pick_xyz: Annotated[list[float], Field(min_length=3, max_length=3)],
         place_xyz: Annotated[list[float], Field(min_length=3, max_length=3)],
         clearance_z: float,
+        target_yaw: float | None = None,
+        min_aperture_m: Annotated[float, Field(ge=0.003, le=0.02)] = 0.006,
     ) -> ToolResult:
         """Transfer a tabletop object at confirmed world coordinates with a top-down gripper.
 
@@ -845,6 +847,8 @@ class LiberoPrimitives:
             pick_xyz: Gripper xyz at grasp, in metres.
             place_xyz: Gripper xyz at release, in metres.
             clearance_z: Traversal height above scene obstacles, in metres.
+            target_yaw: Optional top-down grasp yaw, held through placement.
+            min_aperture_m: Minimum held-object aperture in metres.
         """
         pick = np.asarray(pick_xyz)
         place = np.asarray(place_xyz)
@@ -880,18 +884,30 @@ class LiberoPrimitives:
         def move(
             xyz: np.ndarray, gripper: float, step_clip: float
         ) -> ToolResult | None:
-            tol = 0.009
+            tol = 0.005 if phase == "descend" and target_yaw is not None else 0.009
             res = self.move_to(
                 xyz.tolist(),
                 gripper=gripper,
                 step_clip=step_clip,
                 tol=tol,
                 max_steps=100,
+                target_yaw=target_yaw if phase == "approach" else None,
             )
             moves.append({"phase": phase, **res.data})
             if self.env.terminated or self.env.truncated:
                 return outcome()
-            if res.is_error or res.data["final_dist_m"] > tol:
+            if phase == "descend" and target_yaw is not None and not res.is_error:
+                actual = np.asarray(res.data["final_eef_pos"])
+                if (
+                    np.linalg.norm(actual[:2] - xyz[:2]) <= 0.008
+                    and 0 <= actual[2] - xyz[2] <= 0.012
+                ):
+                    return None
+            if (
+                res.is_error
+                or res.data["final_dist_m"] > tol
+                or abs(res.data.get("final_yaw_error_rad", 0)) > 0.02
+            ):
                 return outcome(f"Motion did not converge during {phase}")
             return None
 
@@ -907,18 +923,33 @@ class LiberoPrimitives:
         ):
             if phase == "lift":
                 open_aperture = self._last_obs_gripper
-                self.set_gripper(gripper=1.0, steps=10)
+                self.set_gripper(
+                    gripper=1.0, steps=16 if target_yaw is not None else 10
+                )
                 if self.env.terminated or self.env.truncated:
                     return outcome()
-                if not 0.006 <= self._last_obs_gripper <= open_aperture - 0.004:
+                if (
+                    not min_aperture_m
+                    <= self._last_obs_gripper
+                    <= open_aperture - 0.004
+                ):
                     return outcome("Grasp aperture does not show a held object")
+                if target_yaw is not None:
+                    probe = self._last_obs_eef_pos.copy()
+                    probe[2] += 0.03
+                    if stop := move(probe, 1.0, 0.008):
+                        return stop
+                    if self._last_obs_gripper < min_aperture_m:
+                        return outcome(
+                            "Grasp aperture indicates a lost object during the lift check"
+                        )
             n = max(1, int(np.ceil(np.linalg.norm((end - start)[:2]) / 0.20)))
             if n > 8:
                 return outcome(f"Waypoint distance is out of range during {phase}")
             for portion in np.linspace(1 / n, 1, n):
                 if stop := move(start + portion * (end - start), grip, clip):
                     return stop
-                if grip > 0 and self._last_obs_gripper < 0.006:
+                if grip > 0 and self._last_obs_gripper < min_aperture_m:
                     return outcome("Grasp aperture indicates a lost object")
         phase = "release"
         self.release(max_steps=25)
@@ -934,7 +965,10 @@ class LiberoPrimitives:
         step: Annotated[int, Field(json_schema_extra={"default": -1})] = -1,
         point: Annotated[list[int], Field(min_length=2, max_length=2)] | None = None,
         min_score: float = 0.2,
-        measure: Literal["top_grasp", "container_opening"] | None = None,
+        measure: Literal[
+            "top_grasp", "container_opening", "adaptive_grasp", "support_surface"
+        ]
+        | None = None,
         *,
         state: EnvState,
         resolution: str | None = None,
@@ -947,9 +981,8 @@ class LiberoPrimitives:
             step: Step to segment; -1 = latest.
             point: Optional single positive point as [row, col]. Mutually exclusive with prompt.
             min_score: Minimum accepted mask score (default 0.2).
-            measure: Estimate tool xyz in a single read. Use top_grasp for a tabletop
-                object selected by a point on its visible top face, or
-                container_opening for an open receptacle whose mask includes its rim.
+            measure: Estimate a top grasp, a grasp on a hollow rim, a receptacle
+                opening, or the height of a support surface.
         """
         images: list[bytes] = []
         try:
@@ -1032,7 +1065,16 @@ class LiberoPrimitives:
                     "expected_world_artifact": world_name,
                 }
             else:
-                world_result = _mask_to_world(mask, world_map, measure=measure)
+                world_result = _mask_to_world(
+                    mask,
+                    world_map,
+                    measure=measure,
+                    **(
+                        {"approach_xyz": record.state.get("robot0_eef_pos")}
+                        if measure == "adaptive_grasp"
+                        else {}
+                    ),
+                )
                 world_result["world_artifact"] = world_name
             overlay = _make_segment_overlay(state.load(image_name, step=nn), mask)
             if overlay is not None and state.save(
@@ -1559,7 +1601,11 @@ def _mask_to_world(
     world_map: np.ndarray,
     min_valid: int = 10,
     *,
-    measure: Literal["top_grasp", "container_opening"] | None = None,
+    measure: Literal[
+        "top_grasp", "container_opening", "adaptive_grasp", "support_surface"
+    ]
+    | None = None,
+    approach_xyz: list[float] | None = None,
 ) -> dict:
     if world_map.ndim != 3 or world_map.shape[2] < 3:
         return {
@@ -1615,11 +1661,11 @@ def _mask_to_world(
     if measure is not None:
         support_z = (
             _grasp_support_height(mask, world_map, ys, xs)
-            if measure == "top_grasp"
+            if measure in ("top_grasp", "adaptive_grasp")
             else None
         )
         result["measurement"] = _measure_transfer_pose(
-            pts[:, :3], measure, support_z=support_z
+            pts[:, :3], measure, support_z=support_z, approach_xyz=approach_xyz
         )
     return result
 
@@ -1647,10 +1693,18 @@ def _grasp_support_height(
 
 def _measure_transfer_pose(
     points: np.ndarray,
-    measure: Literal["top_grasp", "container_opening"],
+    measure: Literal[
+        "top_grasp", "container_opening", "adaptive_grasp", "support_surface"
+    ],
     *,
     support_z: float | None = None,
+    approach_xyz: list[float] | None = None,
 ) -> dict[str, Any]:
+    if measure in ("adaptive_grasp", "support_surface"):
+        measured = _measure_rim_or_support(points, measure, support_z, approach_xyz)
+        if measure == "support_surface" or "xyz" in measured:
+            return measured
+        measure = "top_grasp"
     if measure == "top_grasp":
         top_z = float(np.percentile(points[:, 2], 95))
         surface = points[points[:, 2] >= top_z - 0.015]
@@ -1675,6 +1729,58 @@ def _measure_transfer_pose(
     return {
         "xyz": [round(float(xy[0]), 4), round(float(xy[1]), 4), round(float(z), 4)],
         "span_xy_m": spans.round(4).tolist(),
+        **({"support_z": support_z} if measure == "top_grasp" else {}),
+    }
+
+
+def _measure_rim_or_support(
+    points: np.ndarray,
+    measure: str,
+    support_z: float | None,
+    approach_xyz: list[float] | None,
+) -> dict[str, Any]:
+    bounds = np.percentile(points[:, :2], [3, 97], axis=0)
+    center = bounds.mean(axis=0)
+    span = bounds[1] - bounds[0]
+    if np.any(span < 0.035) or np.any(span > 0.45):
+        return {"error": "Expected a visible rim or support with measurable width"}
+    distance = np.linalg.norm((points[:, :2] - center) / span, axis=1)
+    interior = points[distance < 0.22]
+    if len(interior) < 20:
+        return {"error": "Interior depth is occluded or too sparse"}
+    if measure == "support_surface":
+        z = float(np.median(interior[:, 2]))
+        if np.ptp(np.percentile(interior[:, 2], [20, 80])) > 0.012:
+            return {"error": "Destination does not have a flat central support"}
+        return {"xyz": [*center.tolist(), z], "span_xy_m": span.tolist()}
+
+    rim_z = float(np.percentile(points[:, 2], 97))
+    if (
+        support_z is None
+        or rim_z - support_z < 0.018
+        or rim_z - float(np.median(interior[:, 2])) < 0.012
+        or approach_xyz is None
+    ):
+        return {"error": "No supported hollow rim with visible inside depth"}
+    rim = points[(points[:, 2] >= rim_z - 0.008) & (distance > 0.32)]
+    if len(rim) < 30:
+        return {"error": "Too few visible points on the rim"}
+    radial = rim[:, :2] - center
+    unit = radial / np.linalg.norm(radial, axis=1, keepdims=True)
+    towards = np.asarray(approach_xyz[:2]) - center
+    alignment = unit @ towards / max(np.linalg.norm(towards), 1e-6)
+    nearest = radial[alignment >= np.percentile(alignment, 97)]
+    contact = center + np.median(nearest, axis=0)
+    radial_angle = float(np.arctan2(*(contact - center)[::-1]))
+    # In the top-down pose the jaw opening follows local Y.
+    yaw = (radial_angle % np.pi) - np.pi / 2
+    contact = center + (contact - center) * 0.82
+    return {
+        "xyz": [*contact.tolist(), max(support_z + 0.018, rim_z - 0.015)],
+        "center_xy": center.tolist(),
+        "span_xy_m": span.tolist(),
+        "support_z": support_z,
+        "yaw": yaw,
     }
 
 
