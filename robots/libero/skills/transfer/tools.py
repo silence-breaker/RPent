@@ -63,15 +63,20 @@ class TransferSkill:
         point: Annotated[list[int], Field(min_length=2, max_length=2)],
         destination: str,
         clearance_z: float | None = None,
+        relation: Literal["in", "on"] = "in",
+        destination_point: Annotated[list[int], Field(min_length=2, max_length=2)]
+        | None = None,
     ) -> ToolResult:
-        """Pick a tabletop object from a calibrated view and release it in an open container.
+        """Move a tabletop object into a receptacle or onto a measured support.
 
         Args:
             observation: Current RGB-D frame reference shown with the calibrated image.
             point: [row, col] on the visible top face of the target.
-            destination: Short container name from the instruction, such as basket.
+            destination: Receiving object name from the instruction.
             clearance_z: Optional travel height in metres. Defaults to 0.08 m
                 above the higher measured tool pose for a clear tabletop route.
+            relation: Use "in" for containment and "on" for placement on a support.
+            destination_point: Optional pixel on the receiving object to disambiguate it.
         """
         if error := self._transfer_frame_error(observation):
             return error
@@ -85,10 +90,19 @@ class TransferSkill:
         matching = [label for label in labels if f" {label} " in words]
         if len(matching) == 1:
             destination = matching[0]
+        source_role = "adaptive_grasp" if relation == "on" else "top_grasp"
+        destination_role = (
+            "support_surface" if relation == "on" else "container_opening"
+        )
         poses = {}
         for role, options in (
-            ("top_grasp", {"point": point}),
-            ("container_opening", {"prompt": destination}),
+            (source_role, {"point": point}),
+            (
+                destination_role,
+                {"point": destination_point}
+                if destination_point is not None
+                else {"prompt": destination},
+            ),
         ):
             self._check_cancelled()
             result = self._primitives.segment(
@@ -110,7 +124,29 @@ class TransferSkill:
                     },
                     capture_observation=False,
                 )
-            poses[role] = measure["xyz"]
+            poses[role] = measure
+        if relation == "on":
+            grasp, support = poses[source_role], poses[destination_role]
+            pick = np.asarray(grasp["xyz"])
+            source_height = grasp["support_z"]
+            if source_height is None:
+                return ToolResult(
+                    data={
+                        "error": "Source support height unavailable",
+                        "phase": "localize",
+                    },
+                    capture_observation=False,
+                )
+            place = np.asarray(support["xyz"])
+            place[:2] += pick[:2] - grasp.get("center_xy", pick[:2])
+            place[2] += pick[2] - source_height + 0.012
+            return self._execute_transfer(
+                step,
+                {"top_grasp": pick.tolist(), "support_surface": place.tolist()},
+                clearance_z,
+                target_yaw=grasp.get("yaw"),
+            )
+        poses = {role: measurement["xyz"] for role, measurement in poses.items()}
         return self._execute_transfer(step, poses, clearance_z)
 
     def _transfer_frame_error(self, observation: RGBDFrameRef) -> ToolResult | None:
@@ -154,9 +190,19 @@ class TransferSkill:
         return None
 
     def _execute_transfer(
-        self, step: int, poses: dict[str, list[float]], clearance_z: float | None
+        self,
+        step: int,
+        poses: dict[str, list[float]],
+        clearance_z: float | None,
+        *,
+        target_yaw: float | None = None,
     ) -> ToolResult:
-        pick, place = poses["top_grasp"], poses["container_opening"]
+        pick = poses["top_grasp"]
+        place = (
+            poses["support_surface"]
+            if "support_surface" in poses
+            else poses["container_opening"]
+        )
         if np.linalg.norm(np.subtract(place[:2], pick[:2])) < 0.03:
             return ToolResult(
                 data={"error": "Source and destination overlap"},
@@ -170,6 +216,11 @@ class TransferSkill:
             pick_xyz=pick,
             place_xyz=place,
             clearance_z=clearance_z,
+            **(
+                {"target_yaw": target_yaw, "min_aperture_m": 0.004}
+                if target_yaw is not None
+                else {}
+            ),
         )
         transfer.data["poses"] = poses
         return transfer

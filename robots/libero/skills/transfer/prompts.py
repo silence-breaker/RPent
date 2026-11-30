@@ -15,9 +15,9 @@
 """Planner guidance for the LIBERO transfer skill."""
 
 TRANSFER_CAPABILITY = (
-    "Move a tabletop object that can be pinched from above into a visible open "
-    "container. Pass the calibrated observation, point=[row, col] on the object's "
-    "top and the container's name as destination."
+    "Move a tabletop object into a visible container or onto a visible support. "
+    "Pass the calibrated observation, a point on the object, destination name "
+    "and the task's placement relation: in or on."
 )
 
 SEMANTIC_TRANSFER_CAPABILITY = (
@@ -26,12 +26,13 @@ SEMANTIC_TRANSFER_CAPABILITY = (
 )
 
 TRANSFER_SKILL = """
-For a tabletop target that can be pinched from above and an open container,
-select a point on the target's visible top face. Pixels are [row, col] at the
+Select a point on the target's visible surface. Pixels are [row, col] at the
 overview's dimensions. Call
 robo.transfer_from_image(observation=<copy the observation reference>,
-point=[row, col], destination=<container>).
-It measures the grasp, container opening and travel height, then performs
+point=[row, col], destination=<receiving object>, relation=<"in" or "on">).
+Use "in" for containment and "on" for support. Supply destination_point if
+the receiving object needs visual disambiguation. It measures grasp and
+placement geometry, then performs
 checked motion. Read the observation reference from the supplied overview or
 `robo.view_env_state`. If the tool stops, report the phase from `log.result`
 and select a current camera if needed for recovery.

@@ -746,6 +746,34 @@ def test_top_grasp_respects_the_local_support(tmp_path, object_height, grasp_hei
     )
 
 
+def test_transfer_measures_hollow_rim_and_flat_support():
+    grid = np.linspace(-0.06, 0.06, 61)
+    x, y = np.meshgrid(grid, grid)
+    radius = np.hypot(x, y)
+    flat = np.full_like(x, 0.9)
+    world = np.stack((x, y + 0.2, flat), axis=-1)
+    mask = radius < 0.055
+    world[mask, 2] = 0.92
+    world[mask & (radius >= 0.045), 2] = 0.955
+    grasp = toolkit.libero_tools._mask_to_world(
+        mask, world, measure="adaptive_grasp", approach_xyz=[0.0, 0.0, 1.1]
+    )["measurement"]
+    assert grasp["xyz"][1] < 0.17
+    assert grasp["xyz"][2] == pytest.approx(0.94)
+    assert grasp["center_xy"] == pytest.approx([0.0, 0.2])
+    assert grasp["yaw"] == pytest.approx(0.0, abs=0.04)
+    world[..., 2] = 0.915
+    surface = toolkit.libero_tools._mask_to_world(
+        mask, world, measure="support_surface"
+    )["measurement"]
+    assert surface["xyz"] == pytest.approx([0.0, 0.2, 0.915])
+    world[..., 2] += x
+    surface = toolkit.libero_tools._mask_to_world(
+        mask, world, measure="support_surface"
+    )["measurement"]
+    assert "error" in surface
+
+
 def test_transfer_rejections_preserve_the_observation_step(tmp_path):
     state = EnvState(tmp_path)
     with state.record_step(state={}, extras={"episode_id": "episode-a"}):
