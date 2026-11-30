@@ -165,3 +165,9 @@ done
 每个 cell 最多发一次视觉判断，等待上限为 8 秒。输入需来自同一已记录 episode，抬升后的 step 必须是当前观测。缺图、旧观测、隔离失败、非法输出和超时返回 `uncertain`。模型给出的 `held` 与 `not_held` 是辅助证据。工具只读取录制帧，cell 继续负责分支和恢复。已发出的检查在 `code_policy/calls.jsonl` 保留 `subplanner_elapsed_s`，汇报总决策等待时把它加回主 planner 非 cell 等待。
 
 用 `deepseek-v4.1-flash-1017` 验证，同一进程连接约 0.36 秒，`/clear` 约 0.05 秒、API 时间为 0。清空后会话 ID 改变，模型无法复述清空前人工植入的随机值。使用历史仿真录制帧，低分辨率主视图两次成功抓取判断分别为 `not_held` 和 8 秒超时，一次空抓返回 `not_held`，耗时约 3.9 秒。腕部原图的成功抓取判断正确，耗时约 5.8 秒，空抓被判为 `held`，耗时约 4.0 秒。样本包括空抓后的回放端点，尚未构成系统的判定标注集。185 项定向测试通过，视觉判断默认关闭。 [抓稳样本](/data/wj/RPent/results/agent-async-local-replay.brJDar/compact/states.json) · [空抓样本](/data/wj/RPent/results/agent-async-pick-place-replay.ox3wHk/console.log)
+
+## 11. 关闭专用技能的配对验证
+
+测试覆盖 `libero_object` task 5 seed 0（番茄酱罐入筐）、`libero_spatial` task 1 seed 1（相对位置定位及碗放置）和 `libero_goal` task 0 seed 0（打开中层抽屉）。所有运行使用 Claude Code `deepseek-v4.1-flash-1017`、`--policy-mode code --no-am`、30 轮和 300 秒 planner 上限，以及 900 步原生环境上限。关闭专用搬运和视觉复核。每对使用同一 GPU，套件之间可并行，推理服务负载没有单独控制。碗任务先跑 stream，其余先跑 legacy。
+
+首批测量比较两套现有模式。发现 legacy 可以调用 Bash 和 Read 后，新增 `--code-isolate-planner`，让两组都限制为 RPent 的 MCP 工具，且都通过独立系统提示发送执行指令。等权限复测沿用碗任务及 seed。该开关可与任意 code 回包模式独立组合。184 项相关单测通过。

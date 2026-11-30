@@ -311,6 +311,7 @@ class ClaudeCodePlanner(Planner):
                     run_id=run_id,
                 ),
             },
+            strict_mcp_config=not toolkit.allow_planner_host_tools,
             add_dirs=[self._output_dir, *self._extra_dirs],
             # Ignore user/project .claude configuration; RPent owns the loop.
             setting_sources=[],

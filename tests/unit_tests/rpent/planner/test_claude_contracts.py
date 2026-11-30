@@ -243,6 +243,7 @@ def test_first_query_can_include_recorded_observation(tmp_path, monkeypatch):
 
     async def stream(*, prompt, options):
         assert options.tools == []
+        assert options.strict_mcp_config
         assert options.system_prompt == "System rules"
         assert all(name.startswith("mcp__rpent__") for name in options.allowed_tools)
         [message] = [item async for item in prompt]

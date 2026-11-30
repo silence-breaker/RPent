@@ -190,6 +190,11 @@ def _build_argparser() -> argparse.ArgumentParser:
         help="Enable isolated read-only visual grasp checks in Claude code policy.",
     )
     ap.add_argument(
+        "--code-isolate-planner",
+        action="store_true",
+        help="Limit the Claude Code planner to RPent tools in any code feedback mode.",
+    )
+    ap.add_argument(
         "--model",
         default=None,
         help="Model id. For the 'api' planner, prefix the provider "
@@ -902,6 +907,7 @@ def main() -> int:
         "code_max_calls": args.code_max_calls,
         "code_feedback": args.code_feedback,
         "code_grasp_review": getattr(args, "code_grasp_review", False),
+        "code_isolate_planner": getattr(args, "code_isolate_planner", False),
         "elapsed_s": round(elapsed, 1),
         "finish": finish_result,
         "error": agent_error,

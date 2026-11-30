@@ -32,6 +32,10 @@ def validate_policy_options(args: Namespace, robot: RobotSpec) -> None:
     """Check policy capabilities before starting robot services."""
     if args.policy_mode == "code":
         bubblewrap()
+    if getattr(args, "code_isolate_planner", False) and (
+        args.policy_mode != "code" or args.planner != "claude_code"
+    ):
+        raise ValueError("--code-isolate-planner requires code policy with Claude Code")
     if getattr(args, "code_grasp_review", False) and (
         args.policy_mode != "code"
         or args.planner != "claude_code"
@@ -88,6 +92,7 @@ def planner_policy(
             include_images=not args.no_images,
             compact_feedback=feedback == "compact",
             stream_feedback=feedback == "stream",
+            isolate_planner=getattr(args, "code_isolate_planner", False),
             grasp_reviewer=reviewer,
         )
         stack.callback(policy.close)

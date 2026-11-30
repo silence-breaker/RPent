@@ -478,6 +478,7 @@ def _run_dashboard_task(
             "code_max_calls": getattr(task_args, "code_max_calls", None),
             "code_feedback": getattr(task_args, "code_feedback", "legacy"),
             "code_grasp_review": getattr(task_args, "code_grasp_review", False),
+            "code_isolate_planner": getattr(task_args, "code_isolate_planner", False),
             "elapsed_s": round(time.time() - started, 1),
             "finish": finish_result,
             "environment_success": environment_success,

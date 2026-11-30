@@ -67,6 +67,7 @@ class CodePolicyTools(Toolkit):
         include_images: bool = True,
         compact_feedback: bool = False,
         stream_feedback: bool = False,
+        isolate_planner: bool = False,
         grasp_reviewer: GraspReviewer | None = None,
     ) -> None:
         if not math.isfinite(timeout_s) or timeout_s <= 0:
@@ -82,6 +83,7 @@ class CodePolicyTools(Toolkit):
         self._include_images = include_images
         self._compact_feedback = compact_feedback or stream_feedback
         self._stream_feedback = stream_feedback
+        self._isolate_planner = stream_feedback or isolate_planner
         self._grasp_reviewer = grasp_reviewer
         self._grasp_review_used = False
         self._cell_tools: dict[str, Tool] = {}
@@ -139,8 +141,8 @@ class CodePolicyTools(Toolkit):
 
     @property
     def allow_planner_host_tools(self) -> bool:
-        """Use the Python toolbox as the execution path in stream mode."""
-        return not self._stream_feedback and self._toolkit.allow_planner_host_tools
+        """Limit isolated planner sessions to the RPent toolbox."""
+        return not self._isolate_planner and self._toolkit.allow_planner_host_tools
 
     def initial_planner_observation(
         self, *, requested: bool = False
