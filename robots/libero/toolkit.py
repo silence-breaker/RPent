@@ -41,7 +41,7 @@ from rpent.tools.base import tool
 from rpent.tools.direct_action import direct_action_tool
 from rpent.tools.toolkit import Toolkit
 from rpent.utils.logging import get_logger, get_output_dir
-from toolkits.observation import RGBDFrameRef
+from components.tools.rgbd.observation import RGBDFrameRef
 
 if TYPE_CHECKING:
     from components.tools.rgbd.geometry.local_point_agent import VisualGrounder
