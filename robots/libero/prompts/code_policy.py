@@ -14,6 +14,7 @@
 
 """LIBERO operating knowledge for code policies."""
 
+from robots.libero.skills.transfer.prompts import SEMANTIC_TRANSFER, TRANSFER_SKILL
 from rpent.prompt.utils import PromptNode
 
 CONTROL = """
@@ -102,34 +103,6 @@ Collect the named points and windows needed for the current decision together
 on that frame. Keep the returned geometry in Python for later checks. If the
 measurements are usable, continue in the same cell. When they are insufficient,
 seek a new calibrated view or evidence about the specific ambiguity.
-"""
-
-TRANSFER_SKILL = """
-For a tabletop target that can be pinched from above and an open container,
-select a point on the target's visible top face. Pixels are [row, col] at the
-overview's dimensions. Call
-robo.transfer_from_image(observation=<copy the observation reference>,
-point=[row, col], destination=<container>).
-It measures the grasp, container opening and travel height, then performs
-checked motion. Read the observation reference from the supplied overview or
-`robo.view_env_state`. If the tool stops, report the phase from `log.result`
-and select a current camera if needed for recovery.
-"""
-
-SEMANTIC_TRANSFER = """
-For a compatible tabletop transfer, start with
-robo.transfer(observation=<current RGB-D reference>, target=<object description>,
-destination=<receiving opening description>). Include appearance or spatial
-context needed to distinguish similar instances. It checks visual identity and
-measures the grasp and release using the referenced frame before moving.
-On needs_confirmation, use the returned evidence and candidate_artifact.
-In compact feedback, attach that PNG in the same cell with
-robo.request_image(step=result["step"], artifact=result["candidate_artifact"])
-when candidate_artifact is available.
-Continue with the same reference and the confirmed target_point or
-destination_point in [row, col] pixels. The agreed point for the other role
-can be supplied in the same call. Use the basic tools when the required
-motion or placement is outside this skill's capabilities.
 """
 
 

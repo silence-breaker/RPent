@@ -39,7 +39,6 @@ from rpent.utils.logging import get_logger
 
 if TYPE_CHECKING:
     from components.sim.libero.wam_client import LiberoWAMClient
-    from components.tools.rgbd.geometry.local_point_agent import VisualGrounder
     from rpent.components.models.client import BaseVLAClient
 
 logger = get_logger("libero_tools")
@@ -89,61 +88,6 @@ class LiberoPrimitives:
         # Toggled via start_recording() / stop_recording().
         self._recording = False
         self._frames = []
-
-    def measure_transfer_target(
-        self,
-        image: bytes,
-        world: np.ndarray,
-        grounder: VisualGrounder,
-        description: str,
-        point: list[int] | None,
-        measure: Literal["top_grasp", "container_opening"],
-    ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
-        """Measure an agreed instance or return the candidate pixels for confirmation."""
-        height, width = world.shape[:2]
-        if point is not None and not (0 <= point[0] < height and 0 <= point[1] < width):
-            return {"error": "Confirmed pixel is outside the observation"}, []
-        result = self._sam3_client.segment(
-            image, text_prompt=description if point is None else None, point=point
-        )
-        self._check_cancelled()
-        mask = result.mask
-        valid_mask = (
-            result.found
-            and mask is not None
-            and mask.shape == (height, width)
-            and mask.any()
-        )
-        candidates = []
-        if point is None:
-            if valid_mask:
-                pixels = np.argwhere(mask)
-                center = np.median(pixels, axis=0)
-                nearest = np.argmin(np.square(pixels - center).sum(axis=1))
-                candidates.append({"source": "SAM3", "point": pixels[nearest].tolist()})
-            grounded = grounder.ground(image, description)
-            self._check_cancelled()
-            if (
-                grounded.found
-                and grounded.point_xy is not None
-                and grounded.image_size == (width, height)
-                and np.isfinite(grounded.point_xy).all()
-            ):
-                col, row = map(round, grounded.point_xy)
-                if 0 <= row < height and 0 <= col < width:
-                    candidates.append({"source": "Molmo", "point": [row, col]})
-                    point = [row, col]
-            if point is None or not valid_mask or not mask[point[0], point[1]]:
-                return {
-                    "error": "Visual grounding and segmentation did not agree"
-                }, candidates
-            candidates = [{"source": "agreed", "point": point}]
-        if not valid_mask or not mask[point[0], point[1]]:
-            return {"error": "No usable mask at the confirmed pixel"}, candidates
-        details = _mask_to_world(mask, world, measure=measure)
-        return details.get(
-            "measurement", {"error": details.get("world_error")}
-        ), candidates
 
     def start_recording(self):
         self._recording = True

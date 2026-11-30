@@ -1,0 +1,321 @@
+# Copyright 2026 The RPent Authors.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Composed tabletop transfer tools over recorded LIBERO observations."""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Callable
+from io import BytesIO
+from typing import TYPE_CHECKING, Annotated, Any, Literal
+from uuid import uuid4
+
+import numpy as np
+from PIL import Image, ImageDraw
+from pydantic import Field
+
+from components.tools.rgbd.observation import RGBDFrameRef
+from robots.libero import tools as libero_tools
+from rpent.tools import ToolResult, tool
+from rpent.utils.rpc import RpcError
+
+if TYPE_CHECKING:
+    from components.models.sam3.client import Sam3Client
+    from components.tools.rgbd.geometry.local_point_agent import VisualGrounder
+    from rpent.session import EnvState
+
+
+class TransferSkill:
+    """Compose same-frame localization and checked tabletop pick-and-place."""
+
+    def __init__(
+        self,
+        *,
+        state: EnvState,
+        primitives: libero_tools.LiberoPrimitives,
+        sam3_client: Sam3Client,
+        grounder: VisualGrounder | None,
+        check_cancelled: Callable[[], None],
+    ) -> None:
+        self.state = state
+        self._primitives = primitives
+        self._sam3_client = sam3_client
+        self._grounder = grounder
+        self._check_cancelled = check_cancelled
+
+    @tool(name="transfer_from_image")
+    def transfer_from_image(
+        self,
+        observation: RGBDFrameRef,
+        point: Annotated[list[int], Field(min_length=2, max_length=2)],
+        destination: str,
+        clearance_z: float | None = None,
+    ) -> ToolResult:
+        """Pick a tabletop object from a calibrated view and release it in an open container.
+
+        Args:
+            observation: Current RGB-D frame reference shown with the calibrated image.
+            point: [row, col] on the visible top face of the target.
+            destination: Short container name from the instruction, such as basket.
+            clearance_z: Optional travel height in metres. Defaults to 0.08 m
+                above the higher measured tool pose for a clear tabletop route.
+        """
+        if error := self._transfer_frame_error(observation):
+            return error
+        record = self.state.get(observation.step)
+        step = observation.step
+        words = f" {' '.join(re.findall(r'[a-z0-9]+', destination.lower()))} "
+        labels = [
+            re.sub(r"_\d+$", "", name).replace("_", " ").lower()
+            for name in record.state.get("object_names", ())
+        ]
+        matching = [label for label in labels if f" {label} " in words]
+        if len(matching) == 1:
+            destination = matching[0]
+        poses = {}
+        for role, options in (
+            ("top_grasp", {"point": point}),
+            ("container_opening", {"prompt": destination}),
+        ):
+            self._check_cancelled()
+            result = self._primitives.segment(
+                state=self.state,
+                step=step,
+                camera=observation.camera,
+                resolution=observation.resolution,
+                measure=role,
+                **options,
+            )
+            measure = result.data.get("measurement") or {}
+            if result.is_error or "xyz" not in measure:
+                return ToolResult(
+                    data={
+                        "error": f"{role} measurement unavailable",
+                        "phase": "localize",
+                        "measurement": measure,
+                        "segment": result.data,
+                    },
+                    capture_observation=False,
+                )
+            poses[role] = measure["xyz"]
+        return self._execute_transfer(step, poses, clearance_z)
+
+    def _transfer_frame_error(self, observation: RGBDFrameRef) -> ToolResult | None:
+        record = self.state.latest_record()
+        step = observation.step
+        if (
+            record is None
+            or step != record.step_idx
+            or observation.episode != record.extras.get("episode_id")
+        ):
+            return ToolResult(
+                data={
+                    "error": f"Scene step {step} is stale; latest is {self.state.latest_step}"
+                },
+                capture_observation=False,
+            )
+        if observation.camera not in (
+            "agentview",
+            "wrist",
+        ) or observation.resolution not in ("high", "low"):
+            return ToolResult(
+                data={"error": "Unsupported LIBERO RGB-D frame reference"},
+                capture_observation=False,
+            )
+        if (
+            libero_tools.recorded_rgbd_frame(
+                self.state, record, observation.camera, observation.resolution
+            )
+            is None
+        ):
+            return ToolResult(
+                data={"error": "Referenced RGB-D frame is unavailable"},
+                capture_observation=False,
+            )
+        env = self._primitives.env
+        if env.terminated or env.truncated:
+            return ToolResult(
+                data={"error": "Episode ended before transfer"},
+                capture_observation=False,
+            )
+        return None
+
+    def _execute_transfer(
+        self, step: int, poses: dict[str, list[float]], clearance_z: float | None
+    ) -> ToolResult:
+        pick, place = poses["top_grasp"], poses["container_opening"]
+        if np.linalg.norm(np.subtract(place[:2], pick[:2])) < 0.03:
+            return ToolResult(
+                data={"error": "Source and destination overlap"},
+                capture_observation=False,
+            )
+        if clearance_z is None:
+            clearance_z = max(pick[2], place[2]) + 0.08
+        self._check_cancelled()
+        transfer = self._primitives.pick_place(
+            step=step,
+            pick_xyz=pick,
+            place_xyz=place,
+            clearance_z=clearance_z,
+        )
+        transfer.data["poses"] = poses
+        return transfer
+
+    @tool(name="transfer")
+    def transfer(
+        self,
+        observation: RGBDFrameRef,
+        target: Annotated[str, Field(min_length=1, max_length=256, pattern=r"\S")],
+        destination: Annotated[str, Field(min_length=1, max_length=256, pattern=r"\S")],
+        target_point: Annotated[list[int], Field(min_length=2, max_length=2)]
+        | None = None,
+        destination_point: Annotated[list[int], Field(min_length=2, max_length=2)]
+        | None = None,
+        clearance_z: float | None = None,
+    ) -> ToolResult:
+        """Locate and transfer a pinchable object to a visible receiving opening.
+
+        Args:
+            observation: Current calibrated RGB-D frame reference.
+            target: Describe the object, including identifying appearance or context.
+            destination: Describe the intended receiving location in the scene.
+            target_point: Confirmed [row, col] on the target in this frame.
+            destination_point: Confirmed [row, col] on the recipient's visible rim.
+            clearance_z: Optional travel height in metres for the route.
+        """
+        if error := self._transfer_frame_error(observation):
+            return error
+        assert self._grounder is not None
+        step = observation.step
+        suffix = "_high" if observation.resolution == "high" else ""
+        image_bytes = self.state.load_bytes(
+            f"{observation.camera}{suffix}.png", step=step
+        )
+        world = self.state.load(f"{observation.camera}_world{suffix}.npz", step=step)
+        evidence = {}
+        poses = {}
+        for name, description, point, role in (
+            ("target", target, target_point, "top_grasp"),
+            ("destination", destination, destination_point, "container_opening"),
+        ):
+            self._check_cancelled()
+            try:
+                measure, candidates = self._measure_target(
+                    image_bytes,
+                    world,
+                    description,
+                    point,
+                    role,
+                )
+            except (RpcError, TimeoutError) as exc:
+                return ToolResult(
+                    data={
+                        "error": f"{name} localization failed: {exc}",
+                        "phase": "localize",
+                        "step": step,
+                    },
+                    capture_observation=False,
+                )
+            evidence[name] = {"measurement": measure, "candidates": candidates}
+            if "xyz" in measure:
+                poses[role] = measure["xyz"]
+        if len(poses) == 2:
+            return self._execute_transfer(step, poses, clearance_z)
+
+        image = Image.open(BytesIO(image_bytes)).convert("RGB")
+        draw = ImageDraw.Draw(image)
+        for name, details in evidence.items():
+            for candidate in details["candidates"]:
+                row, col = candidate["point"]
+                label = f"{name} {candidate['source']}"
+                draw.ellipse(
+                    (col - 5, row - 5, col + 5, row + 5), outline="yellow", width=3
+                )
+                draw.text(
+                    (max(0, col - 60), max(0, row - 22)),
+                    label,
+                    fill="yellow",
+                    stroke_width=2,
+                    stroke_fill="black",
+                )
+        artifact = self.state.save(
+            f"transfer_candidates_{uuid4().hex[:12]}.png", np.asarray(image), step=step
+        )
+        return ToolResult(
+            data={
+                "status": "needs_confirmation",
+                "phase": "localize",
+                "step": step,
+                "candidate_artifact": artifact,
+                "evidence": evidence,
+            },
+            images=[self.state.load_bytes(artifact, step=step)] if artifact else [],
+            capture_observation=False,
+        )
+
+    def _measure_target(
+        self,
+        image: bytes,
+        world: np.ndarray,
+        description: str,
+        point: list[int] | None,
+        measure: Literal["top_grasp", "container_opening"],
+    ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+        """Measure an agreed instance or return the candidate pixels for confirmation."""
+        height, width = world.shape[:2]
+        if point is not None and not (0 <= point[0] < height and 0 <= point[1] < width):
+            return {"error": "Confirmed pixel is outside the observation"}, []
+        result = self._sam3_client.segment(
+            image, text_prompt=description if point is None else None, point=point
+        )
+        self._check_cancelled()
+        mask = result.mask
+        valid_mask = (
+            result.found
+            and mask is not None
+            and mask.shape == (height, width)
+            and mask.any()
+        )
+        candidates = []
+        if point is None:
+            if valid_mask:
+                pixels = np.argwhere(mask)
+                center = np.median(pixels, axis=0)
+                nearest = np.argmin(np.square(pixels - center).sum(axis=1))
+                candidates.append({"source": "SAM3", "point": pixels[nearest].tolist()})
+            assert self._grounder is not None
+            grounded = self._grounder.ground(image, description)
+            self._check_cancelled()
+            if (
+                grounded.found
+                and grounded.point_xy is not None
+                and grounded.image_size == (width, height)
+                and np.isfinite(grounded.point_xy).all()
+            ):
+                col, row = map(round, grounded.point_xy)
+                if 0 <= row < height and 0 <= col < width:
+                    candidates.append({"source": "Molmo", "point": [row, col]})
+                    point = [row, col]
+            if point is None or not valid_mask or not mask[point[0], point[1]]:
+                return {
+                    "error": "Visual grounding and segmentation did not agree"
+                }, candidates
+            candidates = [{"source": "agreed", "point": point}]
+        if not valid_mask or not mask[point[0], point[1]]:
+            return {"error": "No usable mask at the confirmed pixel"}, candidates
+        details = libero_tools._mask_to_world(mask, world, measure=measure)
+        return details.get(
+            "measurement", {"error": details.get("world_error")}
+        ), candidates
