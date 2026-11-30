@@ -34,6 +34,7 @@ from components.models.sam3.client import Sam3Result
 from robots.libero import prompt_bundle, robot_spec, toolkit
 from robots.libero.observations import LiberoGeometryObservations
 from robots.libero.prompts import evaluate
+from robots.libero.skills.transfer.tools import TransferSkill
 from rpent.cli.policy import configure_policy
 from rpent.dashboard.events import NullDashboardEventSink
 from rpent.memory import MemoryManager
@@ -505,7 +506,7 @@ def test_optional_code_tools_registration_is_independent_of_feedback(
     if enable_semantic:
         argv.extend(["--molmo-endpoint", "http://127.0.0.1:8115"])
     args = parser.parse_args(argv)
-    runtime_kwargs = {"env": object()}
+    runtime_kwargs = {"env": object(), "sam3_client": object()}
     if enable_semantic:
         runtime_kwargs.update(robot_spec._molmo_clients(args, object()))
     tools_by_feedback = []
@@ -742,7 +743,14 @@ def test_transfer_rejections_preserve_the_observation_step(tmp_path):
         env=SimpleNamespace(terminated=False, truncated=False),
         segment=lambda **_: ToolResult(data={"error": "No reliable mask"}),
     )
-    robot.add_tool(robot._transfer_from_image)
+    skill = TransferSkill(
+        state=state,
+        primitives=robot._primitives,
+        sam3_client=object(),
+        grounder=None,
+        check_cancelled=robot.raise_if_cancelled,
+    )
+    robot.add_tool(skill.transfer_from_image)
     robot.get_env_state = lambda **_: pytest.fail("Captured without moving")
     observation = robot.initial_planner_observation(requested=True).data["observation"]
     args = {"observation": observation, "point": [1, 2], "destination": "basket"}
@@ -799,15 +807,22 @@ def test_semantic_transfer_requires_same_frame_identity(tmp_path, ambiguous):
         calls.append(kwargs)
         return ToolResult(data={"terminated": True})
 
-    robot._transfer_grounder = SimpleNamespace(ground=ground)
+    sam3 = SimpleNamespace(segment=segment)
     robot._primitives = toolkit.libero_tools.LiberoPrimitives(
         env=SimpleNamespace(terminated=False, truncated=False),
         model=None,
-        sam3_client=SimpleNamespace(segment=segment),
+        sam3_client=sam3,
         check_cancelled=robot.raise_if_cancelled,
     )
     robot._primitives.pick_place = pick_place
-    robot.add_tool(robot._transfer)
+    skill = TransferSkill(
+        state=state,
+        primitives=robot._primitives,
+        sam3_client=sam3,
+        grounder=SimpleNamespace(ground=ground),
+        check_cancelled=robot.raise_if_cancelled,
+    )
+    robot.add_tool(skill.transfer)
     robot.get_env_state = lambda **kwargs: ToolResult(data={})
 
     result = robot.execute_tool("transfer", args)
