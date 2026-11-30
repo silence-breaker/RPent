@@ -35,7 +35,13 @@ LIBERO 在步记录中保存机械臂位姿、夹爪开度、动作结果和环�
 | Claude planner | `stream` 模式在首轮附带任务与校准概览。后续回包给出 cell 输出、观测 step、终止状态和最近工具摘要。 |
 | 评测与回放 | 观测、工具调用、轨迹和分阶段计时保存在本次运行目录。 |
 
-`compact` 和 `stream` 支持 `robo.request_image(step, artifact)`。每个 cell 最多附带两张已录制 PNG，合计上限 2 MiB。`stream` 同时关闭 Claude 的宿主命令和文件工具，任务原生完成后由运行时调用 `finish`。用 `--code-isolate-planner` 可以让其他 code 回包模式采用相同的 Claude 宿主工具权限。LIBERO 无动作模型评测以环境的 `terminated` 判定成功。 [反馈策略](../rpent/code_policy/toolkit.py) · [原生成功判定](../robots/libero/toolkit.py) · [Claude 接入](../rpent/planner/claude_code.py)
+| `--code-feedback` | 行为 |
+| --- | --- |
+| `legacy`（默认） | 返回 cell 执行结果，工具产生的图像会按回包预算自动附上。 |
+| `compact` | 返回精简输出、观测 step、终止状态和最近工具摘要。Planner 用 `robo.request_image(step, artifact)` 显式选图。 |
+| `stream` | 沿用紧凑回包，在首轮附带校准概览。环境报告原生成功后，运行时调用 `finish`。 |
+
+显式选图每个 cell 最多两张 PNG，合计上限 2 MiB。三种回包模式都关闭 Claude 的宿主命令和文件工具。LIBERO 无动作模型评测以环境的 `terminated` 判定成功。 [反馈策略](../rpent/code_policy/toolkit.py) · [原生成功判定](../robots/libero/toolkit.py) · [Claude 接入](../rpent/planner/claude_code.py)
 
 在需要对同一帧检查多个像素时，可用 `--libero-depth-probe` 启用只读的 `robo.probe_depth(observation, points, windows)`。单批最多 32 个命名点或区域，共用一次坐标图加载。录制帧上的 25 点回放中，耗时中位数从 532.67 ms 降至 22.14 ms，XYZ 一致。四组联机配对的 planner 等待均增加，因此这个工具仍按需开启。 [批量测量实现](../robots/libero/tools.py)
 
@@ -59,12 +65,12 @@ run_dir=$(mktemp -d /data/wj/RPent/results/agent-async-pro.XXXXXX)
 python -m rpent.cli.main --robot libero --libero-type pro \
     --suite libero_object_lan --task 5 --seed 0 --max-episode-steps 900 \
     --planner claude_code --model deepseek-v4.1-flash-1017 \
-    --policy-mode code --no-am --code-feedback stream --code-isolate-planner \
+    --policy-mode code --no-am --code-feedback stream \
     --libero-transfer-skill --max-turns 30 --planner-timeout-s 300 \
     --output-dir "$run_dir"
 ```
 
-如需语义入口，在已启动 Molmo 服务的情况下追加 `--molmo-endpoint "$MOLMO_ENDPOINT"`。配置说明见 [Molmo 服务启动指南](../docs/source-zh/rst_source/guides/flash.rst)，本机复测的环境变量和命令见 [复测脚本](/data/wj/RPent/results/agent-async-pro-transfer.sCz5dc/run-semantic.sh)。
+如需语义入口，在已启动 Molmo 服务的情况下追加 `--molmo-endpoint "$MOLMO_ENDPOINT"`。 [Molmo 服务启动指南](../docs/source-zh/rst_source/guides/flash.rst)
 
 ## 验证结果
 
