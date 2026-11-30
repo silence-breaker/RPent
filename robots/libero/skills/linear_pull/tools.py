@@ -149,6 +149,44 @@ def _fit_front(face: np.ndarray, center: np.ndarray) -> PullGeometry:
     return PullGeometry(surface, center, axis * np.sign(protrusion), abs(protrusion))
 
 
+def _low_handle_grasp(
+    world: np.ndarray,
+    geometry: PullGeometry,
+) -> tuple[np.ndarray, Rotation] | None:
+    # The near ends of the visible bar give the jaws room to straddle a post.
+    points = _finite(world[::2, ::2].reshape(-1, 3).astype(np.float32))
+    delta = points - geometry.handle
+    lateral = np.cross(geometry.axis, [0, 0, 1])
+    tangent = delta @ lateral
+    outward = delta @ geometry.axis
+    below = delta[:, 2]
+    support = below[
+        (outward > 0.04)
+        & (outward < 0.20)
+        & (abs(tangent) < 0.09)
+        & (below < -0.025)
+        & (below > -0.20)
+    ]
+    if len(support) < 25 or np.percentile(support, 20) < -0.080:
+        return None
+    bar = tangent[(abs(outward) < 0.008) & (abs(below) < 0.009) & (abs(tangent) < 0.12)]
+    if len(bar) < 35:
+        return None
+    left, right = np.percentile(bar, [3, 97])
+    if not 0.045 <= right - left <= 0.125:
+        return None
+    contact = geometry.handle + (left + 0.85 * (right - left)) * lateral
+    contact = contact + 0.002 * geometry.axis
+    up = np.array([0.0, 0.0, 1.0])
+    front = Rotation.from_matrix(np.column_stack((lateral, up, -geometry.axis)))
+    wrist = (
+        Rotation.from_rotvec(np.deg2rad(10) * lateral)
+        * front
+        * Rotation.from_euler("z", -np.pi / 2)
+    )
+    return contact, wrist
+
+
 class LinearPullSkill:
     """Execute a bounded straight pull using a calibrated static camera."""
 
@@ -203,9 +241,14 @@ class LinearPullSkill:
                 data={"phase": "localize", "error": str(exc)},
                 capture_observation=False,
             )
-        return self._pull(geometry, travel_m)
+        return self._pull(geometry, travel_m, _low_handle_grasp(world, geometry))
 
-    def _pull(self, geometry: PullGeometry, travel_m: float) -> ToolResult:
+    def _pull(
+        self,
+        geometry: PullGeometry,
+        travel_m: float,
+        low_grasp: tuple[np.ndarray, Rotation] | None,
+    ) -> ToolResult:
         primitives = self._primitives
         env = primitives.env
         axis = geometry.axis
@@ -220,11 +263,14 @@ class LinearPullSkill:
         rotation = min(
             poses, key=lambda pose: (pose * current_rotation.inv()).magnitude()
         )
-        quat = rotation.as_quat().tolist()
         grasp = geometry.handle - min(0.018, geometry.protrusion * 0.55) * axis
         pregrasp = geometry.handle + 0.065 * axis
         ready = geometry.handle + 0.105 * axis + 0.12 * up
         lowered = ready - 0.12 * up
+        if low_grasp is not None:
+            grasp, rotation = low_grasp
+            ready = grasp + 0.10 * axis + 0.12 * up
+        quat = rotation.as_quat().tolist()
         moves = []
         phase = "approach"
         stage = "clearance"
@@ -270,10 +316,10 @@ class LinearPullSkill:
         def approach(
             waypoints: tuple[tuple[str, np.ndarray, float], ...],
             *,
-            tilted: bool = False,
+            orientation_stage: str = "orient",
         ) -> str | None:
             nonlocal stage, target
-            stage, target = "tilted_orient" if tilted else "orient", ready
+            stage, target = orientation_stage, ready
             move = primitives.move_pose(
                 xyz=ready.tolist(),
                 target_quat=quat,
@@ -306,13 +352,24 @@ class LinearPullSkill:
                     return f"Wrist orientation drifted during {stage}"
             return None
 
-        error = approach(
-            (
-                ("lower", lowered, 0.008),
-                ("pregrasp", pregrasp, 0.008),
-                ("contact", grasp, 0.008),
+        if low_grasp is not None:
+            diagonal = grasp + 0.032 * axis + 0.035 * up
+            side_waypoints = (
+                ("side_align", diagonal, 0.012),
+                ("side_contact", grasp, 0.012),
             )
-        )
+            error = approach(side_waypoints, orientation_stage="side_orient")
+            if error and stage == "side_orient":
+                ready = ready + 0.055 * up
+                error = approach(side_waypoints, orientation_stage="raised_side_orient")
+        else:
+            error = approach(
+                (
+                    ("lower", lowered, 0.008),
+                    ("pregrasp", pregrasp, 0.008),
+                    ("contact", grasp, 0.008),
+                )
+            )
         if error and stage == "lower" and moves[-1]["final_dist_m"] > 0.025:
             stage = "retreat"
             target = np.asarray(env.raw_obs()["robot0_eef_pos"]).copy()
@@ -362,7 +419,7 @@ class LinearPullSkill:
                     ("tilted_align", diagonal, 0.012),
                     ("tilted_contact", grasp, 0.016),
                 ),
-                tilted=True,
+                orientation_stage="tilted_orient",
             )
         if env.terminated or env.truncated:
             return outcome()
