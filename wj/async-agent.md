@@ -222,3 +222,19 @@ done
 | `libero_object` seed 3 | [transcript](/data/wj/RPent/results/agent-async-batch-baseline-object-s3.gwz6fY/run/transcript_object_t5_s3.json) | [transcript](/data/wj/RPent/results/agent-async-batch-candidate-object-s3.axwYYj/run/transcript_object_t5_s3.json) |
 | `libero_spatial` seed 2 | [transcript](/data/wj/RPent/results/agent-async-batch-baseline-spatial-s2.3mm3eO/run/transcript_spatial_t1_s2.json) | [transcript](/data/wj/RPent/results/agent-async-batch-candidate-spatial-s2.3KYNmT/run/transcript_spatial_t1_s2.json) |
 | `libero_spatial` seed 3 | [transcript](/data/wj/RPent/results/agent-async-batch-baseline-spatial-s3.s7oyTp/run/transcript_spatial_t1_s3.json) | [transcript](/data/wj/RPent/results/agent-async-batch-candidate-spatial-s3.7hA1B7/run/transcript_spatial_t1_s3.json) |
+
+## 13. 适配扁平物体的抓取高度
+
+奶油奶酪盒的录制帧中，盒顶约为 19 mm，周边支撑面约为 1 mm。旧计算从盒顶固定向下偏移 25 mm，得到 −5.7 mm 的不可达目标。那次下探实际停在 9.3 mm，planner 从该位置闭合夹爪后成功抬起物体。 [旧分割测量](/data/wj/RPent/results/agent-async-pro.w1EPLM/run/segment_00.json/00.json) · [旧动作记录](/data/wj/RPent/results/agent-async-pro.w1EPLM/run/code_policy/calls.jsonl)
+
+现在从目标掩码周边的 RGB-D 点估计局部水平支撑面。识别到低于顶面的稳定平面时，抓取目标取原高度与物体半高处两者中的较高值。估计不出来时沿用原高度。计算只用同一帧的目标掩码和坐标图。离线重算把奶油奶酪盒的抓取高度从 −5.7 mm 调至 10.0 mm，标准 LIBERO 与 PRO 语言扰动的两份字母汤罐坐标保持一致。
+
+联机运行沿用第 12 节的 Claude 模型、权限、轮数与时间上限，增加 `--libero-transfer-skill`。GPU 2、3 分别跑 LIBERO-PRO 的两个 seed，GPU 4 跑标准 LIBERO，均为 A100 40 GB。三次都在第一次 `transfer_from_image` 调用内达到原生成功。
+
+| 任务 | Seed | Claude 轮数 | 端到端 | Planner 等待 | 占比 | 记录 |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| `libero_object_task` / 0，奶油奶酪盒 | 0 | 4 | 46.1 s | 23.86 s | 51.8% | [transcript](/data/wj/RPent/results/agent-async-grasp-plane-pro-s0.HBodwk/run/transcript_object_task_t0_s0.json) |
+| `libero_object_task` / 0，奶油奶酪盒 | 1 | 6 | 57.0 s | 32.54 s | 57.1% | [transcript](/data/wj/RPent/results/agent-async-grasp-plane-pro-s1.WSKhdf/run/transcript_object_task_t0_s1.json) |
+| `libero_object` / 0，字母汤罐 | 0 | 8 | 122.0 s | 94.64 s | 77.6% | [transcript](/data/wj/RPent/results/agent-async-grasp-plane-can.aEo6lV/run/transcript_object_t0_s0.json) |
+
+旧奶油奶酪盒 seed 0 运行在 planner 调用基础工具恢复后成功，耗时 146.2 秒、planner 等待 111.59 秒。新旧运行的提示、GPU 分配和 planner 选择的像素点有差异，耗时只作历史参考。字母汤罐的 8 轮主要花在首次动作前的目标消歧和几何复核。适用范围为可从上方夹取且周边支撑面可见的桌面物体。本轮通过 180 项定向单测与代码、机器人检查。
