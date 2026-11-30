@@ -23,6 +23,8 @@ from scipy.spatial.transform import Rotation
 from components.tools.rgbd.observation import RGBDFrameRef
 from robots.libero.skills.linear_pull.tools import (
     LinearPullSkill,
+    PullGeometry,
+    _low_handle_grasp,
     measure_pull_geometry,
 )
 from rpent.session import EnvState
@@ -56,6 +58,37 @@ def test_linear_pull_rejects_a_flat_surface_without_a_handle() -> None:
     world = np.stack((col * 0.002, np.zeros_like(row), 1 + row * 0.002), axis=-1)
     with pytest.raises(ValueError, match="Handle depth is inconsistent"):
         measure_pull_geometry(world, [60, 45], [60, 75])
+
+
+@pytest.mark.parametrize("yaw", [0, 63, -120])
+def test_low_handle_grasp_uses_bar_extent_and_support_clearance(yaw: float) -> None:
+    row, col = np.mgrid[:120, :120]
+    frame = np.stack(
+        ((col - 60) * 0.002, 0.04 + row * 0.002, np.full_like(row, 0.90, dtype=float)),
+        axis=-1,
+    )
+    frame[20:30, 38:82, 1] = 0.0
+    frame[20:30, 38:82, 2] = 0.955
+    rotation = Rotation.from_euler("z", yaw, degrees=True)
+    world = rotation.apply(frame.reshape(-1, 3)).reshape(frame.shape)
+    geometry = PullGeometry(
+        surface=rotation.apply([0.0, -0.025, 0.955]),
+        handle=rotation.apply([0.0, 0.0, 0.955]),
+        axis=rotation.apply([0.0, 1.0, 0.0]),
+        protrusion=0.025,
+    )
+
+    grasp = _low_handle_grasp(world, geometry)
+    assert grasp is not None
+    contact, wrist = grasp
+    x, y, z = rotation.inv().apply(contact)
+    assert 0.025 < x < 0.035
+    assert y == pytest.approx(0.002)
+    assert z == pytest.approx(0.955)
+    assert abs(wrist.apply([0, 1, 0]) @ rotation.apply([1, 0, 0])) > 0.99
+
+    world[..., 2][world[..., 2] < 0.93] -= 0.06
+    assert _low_handle_grasp(world, geometry) is None
 
 
 @pytest.mark.parametrize("residual", [0.020, 0.060])
