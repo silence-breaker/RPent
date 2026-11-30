@@ -246,3 +246,29 @@ done
 模型无关的 LIBERO code policy 可组合 `--libero-transfer-skill --molmo-endpoint "$MOLMO_ENDPOINT"` 启用 `robo.transfer(observation, target, destination)`。两个描述使用任务中的自然语言。Molmo 像素与 SAM3 掩码一致时，工具从同一帧测量抓放位姿，沿用顶抓和容器开口的执行能力。目的地关系由 planner 根据任务决定。出现分歧时，两路候选点和标注 PNG 绑定当前观测，机器人保持原位。紧凑回包模式下可在同一 cell 用 `robo.request_image` 附图。planner 可回传所选的 `target_point` 和 `destination_point`，过期观测会被拒绝。
 
 全量单测通过 2810 项、跳过 8 项。最后补充的配置暴露与定位超时处理通过 218 项定向测试，代码、机器人和双语文档检查通过。合并后的 LIBERO-PRO 奶油奶酪任务用 Claude Code `deepseek-v4.1-flash-1017`、seed 0、隔离 stream 和基础工具达到原生成功，16 个 cell，端到端 203.4 秒，planner 等待 153.89 秒。这是合并回归。当前宿主缺少可用 Molmo 服务，语义搬运只验证了离线合同，字母汤罐与番茄酱罐的联机配对数据待测。 [合并回归](/data/wj/RPent/results/agent-async-upstream-smoke.v6r4Dn/run/transcript_object_task_t0_s0.json)
+
+## 15. 搬运 skill 目录与 LIBERO-PRO 复测
+
+`robots/libero/skills/transfer/` 集中维护调用提示和组合工具。Toolkit 负责注册、动作调度和观测记录，底层坐标测量与运动原语供其他技能继续复用。原来的两套工具签名保持兼容。语义搬运执行日志增加候选点与定位耗时，定位精度可以对照动作前的录制帧检查。202 项定向单测通过。
+
+像素组用 `--libero-type pro --policy-mode code --no-am --code-feedback stream --code-isolate-planner --libero-transfer-skill`。模型为 Claude Code `deepseek-v4.1-flash-1017`，限制 30 个 planner 工具调用、300 秒 planner 期限和 900 步仿真步数。GPU 2–5 分别运行奶油奶酪和番茄酱各两个 seed。环境日志确认分别启用任务扰动和语言扰动。
+
+| 任务 | Seed | 原生成功 | 像素 skill 执行 | 端到端 | Planner 等待 |
+| --- | ---: | :---: | --- | ---: | ---: |
+| `libero_object_task` / 0 奶油奶酪 | 0 | 是 | 首次成功 | 40.6 s | 17.54 s |
+| `libero_object_task` / 0 奶油奶酪 | 1 | 是 | 抬升后滑落，基础工具恢复 | 200.4 s | 144.04 s |
+| `libero_object_lan` / 5 番茄酱 | 0 | 是 | 首次定位拒绝，第二次成功 | 54.9 s | 28.31 s |
+| `libero_object_lan` / 5 番茄酱 | 1 | 是 | 首次成功 | 60.5 s | 33.61 s |
+
+像素组和语义组使用同一任务、seed、GPU 与权限。像素组先运行，语义组追加独立的 `--molmo-endpoint`，共享 GPU 1 上的服务。真实模型使用 `allenai/Molmo2-4B` 的 `042abfa` 权重，四个分片均按上游 SHA-256 校验。 [运行目录](/data/wj/RPent/results/agent-async-pro-transfer.sCz5dc) · [语义组启动脚本](/data/wj/RPent/results/agent-async-pro-transfer.sCz5dc/run-semantic.sh)
+
+| 任务 | Seed | 原生成功 | planner 实际执行路径 | 端到端 | Planner 等待 |
+| --- | ---: | :---: | --- | ---: | ---: |
+| 奶油奶酪 | 0 | 是 | 像素搬运 | 130.0 s | 97.80 s |
+| 奶油奶酪 | 1 | 是 | 基础动作 | 87.3 s | 56.63 s |
+| 番茄酱 | 0 | 是 | 首次语义搬运成功 | 40.9 s | 15.47 s |
+| 番茄酱 | 1 | 是 | 首次语义搬运成功 | 47.6 s | 22.93 s |
+
+首帧检查对四张图分别查询目标和篮筐，真实 Molmo 单次耗时 0.81–1.43 秒。按标注原图核对，篮筐 4/4、奶油奶酪 2/2 定位正确。两个番茄酱样本只用短名称时都指向烧烤酱瓶。联机的两次成功调用都包含来自图像的外观或相对位置描述，语义定位共耗时 3.65 和 4.53 秒。两组端到端及绝对 planner 等待均下降，但单次配对无法控制运行顺序、模型随机性和服务负载。奶油奶酪联机结果反映了语义工具可用时的实际使用率。 [首帧定位日志](/data/wj/RPent/results/agent-async-pro-transfer.sCz5dc/molmo-frame-probes.jsonl) · [定位标注图](/data/wj/RPent/results/agent-async-pro-transfer.sCz5dc/molmo-first-frame-points.jpg)
+
+另外用真实 Molmo、SAM3 和 LIBERO-PRO 直接执行组合工具，短描述的四组都返回候选图，保持 step 0。奶油奶酪的 SAM3 文本分割未给出可用掩码，番茄酱的两路候选不一致。按图人工核对候选后，给同一帧传入确认像素，奶油奶酪 seed 0 和两组番茄酱原生成功，奶油奶酪 seed 1 抬升时滑落。该 seed 的薄盒抓取目标为 18.9 mm，成功 seed 为 10.0 mm。此次样本覆盖两种物体和两个扰动套件，定位失败与抓取稳定性应分别衡量。 [奶油奶酪滑落](/data/wj/RPent/results/agent-async-pro-transfer.sCz5dc/confirmed-cream-s1/console.log) · [番茄酱候选确认](/data/wj/RPent/results/agent-async-pro-transfer.sCz5dc/confirmed-tomato-s0/console.log)
