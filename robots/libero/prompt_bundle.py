@@ -46,6 +46,7 @@ def code_system_prompt(variables: Mapping[str, object] | None = None) -> PromptN
     return code_parts.system_prompt(
         policy_kind=variables.get("policy_kind", "vla"),
         stream_feedback=bool(variables.get("stream_code_feedback")),
+        depth_probe=bool(variables.get("libero_depth_probe")),
         transfer_skill=bool(
             variables.get("libero_transfer_skill")
             and not (variables.get("generic_tools") or variables.get("geometry"))

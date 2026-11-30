@@ -468,8 +468,9 @@ def test_rgbd_menu_preserves_the_planners_task_and_memory_instructions(settings)
 
 
 @pytest.mark.parametrize("enable_skill", [False, True])
-def test_transfer_skill_registration_is_independent_of_feedback(
-    tmp_path, monkeypatch, fake_single_arm_primitives, enable_skill
+@pytest.mark.parametrize("enable_probe", [False, True])
+def test_optional_code_tools_registration_is_independent_of_feedback(
+    tmp_path, monkeypatch, fake_single_arm_primitives, enable_skill, enable_probe
 ):
     monkeypatch.setattr(
         templates, "default_variables", lambda: {"output_dir": str(tmp_path)}
@@ -491,6 +492,8 @@ def test_transfer_skill_registration_is_independent_of_feedback(
     argv = ["--suite", "libero_object", "--task", "0", "--no-am"]
     if enable_skill:
         argv.append("--libero-transfer-skill")
+    if enable_probe:
+        argv.append("--libero-depth-probe")
     args = parser.parse_args(argv)
     tools_by_feedback = []
     for feedback in ("legacy", "stream"):
@@ -504,10 +507,19 @@ def test_transfer_skill_registration_is_independent_of_feedback(
         )
         tools_by_feedback.append(_tool_names(robot))
         guidance = prompt_bundle.code_system_prompt(
-            {**config.prompt_vars, "stream_code_feedback": feedback == "stream"}
+            {
+                **config.prompt_vars,
+                "stream_code_feedback": feedback == "stream",
+                "compact_code_feedback": feedback == "stream",
+                "code_feedback_images": True,
+            }
         )
         assert bool(guidance["Tabletop transfer skill"]) is enable_skill
         assert ("transfer_from_image" in tools_by_feedback[-1]) is enable_skill
+        assert bool(guidance["Depth measurements"]) is (
+            enable_probe and feedback == "stream"
+        )
+        assert ("probe_depth" in tools_by_feedback[-1]) is enable_probe
     assert tools_by_feedback[0] == tools_by_feedback[1]
 
 
@@ -614,6 +626,45 @@ def test_initial_rgbd_frame_requires_matching_projection(tmp_path):
         "camera": "agentview",
         "resolution": "low",
     }
+
+
+def test_depth_probe_pins_frame_and_loads_projection_once(tmp_path, monkeypatch):
+    state = EnvState(tmp_path)
+    with state.record_step(state={}, extras={"episode_id": "episode-a"}):
+        state.save("agentview_high.png", np.zeros((8, 12, 3), dtype=np.uint8))
+        state.save("agentview_world_high.npz", np.ones((8, 12, 3)))
+    loads = []
+    load = state.load
+
+    def capture_load(name, *, step):
+        loads.append((name, step))
+        return load(name, step=step)
+
+    monkeypatch.setattr(state, "load", capture_load)
+    robot = Toolkit(state=state, memory=None, dashboard_events=NullDashboardEventSink())
+    tool = toolkit.libero_tools.probe_depth
+    robot.add_tool(tool.with_handler(partial(tool, state=state)))
+    ref = {
+        "episode": "episode-a",
+        "step": 0,
+        "camera": "agentview",
+        "resolution": "high",
+    }
+    args = {
+        "observation": ref,
+        "points": {"a": [1, 2], "bad": [100, 100]},
+        "windows": {"b": [0, 8, 0, 12]},
+    }
+    result = robot.execute_tool("probe_depth", args)
+    assert result.data["points"]["a"] == [1, 1, 1]
+    assert "error" in result.data["points"]["bad"]
+    assert result.data["windows"]["b"]["n_valid"] == 96
+    assert result.data["windows"]["b"]["world_bounds_xyz"] == [[1, 1, 1], [1, 1, 1]]
+    assert loads == [("agentview_world_high.npz", 0)]
+    assert robot.execute_tool(
+        "probe_depth", {**args, "observation": {**ref, "episode": "episode-b"}}
+    ).is_error
+    assert loads == [("agentview_world_high.npz", 0)]
 
 
 def test_pinned_segment_does_not_fall_back_to_another_resolution(tmp_path):

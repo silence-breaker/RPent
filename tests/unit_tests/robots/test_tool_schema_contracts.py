@@ -119,7 +119,7 @@ def test_tool_declarations_match_pre_refactor_contracts(group: str) -> None:
     assert len(actual) == len(declarations)
     added = {"wam_act"} if group in {"libero", "robotwin"} else set()
     if group == "libero":
-        added.update({"pick_place", "transfer_from_image"})
+        added.update({"pick_place", "transfer_from_image", "probe_depth"})
     assert actual.keys() == expected.keys() | added
     for name in expected:
         assert actual[name] == expected[name], f"{group}/{name}"

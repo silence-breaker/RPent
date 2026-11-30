@@ -68,6 +68,7 @@ class LiberoToolkit(Toolkit):
         generic_tools: bool = False,
         geometry_grounder: VisualGrounder | None = None,
         enable_pick_place: bool = False,
+        enable_depth_probe: bool = False,
     ) -> None:
         if mode not in {"evaluation", "exploration"}:
             raise ValueError(f"unsupported LIBERO toolkit mode: {mode!r}")
@@ -93,7 +94,9 @@ class LiberoToolkit(Toolkit):
         self._session_attempt: int = 1
         self.init_primitives(runtime_kwargs=runtime_kwargs)
         self._register_libero_tools(
-            generic_tools=generic_tools, enable_pick_place=enable_pick_place
+            generic_tools=generic_tools,
+            enable_pick_place=enable_pick_place,
+            enable_depth_probe=enable_depth_probe,
         )
         self._geometry = None
         if generic_tools:
@@ -147,9 +150,11 @@ class LiberoToolkit(Toolkit):
     # Registration
     # ------------------------------------------------------------------
     def _register_libero_tools(
-        self, *, generic_tools: bool, enable_pick_place: bool
+        self, *, generic_tools: bool, enable_pick_place: bool, enable_depth_probe: bool
     ) -> None:
         for definition in iter_tools(libero_tools):
+            if definition.name == "probe_depth" and not enable_depth_probe:
+                continue
             if generic_tools and definition.name == "back_project":
                 continue
             self.add_tool(

@@ -1653,7 +1653,7 @@ def view_camera_meta(
     )
 
 
-@tool(readonly=True, exclude=("state",))
+@tool(readonly=True, exclude=("state", "arrays"))
 def back_project(
     row: int | None = None,
     col: int | None = None,
@@ -1666,6 +1666,7 @@ def back_project(
     z_max: float | None = None,
     *,
     state: EnvState,
+    arrays: dict[str, np.ndarray] | None = None,
 ) -> ToolResult:
     """Back-project a pixel (row, col) to a world XYZ point using the selected camera's precomputed world map. Row 0 = top of image, col 0 = left. Returns world_xyz in meters.
 
@@ -1723,7 +1724,12 @@ def back_project(
         )
 
     try:
-        world_map = state.load(str(source_artifact), step=nn)
+        if arrays is None:
+            world_map = state.load(source_artifact, step=nn)
+        else:
+            if source_artifact not in arrays:
+                arrays[source_artifact] = state.load(source_artifact, step=nn)
+            world_map = arrays[source_artifact]
     except Exception as e:
         return ToolResult(
             data={
@@ -1786,6 +1792,11 @@ def back_project(
                 }
             )
         xs, ys, zs = pts[:, 0], pts[:, 1], pts[:, 2]
+        summary = {}
+        if arrays is not None:
+            summary["world_bounds_xyz"] = (
+                np.percentile(pts[:, :3], [10, 90], axis=0).round(4).tolist()
+            )
         center = [
             round(float((xs.min() + xs.max()) / 2.0), 4),
             round(float((ys.min() + ys.max()) / 2.0), 4),
@@ -1806,6 +1817,7 @@ def back_project(
                     round(float(np.median(zs)), 4),
                 ],
                 "n_valid": int(pts.shape[0]),
+                **summary,
                 "step": nn,
                 "image_size": [height, width],
                 "source_artifact": source_artifact,
@@ -1827,7 +1839,12 @@ def back_project(
             depth_artifact = f"{camera}_depth.npz"
             if depth_artifact not in record.artifacts:
                 raise FileNotFoundError(depth_artifact)
-            depth = state.load(depth_artifact, step=nn)
+            if arrays is None:
+                depth = state.load(depth_artifact, step=nn)
+            else:
+                if depth_artifact not in arrays:
+                    arrays[depth_artifact] = state.load(depth_artifact, step=nn)
+                depth = arrays[depth_artifact]
             if depth.ndim == 3:
                 depth = depth[..., 0]
         except Exception as e:
@@ -1866,3 +1883,70 @@ def back_project(
     if depth_m is not None:
         out["depth_m"] = round(depth_m, 4)
     return ToolResult(data=out)
+
+
+@tool(readonly=True, exclude=("state",))
+def probe_depth(
+    observation: RGBDFrameRef,
+    points: dict[str, Annotated[list[int], Field(min_length=2, max_length=2)]]
+    | None = None,
+    windows: dict[str, Annotated[list[int], Field(min_length=4, max_length=4)]]
+    | None = None,
+    *,
+    state: EnvState,
+) -> ToolResult:
+    """Measure several visible surfaces on one recorded frame in a single read.
+
+    Args:
+        observation: Exact reference from an overview or view_env_state.
+        points: Named pixels, each [row, col].
+        windows: Named windows, each [row_start, row_end, col_start, col_end].
+            Ends are exclusive. Returns center, median, 10th and 90th percentile
+            xyz bounds, and the count of valid pixels for each window.
+    """
+    points, windows = points or {}, windows or {}
+    if not 1 <= len(points) + len(windows) <= 32:
+        return ToolResult(
+            data={"error": "Provide between 1 and 32 point or window queries"}
+        )
+    try:
+        record = state.get(observation.step)
+        current = recorded_rgbd_frame(
+            state, record, observation.camera, observation.resolution
+        )
+    except (LookupError, ValueError):
+        current = None
+    if current != observation:
+        return ToolResult(data={"error": "Referenced RGB-D frame is unavailable"})
+    arrays: dict[str, np.ndarray] = {}
+    common = {
+        "step": observation.step,
+        "camera": observation.camera,
+        "resolution": observation.resolution,
+        "state": state,
+        "arrays": arrays,
+    }
+    projected_points = {}
+    for name, (row, col) in points.items():
+        result = back_project(row=row, col=col, **common)
+        projected_points[name] = (
+            result.data if result.is_error else result.data["world_xyz"]
+        )
+    projected_windows = {}
+    for name, (r0, r1, c0, c1) in windows.items():
+        result = back_project(row_range=[r0, r1], col_range=[c0, c1], **common)
+        projected_windows[name] = (
+            result.data
+            if result.is_error
+            else {
+                key: result.data[key]
+                for key in ("center_xyz", "median_xyz", "world_bounds_xyz", "n_valid")
+            }
+        )
+    return ToolResult(
+        data={
+            "observation": observation.model_dump(),
+            "points": projected_points,
+            "windows": projected_windows,
+        }
+    )

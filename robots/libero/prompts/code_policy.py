@@ -96,6 +96,14 @@ next action is uncertain, report the blocking result and request a current image
 only when it helps resolve the decision.
 """
 
+DEPTH_PROBE = """
+Use the supplied overview's observation reference with robo.probe_depth.
+Collect the named points and windows needed for the current decision together
+on that frame. Keep the returned geometry in Python for later checks. If the
+measurements are usable, continue in the same cell. When they are insufficient,
+seek a new calibrated view or evidence about the specific ambiguity.
+"""
+
 TRANSFER_SKILL = """
 For an upright cylindrical target and open container, select a visible point
 on the lid by appearance. Pixel coordinates are [row, col] at the overview's
@@ -115,6 +123,7 @@ def system_prompt(
     compact_images: bool = False,
     stream_feedback: bool = False,
     transfer_skill: bool = False,
+    depth_probe: bool = False,
 ) -> dict[str, PromptNode]:
     """Return LIBERO conventions and the selected control strategy."""
     return {
@@ -129,4 +138,7 @@ def system_prompt(
             "vla": VLA_SKILLS,
         }[policy_kind],
         "Tabletop transfer skill": TRANSFER_SKILL if transfer_skill else None,
+        "Depth measurements": DEPTH_PROBE
+        if depth_probe and stream_feedback and compact_images
+        else None,
     }
