@@ -282,7 +282,10 @@ def test_stream_finishes_only_after_a_new_native_success(tmp_path, monkeypatch):
     monkeypatch.setattr(logging_module, "_output_dir", tmp_path)
 
     class Robot(_BlockingToolkit):
-        finish_on_native_termination = True
+        def native_completion(self, observation):
+            if observation.terminated:
+                return "Native success"
+            return None
 
         @tool
         def finish(self, status: str, summary: str) -> ToolResult:

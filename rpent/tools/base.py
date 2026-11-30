@@ -56,6 +56,8 @@ class ToolResult:
 
     data: dict[str, Any] = field(default_factory=dict)
     images: list[bytes] = field(default_factory=list)
+    # A stateful handler may certify that it never attempted an environment change.
+    capture_observation: bool = True
 
     @property
     def is_error(self) -> bool:

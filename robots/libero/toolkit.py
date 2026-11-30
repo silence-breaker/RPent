@@ -34,7 +34,7 @@ from pydantic import Field
 
 from robots.libero import tools as libero_tools
 from rpent.dashboard.events import DashboardEventSink
-from rpent.session import EnvState
+from rpent.session import EnvState, StepRecord
 from rpent.session.env_capture import CapturingEnvClient
 from rpent.tools import ToolResult, iter_tools
 from rpent.tools.base import tool
@@ -202,7 +202,8 @@ class LiberoToolkit(Toolkit):
             return ToolResult(
                 data={
                     "error": f"Scene step {step} is stale; latest is {self.state.latest_step}"
-                }
+                },
+                capture_observation=False,
             )
         return self._execute_primitive(self._primitives.pick_place, step=step, **kwargs)
 
@@ -233,14 +234,16 @@ class LiberoToolkit(Toolkit):
             return ToolResult(
                 data={
                     "error": f"Scene step {step} is stale; latest is {self.state.latest_step}"
-                }
+                },
+                capture_observation=False,
             )
         if observation.camera not in (
             "agentview",
             "wrist",
         ) or observation.resolution not in ("high", "low"):
             return ToolResult(
-                data={"error": "Unsupported LIBERO RGB-D frame reference"}
+                data={"error": "Unsupported LIBERO RGB-D frame reference"},
+                capture_observation=False,
             )
         if (
             libero_tools.recorded_rgbd_frame(
@@ -248,10 +251,16 @@ class LiberoToolkit(Toolkit):
             )
             is None
         ):
-            return ToolResult(data={"error": "Referenced RGB-D frame is unavailable"})
+            return ToolResult(
+                data={"error": "Referenced RGB-D frame is unavailable"},
+                capture_observation=False,
+            )
         env = self._primitives.env
         if env.terminated or env.truncated:
-            return ToolResult(data={"error": "Episode ended before transfer"})
+            return ToolResult(
+                data={"error": "Episode ended before transfer"},
+                capture_observation=False,
+            )
         words = f" {' '.join(re.findall(r'[a-z0-9]+', destination.lower()))} "
         labels = [
             re.sub(r"_\d+$", "", name).replace("_", " ").lower()
@@ -282,12 +291,16 @@ class LiberoToolkit(Toolkit):
                         "phase": "localize",
                         "measurement": measure,
                         "segment": result.data,
-                    }
+                    },
+                    capture_observation=False,
                 )
             poses[role] = measure["xyz"]
         pick, place = poses["top_grasp"], poses["container_opening"]
         if np.linalg.norm(np.subtract(place[:2], pick[:2])) < 0.03:
-            return ToolResult(data={"error": "Source and destination overlap"})
+            return ToolResult(
+                data={"error": "Source and destination overlap"},
+                capture_observation=False,
+            )
         if clearance_z is None:
             clearance_z = max(pick[2], place[2]) + 0.08
         self.raise_if_cancelled()
@@ -442,10 +455,11 @@ class LiberoToolkit(Toolkit):
                 )
         return None
 
-    @property
-    def finish_on_native_termination(self) -> bool:
-        """Use the same native success requirement as the finish tool."""
-        return self._require_native_success
+    def native_completion(self, observation: StepRecord) -> str | None:
+        """Certify absorbing success for the native LIBERO control paths."""
+        if self._require_native_success and observation.terminated:
+            return "Native environment reported success."
+        return None
 
     @property
     def primitives(self) -> "libero_tools.LiberoPrimitives":

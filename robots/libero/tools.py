@@ -808,9 +808,17 @@ class LiberoPrimitives:
         pick = np.asarray(pick_xyz)
         place = np.asarray(place_xyz)
         if not np.isfinite([*pick, *place, clearance_z]).all():
-            raise ValueError("Pick, place and clearance must be finite")
+            return ToolResult(
+                data={"error": "Pick, place and clearance must be finite"},
+                capture_observation=False,
+            )
         if clearance_z < max(pick[2], place[2]) + 0.04:
-            raise ValueError("Clearance must be at least 4 cm above pick and release")
+            return ToolResult(
+                data={
+                    "error": "Clearance must be at least 4 cm above pick and release"
+                },
+                capture_observation=False,
+            )
 
         phase = "approach"
         moves: list[dict] = []

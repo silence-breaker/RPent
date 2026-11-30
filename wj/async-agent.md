@@ -131,3 +131,5 @@ done
 ## 8. 审查修复与迁移
 
 像素搬运接收显式 `observation`，包含 `episode`、`step`、`camera` 和 `resolution`。首图从存在完整配对的 RGB-D 数据中选择，并带上实际尺寸。恢复时可通过 `view_env_state` 获取引用。任务内 reset 会生成新的 episode 标识，分割使用固定分辨率，坐标图缺失时返回错误。定向测试覆盖首图回退和固定引用拒绝回退。
+
+搬运工具在动作前拒绝过期引用、缺失坐标或不可信测量时保留当前 step，工具调用记录仍包含错误。已进入动作执行的故障继续采集现场。自动结束由 Toolkit 的 `native_completion` 为新观测给出成功摘要，标准 LIBERO 以吸收式终止认证成功。

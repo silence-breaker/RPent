@@ -583,6 +583,33 @@ def test_pinned_segment_does_not_fall_back_to_another_resolution(tmp_path):
     assert result.data["error"] == "complete segment artifacts not found"
 
 
+def test_transfer_rejections_preserve_the_observation_step(tmp_path):
+    state = EnvState(tmp_path)
+    with state.record_step(state={}, extras={"episode_id": "episode-a"}):
+        state.save("agentview.png", np.zeros((4, 6, 3), dtype=np.uint8))
+        state.save("agentview_world.npz", np.ones((4, 6, 3)))
+    robot = object.__new__(toolkit.LiberoToolkit)
+    Toolkit.__init__(
+        robot, state=state, memory=None, dashboard_events=NullDashboardEventSink()
+    )
+    robot._primitives = SimpleNamespace(
+        env=SimpleNamespace(terminated=False, truncated=False),
+        segment=lambda **_: ToolResult(data={"error": "No reliable mask"}),
+    )
+    robot.add_tool(robot._transfer_from_image)
+    robot.get_env_state = lambda **_: pytest.fail("Captured without moving")
+    observation = robot.initial_planner_observation(requested=True).data["observation"]
+    args = {"observation": observation, "point": [1, 2], "destination": "basket"}
+
+    rejected = robot.execute_tool("transfer_from_image", args)
+    assert rejected.data["phase"] == "localize"
+    assert state.latest_step == 0
+    args["observation"] = {**observation, "episode": "previous-episode"}
+    stale = robot.execute_tool("transfer_from_image", args)
+    assert "stale" in stale.data["error"]
+    assert state.latest_step == 0
+
+
 def test_parallel_segments_preserve_artifacts_without_capturing_state(
     tmp_path, monkeypatch
 ):

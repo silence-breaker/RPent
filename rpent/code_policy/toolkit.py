@@ -197,23 +197,22 @@ class CodePolicyTools(Toolkit):
         self._requested_images = {}
         self._last_result = None
         self._last_tool = None
-        starting_step = self.state.latest_step
+        starting_record = self.state.latest_record()
         result = self._session.execute(code, timeout_s=self._timeout_s)
         if (
             self._stream_feedback
-            and self._toolkit.finish_on_native_termination
             and self._finish_result is None
             and not result["interrupted"]
             and self._calls < self._max_calls
             and (record := self.state.latest_record()) is not None
-            and record.step_idx != starting_step
-            and record.terminated
+            and record is not starting_record
+            and (summary := self._toolkit.native_completion(record)) is not None
         ):
             self._dispatch(
                 "finish",
                 {
                     "status": "success",
-                    "summary": "Native environment reported success.",
+                    "summary": summary,
                 },
             )
         result.update(

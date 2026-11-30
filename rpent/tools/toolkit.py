@@ -320,10 +320,9 @@ class Toolkit:
         """Allow the planner to expose its own filesystem and command tools."""
         return True
 
-    @property
-    def finish_on_native_termination(self) -> bool:
-        """Whether native termination certifies task success."""
-        return False
+    def native_completion(self, observation: StepRecord) -> str | None:
+        """Return the summary of a task-ending success certified by the backend."""
+        return None
 
     def initial_planner_observation(
         self, *, requested: bool = False
@@ -406,7 +405,7 @@ class Toolkit:
                     )
                 )
 
-            if not tool.readonly:
+            if not tool.readonly and native.capture_observation:
                 native = self._capture_state(
                     name, input_dict, native, round(time.perf_counter() - started, 2)
                 )
