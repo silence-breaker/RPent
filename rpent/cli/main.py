@@ -524,7 +524,12 @@ def main() -> int:
         help="show this help message and exit",
     )
     args = parser.parse_args()
-    from rpent.cli.policy import configure_policy, planner_policy, validate_policy_options
+    from rpent.cli.policy import (
+        configure_policy,
+        planner_policy,
+        validate_policy_options,
+    )
+
     args.robot_name = early.robot_name
     try:
         validate_policy_options(args, robot_spec)

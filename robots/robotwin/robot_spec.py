@@ -31,7 +31,6 @@ from components.sim.robotwin.contracts import (
     env_runtime_contract,
 )
 from robots.robotwin.memory import prepare_memory, validate_options
-from components.sim.robotwin.observation import ROBOTWIN_CAMERAS
 from robots.robotwin.prompt_bundle import code_system_prompt, system_prompt, user_prompt
 from rpent.components.models.backends import (
     WAM_BACKENDS,
