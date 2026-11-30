@@ -18,6 +18,13 @@ from robots.libero.skills.linear_pull.prompts import LINEAR_PULL
 from robots.libero.skills.transfer.prompts import SEMANTIC_TRANSFER, TRANSFER_SKILL
 from rpent.prompt.utils import PromptNode
 
+SKILL_SELECTION = (
+    "Use the task instruction and current observation to select an available "
+    "skill whose preconditions match the next task step. Call it as soon as the "
+    "inputs are known. Use motion or perception primitives for unsupported "
+    "steps and to continue from a skill's partial result."
+)
+
 CONTROL = """
 Read `task_language` from the observation and `robot0_eef_pos`,
 `robot0_eef_quat`, `robot0_gripper_qpos` and `object_names` from its
@@ -119,6 +126,7 @@ def system_prompt(
 ) -> dict[str, PromptNode]:
     """Return LIBERO conventions and the selected control strategy."""
     return {
+        "Choosing skills": SKILL_SELECTION if pull_skill or transfer_skill else None,
         "Linear pull skill": LINEAR_PULL if pull_skill else None,
         "Observation, perception and motion": CONTROL,
         "Grasp strategy": {

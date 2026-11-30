@@ -31,8 +31,13 @@ import numpy as np
 from PIL import Image
 
 from robots.libero import tools as libero_tools
-from robots.libero.skills.linear_pull.prompts import LINEAR_PULL_FIRST_ACTION
+from robots.libero.prompts.code_policy import SKILL_SELECTION
+from robots.libero.skills.linear_pull.prompts import LINEAR_PULL_CAPABILITY
 from robots.libero.skills.linear_pull.tools import LinearPullSkill
+from robots.libero.skills.transfer.prompts import (
+    SEMANTIC_TRANSFER_CAPABILITY,
+    TRANSFER_CAPABILITY,
+)
 from robots.libero.skills.transfer.tools import TransferSkill
 from rpent.dashboard.events import DashboardEventSink
 from rpent.session import EnvState, StepRecord
@@ -350,6 +355,15 @@ class LiberoToolkit(Toolkit):
                         width, height = png.size
                 except OSError:
                     continue
+                skills = {
+                    f"robo.{name}": description
+                    for name, description in (
+                        ("pull_from_image", LINEAR_PULL_CAPABILITY),
+                        ("transfer_from_image", TRANSFER_CAPABILITY),
+                        ("transfer", SEMANTIC_TRANSFER_CAPABILITY),
+                    )
+                    if name in self._tools
+                }
                 return ToolResult(
                     data={
                         "step": record.step_idx,
@@ -363,8 +377,11 @@ class LiberoToolkit(Toolkit):
                         "gripper_qpos": record.state.get("robot0_gripper_qpos"),
                         "object_names": record.state.get("object_names"),
                         **(
-                            {"skill_guidance": LINEAR_PULL_FIRST_ACTION}
-                            if "pull_from_image" in self._tools
+                            {
+                                "skill_guidance": SKILL_SELECTION,
+                                "available_skills": skills,
+                            }
+                            if skills
                             else {}
                         ),
                     },

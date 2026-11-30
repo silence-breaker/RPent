@@ -14,6 +14,17 @@
 
 """Planner guidance for the LIBERO transfer skill."""
 
+TRANSFER_CAPABILITY = (
+    "Move a tabletop object that can be pinched from above into a visible open "
+    "container. Pass the calibrated observation, point=[row, col] on the object's "
+    "top and the container's name as destination."
+)
+
+SEMANTIC_TRANSFER_CAPABILITY = (
+    "Move a tabletop object that can be pinched from above into a visible open "
+    "container. Pass the calibrated observation, target and destination descriptions."
+)
+
 TRANSFER_SKILL = """
 For a tabletop target that can be pinched from above and an open container,
 select a point on the target's visible top face. Pixels are [row, col] at the

@@ -14,11 +14,19 @@
 
 """Contracts for linear pull geometry from calibrated pixels."""
 
+from types import SimpleNamespace
+
 import numpy as np
 import pytest
 from scipy.spatial.transform import Rotation
 
-from robots.libero.skills.linear_pull.tools import measure_pull_geometry
+from components.tools.rgbd.observation import RGBDFrameRef
+from robots.libero.skills.linear_pull.tools import (
+    LinearPullSkill,
+    measure_pull_geometry,
+)
+from rpent.session import EnvState
+from rpent.tools import ToolResult
 
 
 @pytest.mark.parametrize("yaw", [-75, 0, 34, 165])
@@ -48,3 +56,54 @@ def test_linear_pull_rejects_a_flat_surface_without_a_handle() -> None:
     world = np.stack((col * 0.002, np.zeros_like(row), 1 + row * 0.002), axis=-1)
     with pytest.raises(ValueError, match="Handle depth is inconsistent"):
         measure_pull_geometry(world, [60, 45], [60, 75])
+
+
+def test_pull_hands_off_a_stalled_descent(tmp_path) -> None:
+    row, col = np.mgrid[:100, :100]
+    world = np.stack((col * 0.002, np.zeros_like(row), 1 + row * 0.002), axis=-1)
+    world[55:66, 35:56, 1] = 0.027
+    state = EnvState(tmp_path)
+    with state.record_step(state={}, extras={"episode_id": "pull"}):
+        state.save("agentview_high.png", np.zeros((100, 100, 3), dtype=np.uint8))
+        state.save("agentview_world_high.npz", world)
+
+    class Primitives:
+        env = SimpleNamespace(
+            terminated=False,
+            truncated=False,
+            raw_obs=lambda: {"robot0_eef_quat": [1.0, 0.0, 0.0, 0.0]},
+        )
+
+        @staticmethod
+        def move_to(*, xyz, **kwargs):
+            distance = 0.06 if xyz[2] < 1.2 else 0.0
+            return ToolResult(data={"final_dist_m": distance})
+
+        @staticmethod
+        def move_pose(**kwargs):
+            return ToolResult(
+                data={"final_dist_m": 0.0, "final_rotation_error_rad": 0.0}
+            )
+
+    result = (
+        LinearPullSkill(state, Primitives())
+        .pull_from_image(
+            observation=RGBDFrameRef(
+                episode="pull", step=0, camera="agentview", resolution="high"
+            ),
+            handle_point=[60, 45],
+            face_point=[60, 75],
+        )
+        .data
+    )
+    assert [move["stage"] for move in result["moves"]] == [
+        "clearance",
+        "orient",
+        "lower",
+    ]
+    assert result["stage"] == "lower"
+    assert result["status"] == "needs_continuation"
+    assert result["recovery"]["target_xyz"] == pytest.approx([0.09, 0.132, 1.12])
+    assert result["recovery"]["gripper_command"] == -1
+    assert result["recovery"]["observed_travel_m"] == 0.0
+    assert result["terminated"] is False

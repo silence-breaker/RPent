@@ -651,10 +651,13 @@ def test_initial_rgbd_frame_requires_matching_projection(tmp_path):
     }
     assert "skill_guidance" not in result.data
     robot._tools["pull_from_image"] = toolkit.LinearPullSkill.pull_from_image
-    assert (
-        "robo.pull_from_image"
-        in robot.initial_planner_observation(requested=True).data["skill_guidance"]
-    )
+    robot._tools["transfer_from_image"] = toolkit.TransferSkill.transfer_from_image
+    result = robot.initial_planner_observation(requested=True)
+    assert "task instruction" in result.data["skill_guidance"]
+    assert set(result.data["available_skills"]) == {
+        "robo.pull_from_image",
+        "robo.transfer_from_image",
+    }
 
 
 def test_depth_probe_pins_frame_and_loads_projection_once(tmp_path, monkeypatch):
