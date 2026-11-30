@@ -19,6 +19,7 @@ from __future__ import annotations
 import re
 from collections.abc import Callable
 from io import BytesIO
+from time import perf_counter
 from typing import TYPE_CHECKING, Annotated, Any, Literal
 from uuid import uuid4
 
@@ -211,6 +212,7 @@ class TransferSkill:
             ("destination", destination, destination_point, "container_opening"),
         ):
             self._check_cancelled()
+            started = perf_counter()
             try:
                 measure, candidates = self._measure_target(
                     image_bytes,
@@ -228,11 +230,17 @@ class TransferSkill:
                     },
                     capture_observation=False,
                 )
-            evidence[name] = {"measurement": measure, "candidates": candidates}
+            evidence[name] = {
+                "measurement": measure,
+                "candidates": candidates,
+                "elapsed_s": perf_counter() - started,
+            }
             if "xyz" in measure:
                 poses[role] = measure["xyz"]
         if len(poses) == 2:
-            return self._execute_transfer(step, poses, clearance_z)
+            result = self._execute_transfer(step, poses, clearance_z)
+            result.data["evidence"] = evidence
+            return result
 
         image = Image.open(BytesIO(image_bytes)).convert("RGB")
         draw = ImageDraw.Draw(image)
@@ -312,7 +320,9 @@ class TransferSkill:
                 return {
                     "error": "Visual grounding and segmentation did not agree"
                 }, candidates
-            candidates = [{"source": "agreed", "point": point}]
+            candidates = [{"source": "agreed", "point": point}, *candidates]
+        else:
+            candidates = [{"source": "confirmed", "point": point}]
         if not valid_mask or not mask[point[0], point[1]]:
             return {"error": "No usable mask at the confirmed pixel"}, candidates
         details = libero_tools._mask_to_world(mask, world, measure=measure)
