@@ -23,6 +23,7 @@ from collections.abc import Callable
 from contextlib import nullcontext
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any, Literal
+from uuid import uuid4
 
 import numpy as np
 from pydantic import Field
@@ -34,6 +35,7 @@ from rpent.session import EnvState, StepRecord
 from rpent.session.env_capture import CapturingEnvClient
 from rpent.tools import Tool, ToolResult, tool
 from rpent.utils.logging import get_logger
+from toolkits.observation import RGBDFrameRef
 
 if TYPE_CHECKING:
     from robots.libero.wam_client import LiberoWAMClient
@@ -120,6 +122,7 @@ class LiberoPrimitives:
 
     def reset(self):
         obs, info = self.env.reset()
+        self.episode_id = uuid4().hex
         if self.policy_kind == "wam":
             self.model.reset()
         self.set_obs(obs)
@@ -874,7 +877,7 @@ class LiberoPrimitives:
 
     # ---- introspection helpers (for LLM-in-the-loop) ----
 
-    @tool(readonly=True, exclude=("state",))
+    @tool(readonly=True, exclude=("state", "resolution"))
     def segment(
         self,
         prompt: str = "",
@@ -885,6 +888,7 @@ class LiberoPrimitives:
         measure: Literal["top_grasp", "container_opening"] | None = None,
         *,
         state: EnvState,
+        resolution: str | None = None,
     ) -> ToolResult:
         """SAM3 visual segmentation over an existing run artifact. It never renders a new camera view. Provide exactly one text prompt or single positive point. A successful top-ranked mask is projected through the matching world map to produce world_xyz.
 
@@ -915,7 +919,7 @@ class LiberoPrimitives:
             )
         try:
             image_name, world_name, artifact_pairs = _select_segment_artifacts(
-                state, record, camera
+                state, record, camera, resolution=resolution
             )
         except ValueError as e:
             return ToolResult(data={"error": str(e)})
@@ -1193,6 +1197,7 @@ def dump_state(
         elapsed_s=log.get("elapsed_s"),
         extras={
             "task_language": primitives.env.get_task_language(),
+            "episode_id": primitives.episode_id,
         },
     ) as step_idx:
         _save_observation_artifacts(primitives, env_state, step_idx, raw)
@@ -1429,6 +1434,14 @@ def view_env_state(
         "artifacts": sorted(record.artifacts),
     }
     out["task_language"] = extras.get("task_language")
+    if extras.get("episode_id"):
+        out["observations"] = [
+            ref.model_dump()
+            for camera in ("agentview", "wrist")
+            for resolution in ("high", "low")
+            if (ref := recorded_rgbd_frame(state, record, camera, resolution))
+            is not None
+        ]
     out["log"] = {
         "command": record.command,
         "result": record.result,
@@ -1454,6 +1467,8 @@ def _select_segment_artifacts(
     state: EnvState,
     record: StepRecord,
     camera: str,
+    *,
+    resolution: str | None = None,
 ) -> tuple[str | None, str | None, list[tuple[str | None, str | None]]]:
     if camera not in ("agentview", "wrist"):
         raise ValueError(f"unknown segment camera: {camera}")
@@ -1461,6 +1476,10 @@ def _select_segment_artifacts(
         (f"{camera}_high.png", f"{camera}_world_high.npz"),
         (f"{camera}.png", f"{camera}_world.npz"),
     ]
+    if resolution is not None:
+        if resolution not in ("high", "low"):
+            raise ValueError(f"unknown RGB-D resolution: {resolution}")
+        pairs = [pairs[resolution == "low"]]
     for image_name, world_name in pairs:
         if (
             image_name in record.artifacts
@@ -1470,6 +1489,20 @@ def _select_segment_artifacts(
         ):
             return image_name, world_name, pairs
     return None, None, pairs
+
+
+def recorded_rgbd_frame(
+    state: EnvState, record: StepRecord, camera: str, resolution: str
+) -> RGBDFrameRef | None:
+    """Reference a recorded pixel grid with both RGB and world coordinates."""
+    image, _, _ = _select_segment_artifacts(
+        state, record, camera, resolution=resolution
+    )
+    if image is None or (episode := record.extras.get("episode_id")) is None:
+        return None
+    return RGBDFrameRef(
+        episode=episode, step=record.step_idx, camera=camera, resolution=resolution
+    )
 
 
 def _mask_to_world(

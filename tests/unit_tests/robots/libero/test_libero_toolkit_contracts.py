@@ -547,6 +547,42 @@ def test_toolkit_modes_construct_with_fake_primitives(
     assert allowed.data.get("_finish", False) is True
 
 
+def test_initial_rgbd_frame_requires_matching_projection(tmp_path):
+    state = EnvState(tmp_path)
+    with state.record_step(state={}, extras={"episode_id": "episode-a"}):
+        state.save("agentview_high.png", np.zeros((8, 12, 3), dtype=np.uint8))
+        state.save("agentview.png", np.zeros((4, 6, 3), dtype=np.uint8))
+        state.save("agentview_world.npz", np.ones((4, 6, 3)))
+    robot = object.__new__(toolkit.LiberoToolkit)
+    robot._state = state
+    result = robot.initial_planner_observation(requested=True)
+    assert result.data["image_size"] == [4, 6]
+    assert result.data["observation"] == {
+        "episode": "episode-a",
+        "step": 0,
+        "camera": "agentview",
+        "resolution": "low",
+    }
+
+
+def test_pinned_segment_does_not_fall_back_to_another_resolution(tmp_path):
+    state = EnvState(tmp_path)
+    with state.record_step(state={}):
+        state.save("agentview_high.png", np.zeros((8, 12, 3), dtype=np.uint8))
+        state.save("agentview.png", np.zeros((4, 6, 3), dtype=np.uint8))
+        state.save("agentview_world.npz", np.ones((4, 6, 3)))
+    primitives = toolkit.libero_tools.LiberoPrimitives(
+        env=object(),
+        model=None,
+        sam3_client=SimpleNamespace(
+            segment=lambda *args, **kwargs: pytest.fail("Segmented another pixel grid")
+        ),
+        check_cancelled=lambda: None,
+    )
+    result = primitives.segment(state=state, step=0, point=[1, 2], resolution="high")
+    assert result.data["error"] == "complete segment artifacts not found"
+
+
 def test_parallel_segments_preserve_artifacts_without_capturing_state(
     tmp_path, monkeypatch
 ):

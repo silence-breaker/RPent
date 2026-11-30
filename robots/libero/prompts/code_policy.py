@@ -92,7 +92,8 @@ Use the recorded task, step and overview in the first message. For an upright
 cylindrical target and open container, select a visible point on the target lid
 by appearance. Pixel coordinates are [row, col] at the overview's dimensions.
 For this task shape, the first cell calls
-robo.transfer_from_image(step=step, point=[row, col], destination=<container>).
+robo.transfer_from_image(observation=<copy the observation reference>,
+point=[row, col], destination=<container>).
 It measures the lid, container opening and travel height, then performs
 checked motion. Use the initial state and overview already supplied.
 

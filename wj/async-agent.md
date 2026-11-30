@@ -127,3 +127,7 @@ done
 结果按第 5 节的墙钟口径统计。当前实现三次原生成功，合计 planner 等待 33.81 秒，任务墙钟 102.1 秒，占比 33.1%。单次结果介于 26.9% 和 40.2%，验证范围为同一任务的两个 seed。当前实现的 seed 0 与加沙箱前的成功原型相比，任务墙钟从 128.20 秒降到 32.7 秒，planner 等待从 88.07 秒降到 9.97 秒。历史原型和当前实现的运行条件存在差异，比较用于追踪变化幅度。 [旧成功原型](/data/wj/RPent/results/libero-no-vla-code-aZNPV5/run/transcript_object_t0_s0.json) · [首图](/data/wj/RPent/results/agent-async-stream.qsFji9/run/transcript_object_t0_s0.json) · [本地测量](/data/wj/RPent/results/agent-async-measure.iBzH8I/run/transcript_object_t0_s0.json) · [当前 seed 0](/data/wj/RPent/results/agent-async-transfer-fixed-s0.TCuIlW/run/transcript_object_t0_s0.json) · [当前 seed 1](/data/wj/RPent/results/agent-async-transfer-fixed-s1.RTfIoe/run/transcript_object_t0_s1.json) · [当前 seed 1 复跑](/data/wj/RPent/results/agent-async-transfer-fixed-repeat-s1.H57b3f/run/transcript_object_t0_s1.json)
 
 在容器名称规范化之前，一次 seed 0 复跑因长 SAM3 查询截掉了容器远端边缘，几何检查拦截后由主 planner 恢复，最终成功，总耗时 65.0 秒、占比 54.7%。另一次试验用整条搬运走廊的高分位深度自动估计净空，结果把机械臂本身算进了障碍，已替换该计算。 [容器分割回退](/data/wj/RPent/results/agent-async-transfer-repeat-s0.8FEd3i/run/transcript_object_t0_s0.json) · [净空诊断](/data/wj/RPent/results/agent-async-transfer-depth-s0.wYeyDt/run/states.json)
+
+## 8. 审查修复与迁移
+
+像素搬运接收显式 `observation`，包含 `episode`、`step`、`camera` 和 `resolution`。首图从存在完整配对的 RGB-D 数据中选择，并带上实际尺寸。恢复时可通过 `view_env_state` 获取引用。任务内 reset 会生成新的 episode 标识，分割使用固定分辨率，坐标图缺失时返回错误。定向测试覆盖首图回退和固定引用拒绝回退。

@@ -24,10 +24,12 @@ import re
 from collections.abc import Callable
 from dataclasses import replace
 from functools import partial
+from io import BytesIO
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any, Literal
 
 import numpy as np
+from PIL import Image
 from pydantic import Field
 
 from robots.libero import tools as libero_tools
@@ -39,6 +41,7 @@ from rpent.tools.base import tool
 from rpent.tools.direct_action import direct_action_tool
 from rpent.tools.toolkit import Toolkit
 from rpent.utils.logging import get_logger, get_output_dir
+from toolkits.observation import RGBDFrameRef
 
 if TYPE_CHECKING:
     from robots.libero.env_client import LiberoEnvClient
@@ -206,7 +209,7 @@ class LiberoToolkit(Toolkit):
     @tool(name="transfer_from_image")
     def _transfer_from_image(
         self,
-        step: int,
+        observation: RGBDFrameRef,
         point: Annotated[list[int], Field(min_length=2, max_length=2)],
         destination: str,
         clearance_z: float | None = None,
@@ -214,19 +217,38 @@ class LiberoToolkit(Toolkit):
         """Pick an upright cylindrical object from agentview and release it in an open container.
 
         Args:
-            step: Current observation step shown with the calibrated overview.
+            observation: Current RGB-D frame reference shown with the calibrated image.
             point: [row, col] on the visible target lid in the calibrated overview.
             destination: Short container name from the instruction, such as basket.
             clearance_z: Optional travel height in metres. Defaults to 0.08 m
                 above the higher measured tool pose for a clear tabletop route.
         """
         record = self.state.latest_record()
-        if record is None or step != record.step_idx:
+        step = observation.step
+        if (
+            record is None
+            or step != record.step_idx
+            or observation.episode != record.extras.get("episode_id")
+        ):
             return ToolResult(
                 data={
                     "error": f"Scene step {step} is stale; latest is {self.state.latest_step}"
                 }
             )
+        if observation.camera not in (
+            "agentview",
+            "wrist",
+        ) or observation.resolution not in ("high", "low"):
+            return ToolResult(
+                data={"error": "Unsupported LIBERO RGB-D frame reference"}
+            )
+        if (
+            libero_tools.recorded_rgbd_frame(
+                self.state, record, observation.camera, observation.resolution
+            )
+            is None
+        ):
+            return ToolResult(data={"error": "Referenced RGB-D frame is unavailable"})
         env = self._primitives.env
         if env.terminated or env.truncated:
             return ToolResult(data={"error": "Episode ended before transfer"})
@@ -245,7 +267,12 @@ class LiberoToolkit(Toolkit):
         ):
             self.raise_if_cancelled()
             result = self._primitives.segment(
-                state=self.state, step=step, measure=role, **options
+                state=self.state,
+                step=step,
+                camera=observation.camera,
+                resolution=observation.resolution,
+                measure=role,
+                **options,
             )
             measure = result.data.get("measurement") or {}
             if result.is_error or "xyz" not in measure:
@@ -384,23 +411,29 @@ class LiberoToolkit(Toolkit):
         record = self.state.latest_record()
         if record is None:
             return None
-        for artifact, resolution, size in (
-            ("agentview_high.png", "high", 1024),
-            ("agentview.png", "low", 256),
+        for artifact, resolution in (
+            ("agentview_high.png", "high"),
+            ("agentview.png", "low"),
         ):
-            if artifact in record.artifacts:
+            frame = libero_tools.recorded_rgbd_frame(
+                self.state, record, "agentview", resolution
+            )
+            if frame is not None:
                 try:
                     image = self.state.load_bytes(artifact, step=record.step_idx)
-                except FileNotFoundError:
+                    with Image.open(BytesIO(image)) as png:
+                        width, height = png.size
+                except OSError:
                     continue
                 return ToolResult(
                     data={
                         "step": record.step_idx,
+                        "observation": frame.model_dump(),
                         "task_language": record.extras.get("task_language"),
                         "camera": "agentview",
                         "artifact": artifact,
                         "resolution": resolution,
-                        "image_size": [size, size],
+                        "image_size": [height, width],
                         "eef_xyz": record.state.get("robot0_eef_pos"),
                         "gripper_qpos": record.state.get("robot0_gripper_qpos"),
                         "object_names": record.state.get("object_names"),
