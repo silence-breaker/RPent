@@ -190,3 +190,35 @@ done
 首批日志：[罐体 legacy](/data/wj/RPent/results/agent-async-general-object-legacy.SRL911/run/transcript_object_t5_s0.json) · [罐体 stream](/data/wj/RPent/results/agent-async-general-object-stream.kkF1bw/run/transcript_object_t5_s0.json) · [碗 legacy](/data/wj/RPent/results/agent-async-general-spatial-legacy.zwSUH0/run/transcript_spatial_t1_s1.json) · [碗 stream](/data/wj/RPent/results/agent-async-general-spatial-stream.Pe4Bn7/run/transcript_spatial_t1_s1.json) · [抽屉 legacy](/data/wj/RPent/results/agent-async-general-goal-legacy.DCvs8L/run/transcript_goal_t0_s0.json) · [抽屉 stream](/data/wj/RPent/results/agent-async-general-goal-stream.q84OWX/run/transcript_goal_t0_s0.json)
 
 等权限日志：[碗 legacy](/data/wj/RPent/results/agent-async-isolated-spatial-legacy.EKenzu/run/transcript_spatial_t1_s1.json) · [碗 stream](/data/wj/RPent/results/agent-async-isolated-spatial-stream.OHi0Yr/run/transcript_spatial_t1_s1.json)
+
+## 12. 同帧批量定位的等权限复测
+
+按工具名和完整参数统计历史 stream 日志，碗任务的 37 次 `segment`、`back_project` 调用里没有完全重复项，抽屉任务的 342 次调用里有 5 次重复。常见模式是在同一图像上测量多个相邻像素或区域。 [碗调用记录](/data/wj/RPent/results/agent-async-isolated-spatial-stream.OHi0Yr/run/code_policy/calls.jsonl) · [抽屉调用记录](/data/wj/RPent/results/agent-async-general-goal-stream.q84OWX/run/code_policy/calls.jsonl)
+
+`robo.probe_depth` 接受观测的 episode、step、camera 和 resolution，以及最多 32 个命名像素或区域。批内共用同一份世界坐标图。区域返回中心、中位数、10% 和 90% 分位的 XYZ 边界及有效像素数。用实际录制的 1024 × 1024 坐标图回放 25 个像素，逐点读取和批量读取的 XYZ 一致，8 次计时中位数分别为 532.67 ms 和 22.14 ms。这是本地工具耗时。
+
+联机基线为 `caede94`，两组均使用 Claude Code `deepseek-v4.1-flash-1017`、`--policy-mode code --no-am --code-feedback stream --code-isolate-planner`。关闭专用搬运技能和视觉复核，保持原生成功判定、30 轮、300 秒 planner 期限及 900 步环境上限。候选同时加入查询工具和批量查询的提示。每对使用同一张 NVIDIA A100 40 GB，四对分别用 GPU 2–5。每对各跑一次，均先基线后候选。不同配对有时间重叠，服务端负载和推理随机性没有控制。
+
+| Suite / Task | Seed | 原生成功，基线 → 候选 | 总 planner 等待，基线 → 候选 | 端到端，基线 → 候选 | Claude 轮数，基线 → 候选 | 候选批次 / 查询数 |
+| --- | ---: | :---: | ---: | ---: | ---: | ---: |
+| `libero_object` / 5 | 2 | 是 → 是 | 65.08 → 119.46 s | 100.4 → 150.6 s | 15 → 17 | 3 / 11 |
+| `libero_object` / 5 | 3 | 是 → 否 | 75.35 → 217.37 s | 119.9 → 294.7 s | 17 → 30 | 7 / 34 |
+| `libero_spatial` / 1 | 2 | 否 → 否 | 247.07 → 279.03 s | 297.1 → 315.3 s | 30 → 20 | 8 / 228 |
+| `libero_spatial` / 1 | 3 | 是 → 否 | 122.15 → 208.06 s | 183.0 → 267.7 s | 23 → 30 | 2 / 10 |
+
+表中 planner 等待按第 5 节计算。`libero_spatial` seed 2 的候选达到 300 秒 planner 期限，其余失败达到 30 轮上限。四组候选等待均增加，成功数从 3/4 降到 1/4。唯一双成功配对的 planner 等待增加 54.38 秒，端到端增加 50.2 秒。所有运行的 planner 占比均超过 40%。
+
+`libero_object` 两个 seed 首次移动分别从第 8、6 个 Python cell 提前到第 5、4 个。到首次移动的 cell 为止，两组分割和投影工具调用分别从 28、16 次降到 3、4 次，每个批量查询计一次调用。全程的分割和投影只耗费约 2.7–8.8 秒。日志显示，候选仍在抓取失败、夹持确认和放置阶段消耗后续轮次。两次碗任务的候选也表现不同，seed 2 发出了 228 个批量查询样本，seed 3 则在 Python 中额外调用了 67 次逐点反投影。当前试验同时改变了工具和提示，无法单独归因于其中一项。
+
+从 Claude 原始事件流取首次移动所在 cell 的发出时间，扣除之前的 cell 耗时。`libero_object` seed 2、3 的这段等待分别从 33.66、18.65 秒变为 48.16、14.51 秒，`libero_spatial` seed 2、3 则从 66.00、18.18 秒变为 31.08、35.60 秒。用总 planner 等待扣除该段等待后，四组候选的剩余等待均增加，增量介于 39.88 和 146.16 秒之间。
+
+`--libero-depth-probe` 默认关闭。复现候选时在本节的共用参数后追加该选项。工具的可迁移契约是同一份固定 RGB-D 像素网格上的批量测量，当前只接入 LIBERO，尚未验证第二个 benchmark。后续计时可按首次动作、抓取/动作恢复和完成检查拆分，用同等可见观测上的结构化动作结果在 cell 内判断是否继续，再用交替顺序复测。
+
+全量单测有 2655 项通过、8 项跳过。配置检查确认，任务描述只记录已启用的实验选项，默认评测沿用原有字段。仓库的代码和机器人检查无发现。
+
+| 配对 | 基线记录 | 候选记录 |
+| --- | --- | --- |
+| `libero_object` seed 2 | [transcript](/data/wj/RPent/results/agent-async-batch-baseline-object-s2.qEFsHP/run/transcript_object_t5_s2.json) | [transcript](/data/wj/RPent/results/agent-async-batch-candidate-object-s2.bayoDi/run/transcript_object_t5_s2.json) |
+| `libero_object` seed 3 | [transcript](/data/wj/RPent/results/agent-async-batch-baseline-object-s3.gwz6fY/run/transcript_object_t5_s3.json) | [transcript](/data/wj/RPent/results/agent-async-batch-candidate-object-s3.axwYYj/run/transcript_object_t5_s3.json) |
+| `libero_spatial` seed 2 | [transcript](/data/wj/RPent/results/agent-async-batch-baseline-spatial-s2.3mm3eO/run/transcript_spatial_t1_s2.json) | [transcript](/data/wj/RPent/results/agent-async-batch-candidate-spatial-s2.3KYNmT/run/transcript_spatial_t1_s2.json) |
+| `libero_spatial` seed 3 | [transcript](/data/wj/RPent/results/agent-async-batch-baseline-spatial-s3.s7oyTp/run/transcript_spatial_t1_s3.json) | [transcript](/data/wj/RPent/results/agent-async-batch-candidate-spatial-s3.7hA1B7/run/transcript_spatial_t1_s3.json) |
