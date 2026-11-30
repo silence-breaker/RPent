@@ -171,3 +171,22 @@ done
 测试覆盖 `libero_object` task 5 seed 0（番茄酱罐入筐）、`libero_spatial` task 1 seed 1（相对位置定位及碗放置）和 `libero_goal` task 0 seed 0（打开中层抽屉）。所有运行使用 Claude Code `deepseek-v4.1-flash-1017`、`--policy-mode code --no-am`、30 轮和 300 秒 planner 上限，以及 900 步原生环境上限。关闭专用搬运和视觉复核。每对使用同一 GPU，套件之间可并行，推理服务负载没有单独控制。碗任务先跑 stream，其余先跑 legacy。
 
 首批测量比较两套现有模式。发现 legacy 可以调用 Bash 和 Read 后，新增 `--code-isolate-planner`，让两组都限制为 RPent 的 MCP 工具，且都通过独立系统提示发送执行指令。等权限复测沿用碗任务及 seed。该开关可与任意 code 回包模式独立组合。184 项相关单测通过。
+
+| 任务 | 模式 | 原生成功 | 任务墙钟 | 总 planner 等待 | Claude 轮数 | 图像数 |
+| --- | --- | :---: | ---: | ---: | ---: | ---: |
+| 番茄酱罐 | legacy | 否，超时 | 315.1 s | 290.4 s | 29 | 18 |
+| 番茄酱罐 | stream | 是 | 169.4 s | 124.9 s | 24 | 7 |
+| 碗 | legacy | 否，超时 | 314.5 s | 274.9 s | 27 | 19 |
+| 碗 | stream | 是 | 278.5 s | 216.7 s | 28 | 12 |
+| 抽屉 | legacy | 否，超时 | 313.9 s | 302.1 s | 26 | 8 |
+| 抽屉 | stream | 否，超时 | 314.0 s | 284.2 s | 20 | 7 |
+| 碗，等权限 | legacy | 是 | 159.8 s | 121.3 s | 21 | 23 |
+| 碗，等权限 | stream | 是 | 252.8 s | 209.5 s | 23 | 12 |
+
+图像数包含首图。总 planner 等待使用第 5 节的墙钟口径，这组实验关闭视觉复核。把超时与成功同时记入表格，成功耗时对照使用两边都达到原生成功的配对。
+
+等权限下，碗任务的 stream 图像数减少 11 张，反投影调用由 15 次增至 31 次，分割由 3 次增至 6 次，planner 等待增加 88.2 秒。该配对还包含首图和原生自动结束的差异。抽屉任务在相近的视角与位置反复测量把手，stream 执行了动作但未完成任务。当前测试覆盖三种任务结构和一个等权限配对，尚无泛化条件下总 planner 等待下降的证据。
+
+首批日志：[罐体 legacy](/data/wj/RPent/results/agent-async-general-object-legacy.SRL911/run/transcript_object_t5_s0.json) · [罐体 stream](/data/wj/RPent/results/agent-async-general-object-stream.kkF1bw/run/transcript_object_t5_s0.json) · [碗 legacy](/data/wj/RPent/results/agent-async-general-spatial-legacy.zwSUH0/run/transcript_spatial_t1_s1.json) · [碗 stream](/data/wj/RPent/results/agent-async-general-spatial-stream.Pe4Bn7/run/transcript_spatial_t1_s1.json) · [抽屉 legacy](/data/wj/RPent/results/agent-async-general-goal-legacy.DCvs8L/run/transcript_goal_t0_s0.json) · [抽屉 stream](/data/wj/RPent/results/agent-async-general-goal-stream.q84OWX/run/transcript_goal_t0_s0.json)
+
+等权限日志：[碗 legacy](/data/wj/RPent/results/agent-async-isolated-spatial-legacy.EKenzu/run/transcript_spatial_t1_s1.json) · [碗 stream](/data/wj/RPent/results/agent-async-isolated-spatial-stream.OHi0Yr/run/transcript_spatial_t1_s1.json)
