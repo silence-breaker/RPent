@@ -47,20 +47,20 @@ LIBERO 在步记录中保存机械臂位姿、夹爪开度、动作结果和环�
 
 ## 搬运技能
 
-搬运提示和组合工具集中在 `robots/libero/skills/transfer/`。LIBERO Toolkit 管理工具注册、调度和动作观测，技能复用底层的分割、坐标测量和 `pick_place`。技能适用于可从上方夹取的桌面物体和具有可见开口的容器。Planner 根据任务解释目标、目的地和放置意图。 [技能提示](../robots/libero/skills/transfer/prompts.py) · [组合工具](../robots/libero/skills/transfer/tools.py) · [底层运动](../robots/libero/tools.py)
+搬运提示和组合工具集中在 `robots/libero/skills/transfer/`。LIBERO Toolkit 管理工具注册、调度和动作观测，技能复用分割、坐标测量和 `pick_place`。Planner 根据任务选择目标、目的地和放置关系。 [技能提示](../robots/libero/skills/transfer/prompts.py) · [组合工具](../robots/libero/skills/transfer/tools.py) · [底层运动](../robots/libero/tools.py)
 
 | 入口 | 用户配置与 planner 输入 | 定位方式 |
 | --- | --- | --- |
-| `robo.transfer_from_image` | 开启 `--libero-transfer-skill`。传入当前观测、目标顶面的 `[row, col]` 和容器名称。 | Planner 看图选点，SAM3 和 RGB-D 估计抓取与释放位姿。 |
+| `robo.transfer_from_image` | 开启 `--libero-transfer-skill`。传入当前观测、目标点、目的地名称和关系 `in` 或 `on`。可用 `destination_point` 指定接收物。 | SAM3 和 RGB-D 估计抓取位姿，以及容器开口或支撑面。 |
 | `robo.transfer` | 再提供 `--molmo-endpoint`。传入当前观测、目标描述和目的地描述，可继续使用像素入口。 | 本地 Molmo 返回描述对应的图像坐标，SAM3 返回目标掩码。两者一致后用同一份 RGB-D 数据计算位姿。 |
 
-两种入口都检查观测是否仍属于当前 episode 和 step。对可见的水平支撑面，顶抓高度会考虑物体的实际厚度。执行阶段依次检查接近、下探、抬升、搬运和释放，根据动作收敛和夹爪开度决定是否继续。语义定位有分歧时返回 `needs_confirmation` 和标注图，机械臂保持原位。Planner 可为同一帧确认 `target_point` 或 `destination_point`。 [搬运实现](../robots/libero/skills/transfer/tools.py) · [抓取几何与运动原语](../robots/libero/tools.py)
+两种入口都检查当前 episode 和 step。像素入口使用 `on` 时，会根据同一份掩码检查可见薄沿与内部深度，测量出可夹取的边缘后计算夹爪偏航。夹持后先短抬检查，再按夹持点相对物体中心的偏移补偿释放位置。支撑面或抓取几何不明确时返回定位原因。语义入口用于容器开口，定位有分歧时返回 `needs_confirmation` 和标注图。Planner 可为同一帧确认 `target_point` 或 `destination_point`。 [搬运实现](../robots/libero/skills/transfer/tools.py) · [抓取几何与运动原语](../robots/libero/tools.py)
 
 ## 直线拉动技能
 
 在 `--policy-mode code --no-am` 下用 `--libero-pull-skill` 开启 `robo.pull_from_image`。`stream` 首帧列出当前注册技能及其适用条件。Planner 根据任务目标和所见场景决定哪一步可交给技能，并在输入齐备时调用。Pull 适用于可见的横杆把手和近似竖直、沿法向滑动的面板。Planner 在校准的 `agentview` 中选择横杆中心 `[row, col]`。技能拟合附近的深度数据，根据把手与面板关系确定拉轴。面板有歧义时，可在同一帧补选同一滑动面板的 `face_point`。 [技能提示](../robots/libero/skills/linear_pull/prompts.py) · [几何与控制实现](../robots/libero/skills/linear_pull/tools.py)
 
-夹爪先移到把手前上方并转腕，再用 `move_to` 分开下降、前移和最后接触。每段检查位置与姿态误差，夹持后检查开度和面板随动。任务仍活跃且技能停止时，`log.result` 提供 `needs_continuation`、停点、目标位姿、夹爪命令和已确认的行程，供 planner 结合新观测用基础原语继续。拉动距离默认上限为 0.18 米，任务成功由环境原生 `terminated` 判定。 [位姿控制](../robots/libero/tools.py)
+夹爪先移到把手前上方并转腕，再用 `move_to` 分开下降、前移和最后接触。下降出现大残差时，技能尝试退回准备高度、分段翻腕和斜向接近。每段检查位置与姿态误差，夹持后检查开度和面板随动。任务仍活跃且技能停止时，`log.result` 提供 `needs_continuation`、停点、目标位姿、夹爪命令和已确认行程。Planner 可结合新观测继续。任务成功由环境原生 `terminated` 判定。 [位姿控制](../robots/libero/tools.py)
 
 ## 运行 LIBERO-PRO
 
@@ -196,3 +196,18 @@ LIBERO-PRO 配对覆盖任务扰动下的奶油奶酪盒（`libero_object_task` 
 | 碗放上盘，seed 1 | 0/1 | 317.6 / 267.14 | Planner 试用了入容器技能，顶抓测量被拒绝。随后 `pick_place` 下探残差约 21 毫米 |
 
 两项中层成功在调用前仍做了超过 200 次反投影。底层的复测说明，仅用平移原语拆分下降无法跨过当前位姿瓶颈。碗放上盘需要独立验证顶抓几何和支撑面放置。 [标准中层接力轨迹](/data/wj/RPent/results/agent-async-skill-selection.uyfOaV/libero_goal_t0_s1/run/code_policy/calls.jsonl)
+
+#### 支撑面搬运与低位接近
+
+同一 MuJoCo 初态下，原水平腕姿态下降残差为 62.7 毫米。接触对包括末端连杆、夹爪外壳和前方的碗。诊断场景移开碗后，同一姿态仍有夹爪外壳与桌面的接触，残差为 42.8 毫米。改变俯仰后下降残差可降至约 4–6 毫米，抓取前仍需通过柜面和夹爪外壳的间隙。一次斜向诊断轨迹拉动约 0.140 米，未触发原生成功。诊断使用固定初态和仿真接触数据，下面的联机任务沿用基准场景与环境判定。 [接触诊断](/data/wj/RPent/results/agent-async-skill-compose.SHiPjr/diagnose_low.log) · [移开遮挡物诊断](/data/wj/RPent/results/agent-async-skill-compose.SHiPjr/diagnose_clear.log) · [接近路径扫描](/data/wj/RPent/results/agent-async-skill-compose.SHiPjr/approach_sweep.log)
+
+最终搬运版本的官方任务中，两个罐入篮样本由技能完成，端到端耗时为 64.6、58.8 秒，planner 等待分别为 25.15、15.80 秒。碗放上盘 seed 0 由技能在第 2 个 cell 完成，用时 57.6 秒，planner 等待 12.75 秒，占 22.1%。Seed 1 在本轮选中了跨度约 0.70 米的区域，技能在移动前拒绝，后续基础动作也未完成。在前一轮的有效选点中，seed 1 由支撑面技能原生完成，用时 66.0 秒，planner 等待 23.0 秒。两个 seed 的成功来自不同轮次。 [逐次结果](/data/wj/RPent/results/agent-async-skill-compose.SHiPjr/summary.csv)
+
+| 最终 Pull 复测 | Seed | 原生成功 | 端到端 / Planner 等待（秒） | 停点 |
+| --- | ---: | --- | ---: | --- |
+| 标准底层 | 0 | 失败 | 317.3 / 261.27 | 中间翻腕位置残差 14.6 毫米 |
+| 标准底层 | 1 | 失败 | 327.6 / 281.61 | 选点重试后，中间翻腕位置残差 14.0 毫米 |
+| PRO 底层 | 0 | 失败 | 308.9 / 236.66 | 通过分段翻腕，斜向接触仍差 29.3 毫米 |
+| PRO 位置扰动中层 | 1 | 成功 | 160.5 / 119.41 | 两次有效 Pull 完成 |
+
+各轮用了同一模型、工具权限和运行上限。独立重跑会改变初始物体摆放和模型采样，表里的耗时用于观察实际执行路径。底层仍需要能绕过障碍并形成稳定夹持的候选路径。 [评测入口](/data/wj/RPent/results/agent-async-skill-compose.SHiPjr/run_compose.py) · [逐次结果](/data/wj/RPent/results/agent-async-skill-compose.SHiPjr/summary.csv)
