@@ -58,7 +58,8 @@ def test_linear_pull_rejects_a_flat_surface_without_a_handle() -> None:
         measure_pull_geometry(world, [60, 45], [60, 75])
 
 
-def test_pull_hands_off_a_stalled_descent(tmp_path) -> None:
+@pytest.mark.parametrize("residual", [0.020, 0.060])
+def test_pull_hands_off_a_stalled_descent(tmp_path, residual) -> None:
     row, col = np.mgrid[:100, :100]
     world = np.stack((col * 0.002, np.zeros_like(row), 1 + row * 0.002), axis=-1)
     world[55:66, 35:56, 1] = 0.027
@@ -71,12 +72,15 @@ def test_pull_hands_off_a_stalled_descent(tmp_path) -> None:
         env = SimpleNamespace(
             terminated=False,
             truncated=False,
-            raw_obs=lambda: {"robot0_eef_quat": [1.0, 0.0, 0.0, 0.0]},
+            raw_obs=lambda: {
+                "robot0_eef_quat": [1.0, 0.0, 0.0, 0.0],
+                "robot0_eef_pos": [0.09, 0.132, 1.18],
+            },
         )
 
         @staticmethod
         def move_to(*, xyz, **kwargs):
-            distance = 0.06 if xyz[2] < 1.2 else 0.0
+            distance = residual if xyz[2] < 1.2 else 0.0
             return ToolResult(data={"final_dist_m": distance})
 
         @staticmethod
@@ -96,14 +100,14 @@ def test_pull_hands_off_a_stalled_descent(tmp_path) -> None:
         )
         .data
     )
-    assert [move["stage"] for move in result["moves"]] == [
-        "clearance",
-        "orient",
-        "lower",
-    ]
-    assert result["stage"] == "lower"
+    stages = ["clearance", "orient", "lower"]
+    if residual > 0.025:
+        stages.extend(["retreat", "reorient", "tilted_orient", "tilted_align"])
+    assert [move["stage"] for move in result["moves"]] == stages
+    assert result["stage"] == stages[-1]
     assert result["status"] == "needs_continuation"
-    assert result["recovery"]["target_xyz"] == pytest.approx([0.09, 0.132, 1.12])
+    expected = [0.09, 0.053, 1.16] if residual > 0.025 else [0.09, 0.132, 1.12]
+    assert result["recovery"]["target_xyz"] == pytest.approx(expected)
     assert result["recovery"]["gripper_command"] == -1
     assert result["recovery"]["observed_travel_m"] == 0.0
     assert result["terminated"] is False
