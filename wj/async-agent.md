@@ -58,9 +58,9 @@ LIBERO 在步记录中保存机械臂位姿、夹爪开度、动作结果和环�
 
 ## 直线拉动技能
 
-在 `--policy-mode code --no-am` 下用 `--libero-pull-skill` 开启 `robo.pull_from_image`。适用条件是横杆式把手与同一滑动面板都可见，面板近似竖直，机构沿面板法向直线滑动。Planner 在当前校准的 `agentview` 观测里指定横杆中心和同一面板上一处平坦区域，均使用 `[row, col]`。技能用对应世界坐标图拟合面板法向，根据把手的凸出方向决定向外侧，并计算夹爪姿态。定位歧义会在移动前返回原因。 [技能提示](../robots/libero/skills/linear_pull/prompts.py) · [几何与控制实现](../robots/libero/skills/linear_pull/tools.py)
+在 `--policy-mode code --no-am` 下用 `--libero-pull-skill` 开启 `robo.pull_from_image`。适用条件是横杆式把手与同一滑动面板都可见，面板近似竖直，机构沿面板法向直线滑动。系统提示和 `stream` 首帧都提示 planner 优先试用技能。Planner 从当前校准的 `agentview` 图像选一个横杆中心 `[row, col]`。技能拟合附近多个深度小块，根据面板与把手的空间关系确定拉轴和夹爪姿态。面板证据有歧义时，可在同一帧补选同一滑动面板的 `face_point`。 [技能提示](../robots/libero/skills/linear_pull/prompts.py) · [几何与控制实现](../robots/libero/skills/linear_pull/tools.py)
 
-控制按接近、闭合和分段拉动执行。接近时检查位姿误差，闭合后检查夹爪开度。每段拉动后用同一固定相机的新深度帧查验面板位移。动作不收敛、失去夹持或深度证据不足时，技能返回当前阶段和观测。拉动距离默认上限为 0.18 米，原生 `terminated` 来自环境。 [位姿控制](../robots/libero/tools.py)
+控制按接近、闭合和分段拉动执行。夹爪先移到把手前上方，再在准备位姿转腕。接近时检查位姿误差，闭合后检查夹爪开度。每段拉动后用同一固定相机的新深度帧查验面板位移。动作不收敛、失去夹持或深度证据不足时，技能返回当前阶段和观测。拉动距离默认上限为 0.18 米，原生 `terminated` 来自环境。 [位姿控制](../robots/libero/tools.py)
 
 ## 运行 LIBERO-PRO
 
@@ -164,3 +164,20 @@ LIBERO-PRO 配对覆盖任务扰动下的奶油奶酪盒（`libero_object_task` 
 | −20° | PRO 底层 | 1 | 313.4 / 291.11 | 314.2 / 271.39 |
 
 旋转场景的两种模式均为 0/8。+20° 的固定视角中柜体侧面遮挡了大部分面板，四个开启技能的样本均未调用。−20° 中有两组调用了技能，测出约 −20° 的拉动方向，接近位姿均未收敛。另用实时画面人工指定两组点，标准中层和 PRO 底层也均在接近阶段停止，目标位置残差分别为 31.0 和 64.7 毫米。实测泛化止于可见面板的拉轴估计，机器人接近路径和 planner 的技能采用率仍限制端到端效果。 [旋转配对脚本](/data/wj/RPent/results/agent-async-linear-pull.Ocm18Q/run_yaw.py) · [标准直调](/data/wj/RPent/results/agent-async-linear-pull.Ocm18Q/direct-yaw-minus-standard.log) · [PRO 直调](/data/wj/RPent/results/agent-async-linear-pull.Ocm18Q/direct-yaw-minus-pro.log)
+
+#### 首帧引导与单点拉动
+
+在 `39ab619` 上沿用八组官方任务的命令、模型、宿主工具隔离和 GPU，和上一轮开启 Pull 的结果比较。本轮只使用像素与深度。六张有可见面板的录像首帧仅给把手点，测得的方向与场景设定相差至多约 0.1°。另一个面板遮挡样本返回定位歧义。 [复测命令](/data/wj/RPent/results/agent-async-linear-pull-first.RjiRQ4/run_first.py)
+
+| 任务 | Seed | 首次调用 cell<br>原版 → 本轮 | 原生结果与端到端秒数 / Planner 等待秒数<br>原版 → 本轮 |
+| --- | ---: | --- | --- |
+| 标准中层 | 0 | 13 → 3 | 失败 313.3 / 277.68 → 成功 48.1 / 24.33 |
+| 标准中层 | 1 | 17 → 19 | 失败 317.6 / 280.62 → 失败 324.1 / 278.84 |
+| 标准底层 | 0 | 13 → 6 | 失败 315.0 / 278.49 → 失败 318.2 / 279.01 |
+| 标准底层 | 1 | 未调用 → 10 | 失败 316.2 / 292.76 → 失败 317.9 / 283.42 |
+| PRO 底层 | 0 | 17 → 1 | 失败 313.6 / 290.61 → 失败 317.6 / 269.49 |
+| PRO 底层 | 1 | 14 → 1 | 失败 316.8 / 281.04 → 失败 289.7 / 234.25 |
+| PRO 位置扰动中层 | 0 | 20 → 3 | 成功 280.0 / 247.65 → 成功 46.5 / 26.14 |
+| PRO 位置扰动中层 | 1 | 14 → 3 | 成功 279.9 / 248.51 → 成功 89.0 / 65.66 |
+
+原生成功从 2/8 增至 3/8。三次成功均在第 3 个 cell 用单点 Pull 完成。本轮成功样本的最低 planner 等待占比为 50.6%。四个底层样本到达了准备位姿，下降时的最终位置残差为 53–65 毫米。每对首帧 RGB 有 7.2%–21.5% 的像素变化。两轮运行时间和并发请求分布不同，因此耗时变化同时包含场景和模型采样波动。 [逐次结果](/data/wj/RPent/results/agent-async-linear-pull-first.RjiRQ4/summary.csv)
