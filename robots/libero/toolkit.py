@@ -220,11 +220,11 @@ class LiberoToolkit(Toolkit):
         destination: str,
         clearance_z: float | None = None,
     ) -> ToolResult:
-        """Pick an upright cylindrical object from agentview and release it in an open container.
+        """Pick a tabletop object from a calibrated view and release it in an open container.
 
         Args:
             observation: Current RGB-D frame reference shown with the calibrated image.
-            point: [row, col] on the visible target lid in the calibrated overview.
+            point: [row, col] on the visible top face of the target.
             destination: Short container name from the instruction, such as basket.
             clearance_z: Optional travel height in metres. Defaults to 0.08 m
                 above the higher measured tool pose for a clear tabletop route.

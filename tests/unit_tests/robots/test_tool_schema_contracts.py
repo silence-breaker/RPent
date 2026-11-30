@@ -102,8 +102,8 @@ def test_tool_declarations_match_pre_refactor_contracts(group: str) -> None:
                 {"type": "null"},
             ],
             "description": (
-                "Estimate tool xyz in a single read. Use top_grasp for an upright\n"
-                "cylindrical object selected by a point on its visible lid, or\n"
+                "Estimate tool xyz in a single read. Use top_grasp for a tabletop\n"
+                "object selected by a point on its visible top face, or\n"
                 "container_opening for an open receptacle whose mask includes its rim."
             ),
         }

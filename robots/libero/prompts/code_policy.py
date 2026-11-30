@@ -105,12 +105,12 @@ seek a new calibrated view or evidence about the specific ambiguity.
 """
 
 TRANSFER_SKILL = """
-For an upright cylindrical target and open container, select a visible point
-on the lid by appearance. Pixel coordinates are [row, col] at the overview's
-dimensions. For this task shape, call
+For a tabletop target that can be pinched from above and an open container,
+select a point on the target's visible top face. Pixels are [row, col] at the
+overview's dimensions. Call
 robo.transfer_from_image(observation=<copy the observation reference>,
 point=[row, col], destination=<container>).
-It measures the lid, container opening and travel height, then performs
+It measures the grasp, container opening and travel height, then performs
 checked motion. Read the observation reference from the supplied overview or
 `robo.view_env_state`. If the tool stops, report the phase from `log.result`
 and select a current camera if needed for recovery.

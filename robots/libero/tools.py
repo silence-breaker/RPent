@@ -906,8 +906,8 @@ class LiberoPrimitives:
             step: Step to segment; -1 = latest.
             point: Optional single positive point as [row, col]. Mutually exclusive with prompt.
             min_score: Minimum accepted mask score (default 0.2).
-            measure: Estimate tool xyz in a single read. Use top_grasp for an upright
-                cylindrical object selected by a point on its visible lid, or
+            measure: Estimate tool xyz in a single read. Use top_grasp for a tabletop
+                object selected by a point on its visible top face, or
                 container_opening for an open receptacle whose mask includes its rim.
         """
         images: list[bytes] = []
@@ -1572,17 +1572,50 @@ def _mask_to_world(
         round(float(np.median(pts[:, 2])), 4),
     ]
     if measure is not None:
-        result["measurement"] = _measure_transfer_pose(pts[:, :3], measure)
+        support_z = (
+            _grasp_support_height(mask, world_map, ys, xs)
+            if measure == "top_grasp"
+            else None
+        )
+        result["measurement"] = _measure_transfer_pose(
+            pts[:, :3], measure, support_z=support_z
+        )
     return result
 
 
+def _grasp_support_height(
+    mask: np.ndarray, world_map: np.ndarray, rows: np.ndarray, cols: np.ndarray
+) -> float | None:
+    """Estimate a horizontal support surface from the RGB-D pixels around the mask."""
+    margin = max(2, int(round(min(np.ptp(rows), np.ptp(cols)) * 0.2)))
+    row_slice = slice(max(0, rows.min() - margin), rows.max() + margin + 1)
+    col_slice = slice(max(0, cols.min() - margin), cols.max() + margin + 1)
+    nearby = world_map[row_slice, col_slice][~mask[row_slice, col_slice]]
+    valid = np.isfinite(nearby).all(axis=1) & (np.abs(nearby).sum(axis=1) > 1e-6)
+    heights = nearby[valid, 2]
+    if heights.size < 20:
+        return None
+
+    # The lower quartile separates the support from missed object and rim pixels.
+    low = np.percentile(heights, 25)
+    plane = heights[np.abs(heights - low) <= 0.002]
+    if plane.size < max(20, heights.size * 0.25):
+        return None
+    return float(np.median(plane))
+
+
 def _measure_transfer_pose(
-    points: np.ndarray, measure: Literal["top_grasp", "container_opening"]
+    points: np.ndarray,
+    measure: Literal["top_grasp", "container_opening"],
+    *,
+    support_z: float | None = None,
 ) -> dict[str, Any]:
     if measure == "top_grasp":
-        lid_z = float(np.percentile(points[:, 2], 95))
-        surface = points[points[:, 2] >= lid_z - 0.015]
-        z = lid_z - 0.025
+        top_z = float(np.percentile(points[:, 2], 95))
+        surface = points[points[:, 2] >= top_z - 0.015]
+        z = top_z - 0.025
+        if support_z is not None and support_z < top_z:
+            z = max(z, (support_z + top_z) / 2)
     else:
         rim_band_z, rim_z = np.percentile(points[:, 2], [70, 95])
         surface = points[points[:, 2] >= rim_band_z]

@@ -685,6 +685,35 @@ def test_pinned_segment_does_not_fall_back_to_another_resolution(tmp_path):
     assert result.data["error"] == "complete segment artifacts not found"
 
 
+@pytest.mark.parametrize(
+    ("object_height", "grasp_height"), [(0.018, 0.009), (0.079, 0.054)]
+)
+def test_top_grasp_respects_the_local_support(tmp_path, object_height, grasp_height):
+    state = EnvState(tmp_path)
+    rows, cols = np.indices((48, 48))
+    mask = (rows >= 10) & (rows < 38) & (cols >= 12) & (cols < 36)
+    support_z = 0.17
+    world = np.stack((cols * 0.002, rows * 0.002, support_z + mask * object_height), -1)
+    with state.record_step(state={}):
+        state.save("agentview_high.png", np.zeros((48, 48, 3), dtype=np.uint8))
+        state.save("agentview_world_high.npz", world)
+    primitives = toolkit.libero_tools.LiberoPrimitives(
+        env=object(),
+        model=None,
+        sam3_client=SimpleNamespace(
+            segment=lambda *args, **kwargs: Sam3Result(found=True, mask=mask, score=1.0)
+        ),
+        check_cancelled=lambda: None,
+    )
+
+    result = primitives.segment(
+        state=state, step=0, point=[24, 24], resolution="high", measure="top_grasp"
+    )
+    assert result.data["measurement"]["xyz"] == pytest.approx(
+        [0.047, 0.047, support_z + grasp_height]
+    )
+
+
 def test_transfer_rejections_preserve_the_observation_step(tmp_path):
     state = EnvState(tmp_path)
     with state.record_step(state={}, extras={"episode_id": "episode-a"}):
