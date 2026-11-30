@@ -217,20 +217,24 @@ class LinearPullSkill:
             for sign in (1, -1)
         ]
         current_rotation = Rotation.from_quat(current_quat)
-        quat = (
-            min(poses, key=lambda pose: (pose * current_rotation.inv()).magnitude())
-            .as_quat()
-            .tolist()
+        rotation = min(
+            poses, key=lambda pose: (pose * current_rotation.inv()).magnitude()
         )
+        quat = rotation.as_quat().tolist()
         grasp = geometry.handle - min(0.018, geometry.protrusion * 0.55) * axis
         pregrasp = geometry.handle + 0.065 * axis
         ready = geometry.handle + 0.105 * axis + 0.12 * up
+        lowered = ready - 0.12 * up
         moves = []
         phase = "approach"
+        stage = "clearance"
+        target = ready
+        travel_confirmed = 0.0
 
         def outcome(error: str | None = None, **details: float) -> ToolResult:
             data = {
                 "phase": phase,
+                "stage": stage,
                 "handle_xyz": geometry.handle.tolist(),
                 "pull_axis": axis.tolist(),
                 "moves": moves,
@@ -240,6 +244,14 @@ class LinearPullSkill:
             }
             if error and not env.terminated:
                 data["error"] = error
+            if (error or phase == "release") and not (env.terminated or env.truncated):
+                data["status"] = "needs_continuation"
+                data["recovery"] = {
+                    "target_xyz": target.tolist(),
+                    "target_quat": quat,
+                    "gripper_command": -1 if phase in ("approach", "release") else 1,
+                    "observed_travel_m": travel_confirmed,
+                }
             return ToolResult(data=data)
 
         move = primitives.move_to(
@@ -249,29 +261,51 @@ class LinearPullSkill:
             step_clip=0.018,
             max_steps=100,
         ).data
-        moves.append(move)
+        moves.append({"stage": stage, **move})
         if env.terminated or env.truncated:
             return outcome()
         if move["final_dist_m"] > 0.015:
             return outcome("Clearance waypoint did not converge")
 
-        for target in (ready, pregrasp, grasp):
-            move = primitives.move_pose(
+        stage = "orient"
+        move = primitives.move_pose(
+            xyz=ready.tolist(),
+            target_quat=quat,
+            gripper=-1,
+            tol=0.006,
+            ori_tol=0.08,
+            step_clip=0.018,
+            max_steps=120,
+        ).data
+        moves.append({"stage": stage, **move})
+        if env.terminated or env.truncated:
+            return outcome()
+        if move["final_dist_m"] > 0.008 or move["final_rotation_error_rad"] > 0.10:
+            return outcome("Wrist orientation did not converge")
+
+        for stage, target in (
+            ("lower", lowered),
+            ("pregrasp", pregrasp),
+            ("contact", grasp),
+        ):
+            move = primitives.move_to(
                 xyz=target.tolist(),
-                target_quat=quat,
                 gripper=-1,
                 tol=0.006,
-                ori_tol=0.12,
-                step_clip=0.018,
-                max_steps=120,
+                step_clip=0.008,
+                max_steps=100,
             ).data
-            moves.append(move)
+            moves.append({"stage": stage, **move})
             if env.terminated or env.truncated:
                 return outcome()
-            if move["final_dist_m"] > 0.008 or move["final_rotation_error_rad"] > 0.20:
-                return outcome("Pregrasp pose did not converge")
+            if move["final_dist_m"] > 0.008:
+                return outcome(f"Translation did not converge during {stage}")
+            observed = Rotation.from_quat(env.raw_obs()["robot0_eef_quat"])
+            if (rotation * observed.inv()).magnitude() > 0.20:
+                return outcome(f"Wrist orientation drifted during {stage}")
 
         phase = "grasp"
+        stage = "close"
         primitives.set_gripper(gripper=1, steps=15)
         if env.terminated or env.truncated:
             return outcome()
@@ -282,6 +316,7 @@ class LinearPullSkill:
             )
 
         phase = "pull"
+        stage = "translate"
         for travel in np.linspace(0.035, travel_m, num=4):
             target = grasp + travel * axis
             move = primitives.move_to(
@@ -291,7 +326,7 @@ class LinearPullSkill:
                 step_clip=0.008,
                 max_steps=90,
             ).data
-            moves.append(move)
+            moves.append({"stage": stage, **move})
             if env.terminated or env.truncated:
                 return outcome()
             aperture = float(np.abs(env.raw_obs()["robot0_gripper_qpos"]).sum())
@@ -305,7 +340,9 @@ class LinearPullSkill:
                     "Depth does not confirm that the front moved with the grip",
                     travel_m=float(travel),
                 )
+            travel_confirmed = displacement
         phase = "release"
+        stage = "open"
         primitives.release(max_steps=15)
         return outcome(travel_m=travel_m, observed_travel_m=displacement)
 
@@ -317,10 +354,10 @@ class LinearPullSkill:
         extrinsic = np.asarray(calibration["extrinsic_cam2world"])
         camera = extrinsic[:3, :3].T @ (expected - extrinsic[:3, 3])
         projection = np.asarray(calibration["intrinsic_K"]) @ camera
+        if camera[2] <= 0:
+            return None
         col, row = np.rint(projection[:2] / projection[2]).astype(int)
-        if camera[2] <= 0 or not (
-            0 <= row < world.shape[0] and 0 <= col < world.shape[1]
-        ):
+        if not (0 <= row < world.shape[0] and 0 <= col < world.shape[1]):
             return None
         patch = _finite(_patch(world, [row, col], 18))
         delta = patch - geometry.surface

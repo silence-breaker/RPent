@@ -14,19 +14,18 @@
 
 """Planner guidance for the LIBERO linear pull skill."""
 
-LINEAR_PULL_FIRST_ACTION = (
-    "If the task calls for pulling a sliding drawer and its handle is visible, "
-    "call robo.pull_from_image(observation=<reference in this overview>, "
-    "handle_point=[row, col]) in your first cell. Click the target handle's bar "
-    "center on this image. The skill measures depth and executes the pull."
+LINEAR_PULL_CAPABILITY = (
+    "Move a sliding panel outward by its visible horizontal handle. "
+    "Pass the calibrated observation and handle_point=[row, col] on the "
+    "handle belonging to the panel identified in the task."
 )
 
 LINEAR_PULL = (
-    LINEAR_PULL_FIRST_ACTION
+    LINEAR_PULL_CAPABILITY
     + """
-For this task, start with the skill before segment, back_project, or motion
-primitives. Use the default travel limit. If localization asks for a face_point,
-retry with a flat patch beside the handle on the same moving panel. Inspect a
-fresh observation after motion before attempting recovery.
+If localization asks for a face_point, retry with a flat patch beside the
+handle on the same moving panel. If log.result reports needs_continuation,
+inspect the new observation and recovery data. Use the reported stage, target
+and gripper state to continue with bounded primitives while the target is valid.
 """
 )
