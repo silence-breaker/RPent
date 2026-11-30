@@ -29,9 +29,10 @@ from typing import Any
 import numpy as np
 import pytest
 
-from robots.libero import robot_spec, toolkit
+from robots.libero import prompt_bundle, robot_spec, toolkit
 from robots.libero.observations import LiberoGeometryObservations
 from robots.libero.prompts import evaluate
+from rpent.cli.policy import configure_policy
 from rpent.dashboard.events import NullDashboardEventSink
 from rpent.memory import MemoryManager
 from rpent.prompt.utils import Numbered
@@ -464,6 +465,50 @@ def test_rgbd_menu_preserves_the_planners_task_and_memory_instructions(settings)
     for key in baseline:
         if key.startswith(("ROLE", "MEMORY", "YOUR GOAL", "OUTPUT DISCIPLINE")):
             assert actual[key] == baseline[key]
+
+
+@pytest.mark.parametrize("enable_skill", [False, True])
+def test_transfer_skill_registration_is_independent_of_feedback(
+    tmp_path, monkeypatch, fake_single_arm_primitives, enable_skill
+):
+    monkeypatch.setattr(
+        templates, "default_variables", lambda: {"output_dir": str(tmp_path)}
+    )
+    monkeypatch.setattr(
+        toolkit.libero_tools,
+        "LiberoPrimitives",
+        fake_single_arm_primitives.for_robot(toolkit.libero_tools.LiberoPrimitives),
+    )
+    monkeypatch.setattr(toolkit.libero_tools, "dump_state", lambda *a, **kw: _record())
+    spec = robot_spec.get_robot_spec()
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--output-dir")
+    parser.add_argument("--memory-profile")
+    parser.add_argument("--memory-dir")
+    parser.add_argument("--policy-mode", default="code")
+    parser.add_argument("--no-am", action="store_true")
+    spec.add_cli_args(parser, False)
+    argv = ["--suite", "libero_object", "--task", "0", "--no-am"]
+    if enable_skill:
+        argv.append("--libero-transfer-skill")
+    args = parser.parse_args(argv)
+    tools_by_feedback = []
+    for feedback in ("legacy", "stream"):
+        args.code_feedback = feedback
+        config = configure_policy(spec.parse_config(args), args)
+        robot = robot_spec.get_toolkit(
+            config=config,
+            runtime_kwargs={"env": object()},
+            dashboard_events=NullDashboardEventSink(),
+            state_output_dir=tmp_path / feedback,
+        )
+        tools_by_feedback.append(_tool_names(robot))
+        guidance = prompt_bundle.code_system_prompt(
+            {**config.prompt_vars, "stream_code_feedback": feedback == "stream"}
+        )
+        assert bool(guidance["Tabletop transfer skill"]) is enable_skill
+        assert ("transfer_from_image" in tools_by_feedback[-1]) is enable_skill
+    assert tools_by_feedback[0] == tools_by_feedback[1]
 
 
 def test_toolkit_modes_construct_with_fake_primitives(

@@ -88,19 +88,24 @@ Stop as soon as native termination is reported and call finish in that cell.
 """
 
 STREAM_NO_AM = """
-Use the recorded task, step and overview in the first message. For an upright
-cylindrical target and open container, select a visible point on the target lid
-by appearance. Pixel coordinates are [row, col] at the overview's dimensions.
-For this task shape, the first cell calls
+Use the task and overview supplied in the first message. Request the calibrated
+overview when it is absent. Group robot calls in a cell until progress depends on
+new visual evidence or a different plan. After each action, check the error,
+episode flags and any applicable numeric feedback before continuing. When the
+next action is uncertain, report the blocking result and request a current image
+only when it helps resolve the decision.
+"""
+
+TRANSFER_SKILL = """
+For an upright cylindrical target and open container, select a visible point
+on the lid by appearance. Pixel coordinates are [row, col] at the overview's
+dimensions. For this task shape, call
 robo.transfer_from_image(observation=<copy the observation reference>,
 point=[row, col], destination=<container>).
 It measures the lid, container opening and travel height, then performs
-checked motion. Use the initial state and overview already supplied.
-
-Native termination during the cell completes the task. On an unsuccessful
-transfer print the stop phase from log.result and select a current camera
-if needed for recovery. Use the standard primitives for other task shapes.
-When the initial overview is missing, request the calibrated agentview PNG.
+checked motion. Read the observation reference from the supplied overview or
+`robo.view_env_state`. If the tool stops, report the phase from `log.result`
+and select a current camera if needed for recovery.
 """
 
 
@@ -109,17 +114,19 @@ def system_prompt(
     policy_kind: str | None = "vla",
     compact_images: bool = False,
     stream_feedback: bool = False,
+    transfer_skill: bool = False,
 ) -> dict[str, PromptNode]:
     """Return LIBERO conventions and the selected control strategy."""
     return {
         "Observation, perception and motion": CONTROL,
         "Grasp strategy": {
             None: STREAM_NO_AM
-            if compact_images and stream_feedback
+            if stream_feedback
             else COMPACT_NO_AM
             if compact_images
             else SCRIPTED_GRASP,
             "wam": "Use bounded `robo.wam_act` chunks and check native termination.",
             "vla": VLA_SKILLS,
         }[policy_kind],
+        "Tabletop transfer skill": TRANSFER_SKILL if transfer_skill else None,
     }

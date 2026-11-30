@@ -149,3 +149,11 @@ done
 语言扰动运行确认了带引用的搬运工具可以直接完成动作。奶油奶酪运行在首次下探未收敛后通过基础工具恢复。两个 PRO 变体验证了功能迁移，planner 占比均超过 40%。单次运行未构成 PRO 性能 A/B。 [标准回归](/data/wj/RPent/results/agent-async-rgbd-regression.vQFOVE/run/transcript_object_t0_s0.json) · [语言扰动](/data/wj/RPent/results/agent-async-pro-lan.ckEgKt/run/transcript_object_lan_t0_s0.json) · [任务扰动](/data/wj/RPent/results/agent-async-pro.w1EPLM/run/transcript_object_task_t0_s0.json)
 
 191 项定向测试通过，覆盖标准 LIBERO 和 PRO 的无动作模型服务选择、工具契约和 PyRUA 执行。最终全量单测 2648 项通过、8 项跳过。复跑 PRO 时，沿用第 6 节的命令，把类型改为 `pro`，suite 设为 `libero_object_lan` 或 `libero_object_task`。
+
+## 9. 泛化实验边界
+
+第 7、8 节的联机结果启用了圆柱到开放容器的 LIBERO 专用抓取。任务目标由模型从公开观测选择，抓取高度和容器几何使用了物体类别的假设。这些数字描述整条实现的收益，无法单独估计通用执行与反馈的收益。奶油奶酪的失败下探也说明该技能的适用范围有限。
+
+当前 `--code-feedback stream` 启用首图、紧凑反馈、显式返图和后端认证的自动结束，并在 Claude 路径关闭宿主工具。复跑既有技能实验时追加 `--libero-transfer-skill`，实验记录会保存该配置。对照组和实验组可使用相同的机器人动作工具集合。
+
+下一组消融在固定模型、任务、初始状态、原生判定和动作工具集合的条件下成对比较反馈模式。首图、图像预算、会话压缩和上下文用量是待测因素。技能组单独统计，主要实验覆盖圆柱、扁盒和不同动作结构，并保留恢复与失败。报告原生成功率、端到端秒数、planner 等待秒数及轮数，等待占比作为辅助指标。

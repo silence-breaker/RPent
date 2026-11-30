@@ -213,10 +213,7 @@ def get_toolkit(
         attempts_per_session=attempts_per_session,
         state_output_dir=state_output_dir,
         policy_kind=config.task_desc.get("policy_kind", "vla"),
-        enable_pick_place=(
-            config.task_desc.get("policy_kind") is None
-            and config.prompt_vars.get("stream_code_feedback", False)
-        ),
+        enable_pick_place=config.task_desc.get("libero_transfer_skill", False),
     )
 
 
@@ -235,6 +232,11 @@ def _add_cli_args(parser: argparse.ArgumentParser, use_dashboard: bool) -> None:
         "--enable-direct-action",
         action="store_true",
         help="Expose execute_action for one native environment action alongside existing primitives.",
+    )
+    parser.add_argument(
+        "--libero-transfer-skill",
+        action="store_true",
+        help="Enable the experimental LIBERO tabletop transfer skill in model-free code policy.",
     )
     parser.add_argument(
         "--memory-version",
@@ -342,6 +344,11 @@ def _parse_config(args: argparse.Namespace) -> RunConfig:
     planner = getattr(args, "planner", None)
     args.libero_type = resolve_libero_type(args.suite, args.libero_type)
     no_am = getattr(args, "no_am", False)
+    transfer_skill = getattr(args, "libero_transfer_skill", False)
+    if transfer_skill and (
+        not no_am or getattr(args, "policy_mode", "tools") != "code"
+    ):
+        raise ValueError("--libero-transfer-skill requires --policy-mode code --no-am")
     if no_am and args.libero_type not in ("standard", "pro"):
         raise ValueError("--no-am supports standard LIBERO and LIBERO-PRO")
     am = select_optional_am(args, "libero")
@@ -427,6 +434,7 @@ def _parse_config(args: argparse.Namespace) -> RunConfig:
                 "run exploration first or use --memory-profile hf"
             )
     prompt_vars = {
+        "libero_transfer_skill": transfer_skill,
         "generic_tools": bool(
             getattr(args, "rgbd_tools", False) or getattr(args, "geometry", False)
         ),
@@ -464,6 +472,7 @@ def _parse_config(args: argparse.Namespace) -> RunConfig:
         output_dir=output_dir,
         prompt_vars=prompt_vars,
         task_desc={
+            "libero_transfer_skill": transfer_skill,
             "suite": args.suite,
             "task": args.task,
             "seed": args.seed,

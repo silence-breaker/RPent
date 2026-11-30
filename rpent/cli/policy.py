@@ -45,8 +45,6 @@ def configure_policy(config: RunConfig, args: Namespace) -> RunConfig:
     if getattr(args, "policy_mode", "tools") != "code":
         return config
     prompt_vars = {**config.prompt_vars, "policy_mode": "code"}
-    if getattr(args, "code_feedback", "legacy") == "stream":
-        prompt_vars["stream_code_feedback"] = True
     for name in ("memory_dir", "memory_inbox"):
         prompt_vars.pop(name, None)
     return replace(config, prompt_vars=prompt_vars, use_memory=False)
