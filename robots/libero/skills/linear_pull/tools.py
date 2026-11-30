@@ -267,42 +267,107 @@ class LinearPullSkill:
         if move["final_dist_m"] > 0.015:
             return outcome("Clearance waypoint did not converge")
 
-        stage = "orient"
-        move = primitives.move_pose(
-            xyz=ready.tolist(),
-            target_quat=quat,
-            gripper=-1,
-            tol=0.006,
-            ori_tol=0.08,
-            step_clip=0.018,
-            max_steps=120,
-        ).data
-        moves.append({"stage": stage, **move})
-        if env.terminated or env.truncated:
-            return outcome()
-        if move["final_dist_m"] > 0.008 or move["final_rotation_error_rad"] > 0.10:
-            return outcome("Wrist orientation did not converge")
+        def approach(
+            waypoints: tuple[tuple[str, np.ndarray, float], ...],
+            *,
+            tilted: bool = False,
+        ) -> str | None:
+            nonlocal stage, target
+            stage, target = "tilted_orient" if tilted else "orient", ready
+            move = primitives.move_pose(
+                xyz=ready.tolist(),
+                target_quat=quat,
+                gripper=-1,
+                tol=0.006,
+                ori_tol=0.08,
+                step_clip=0.018,
+                max_steps=120,
+            ).data
+            moves.append({"stage": stage, **move})
+            if env.terminated or env.truncated:
+                return None
+            if move["final_dist_m"] > 0.008 or move["final_rotation_error_rad"] > 0.10:
+                return "Wrist orientation did not converge"
+            for stage, target, tolerance in waypoints:
+                move = primitives.move_to(
+                    xyz=target.tolist(),
+                    gripper=-1,
+                    tol=0.006,
+                    step_clip=0.008,
+                    max_steps=100,
+                ).data
+                moves.append({"stage": stage, **move})
+                if env.terminated or env.truncated:
+                    return None
+                if move["final_dist_m"] > tolerance:
+                    return f"Translation did not converge during {stage}"
+                observed = Rotation.from_quat(env.raw_obs()["robot0_eef_quat"])
+                if (rotation * observed.inv()).magnitude() > 0.20:
+                    return f"Wrist orientation drifted during {stage}"
+            return None
 
-        for stage, target in (
-            ("lower", lowered),
-            ("pregrasp", pregrasp),
-            ("contact", grasp),
-        ):
+        error = approach(
+            (
+                ("lower", lowered, 0.008),
+                ("pregrasp", pregrasp, 0.008),
+                ("contact", grasp, 0.008),
+            )
+        )
+        if error and stage == "lower" and moves[-1]["final_dist_m"] > 0.025:
+            stage = "retreat"
+            target = np.asarray(env.raw_obs()["robot0_eef_pos"]).copy()
+            target[2] = ready[2]
             move = primitives.move_to(
                 xyz=target.tolist(),
                 gripper=-1,
-                tol=0.006,
-                step_clip=0.008,
-                max_steps=100,
+                tol=0.012,
+                step_clip=0.010,
+                max_steps=80,
             ).data
             moves.append({"stage": stage, **move})
             if env.terminated or env.truncated:
                 return outcome()
-            if move["final_dist_m"] > 0.008:
-                return outcome(f"Translation did not converge during {stage}")
+            if move["final_dist_m"] > 0.015:
+                return outcome("Could not retreat to the clearance height")
+            # Opposite jaw roll changes the arm's posture. Tilt the tool so
+            # the wrist stays higher while the fingers reach a low handle.
+            rotation = (
+                Rotation.from_rotvec(np.deg2rad(15) * lateral)
+                * rotation
+                * Rotation.from_euler("z", np.pi)
+            )
+            quat = rotation.as_quat().tolist()
+            stage, target = "reorient", ready
+            # A single half-turn can drive the wrist far from a usable posture.
             observed = Rotation.from_quat(env.raw_obs()["robot0_eef_quat"])
-            if (rotation * observed.inv()).magnitude() > 0.20:
-                return outcome(f"Wrist orientation drifted during {stage}")
+            half = Rotation.from_rotvec((rotation * observed.inv()).as_rotvec() * 0.5)
+            move = primitives.move_pose(
+                xyz=ready.tolist(),
+                target_quat=(half * observed).as_quat().tolist(),
+                gripper=-1,
+                tol=0.008,
+                ori_tol=0.10,
+                max_steps=120,
+            ).data
+            moves.append({"stage": stage, **move})
+            if env.terminated or env.truncated:
+                return outcome()
+            if move["final_dist_m"] > 0.012 or move["final_rotation_error_rad"] > 0.15:
+                return outcome("Intermediate wrist orientation did not converge")
+            grasp = geometry.handle - min(0.006, geometry.protrusion * 0.25) * axis
+            grasp += 0.005 * up
+            diagonal = grasp + 0.032 * axis + 0.035 * up
+            error = approach(
+                (
+                    ("tilted_align", diagonal, 0.012),
+                    ("tilted_contact", grasp, 0.016),
+                ),
+                tilted=True,
+            )
+        if env.terminated or env.truncated:
+            return outcome()
+        if error:
+            return outcome(error)
 
         phase = "grasp"
         stage = "close"
