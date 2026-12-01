@@ -218,7 +218,6 @@ def get_toolkit(
         attempts_per_session=attempts_per_session,
         state_output_dir=state_output_dir,
         policy_kind=config.task_desc.get("policy_kind", "vla"),
-        enable_depth_probe=config.task_desc.get("libero_depth_probe", False),
     )
 
 
@@ -237,11 +236,6 @@ def _add_cli_args(parser: argparse.ArgumentParser, use_dashboard: bool) -> None:
         "--enable-direct-action",
         action="store_true",
         help="Expose execute_action for one native environment action alongside existing primitives.",
-    )
-    parser.add_argument(
-        "--libero-depth-probe",
-        action="store_true",
-        help="Expose experimental batched RGB-D measurements in LIBERO code policy.",
     )
     parser.add_argument(
         "--memory-version",
@@ -350,10 +344,6 @@ def _parse_config(args: argparse.Namespace) -> RunConfig:
     planner = getattr(args, "planner", None)
     args.libero_type = resolve_libero_type(args.suite, args.libero_type)
     no_am = getattr(args, "no_am", False)
-    depth_probe = getattr(args, "libero_depth_probe", False)
-    policy_mode = getattr(args, "policy_mode", "tools")
-    if depth_probe and policy_mode != "code":
-        raise ValueError("--libero-depth-probe requires --policy-mode code")
     if no_am and args.libero_type not in ("standard", "pro"):
         raise ValueError("--no-am supports standard LIBERO and LIBERO-PRO")
     am = select_optional_am(args, "libero")
@@ -438,7 +428,6 @@ def _parse_config(args: argparse.Namespace) -> RunConfig:
             )
     prompt_vars = {
         "libero_semantic_skills": args.molmo_endpoint is not None,
-        "libero_depth_probe": depth_probe,
         "generic_tools": bool(
             getattr(args, "rgbd_tools", False) or getattr(args, "geometry", False)
         ),
@@ -477,9 +466,6 @@ def _parse_config(args: argparse.Namespace) -> RunConfig:
         "policy_kind": policy_kind,
         "policy_backend": policy_backend,
     }
-    if depth_probe:
-        task_desc["libero_depth_probe"] = True
-
     return RunConfig(
         enable_direct_action=getattr(args, "enable_direct_action", False),
         recipe_tag=recipe_tag,

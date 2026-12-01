@@ -72,20 +72,17 @@ only when it helps resolve the decision.
 """
 
 DEPTH_PROBE = """
-Use the supplied overview's observation reference with robo.probe_depth.
-Collect the named points and windows needed for the current decision together
-on that frame. Keep the returned geometry in Python for later checks. If the
-measurements are usable, continue in the same cell. When they are insufficient,
-seek a new calibrated view or evidence about the specific ambiguity.
+When the next decision needs several depth measurements from one frame, batch
+the named points or windows with `robo.probe_depth`. Use the frame reference
+from the overview or `robo.view_env_state`. Keep the returned geometry in Python
+for subsequent checks in the cell.
 """
 
 
 def system_prompt(
     *,
     policy_kind: str | None = "vla",
-    overview_images: bool = True,
     semantic_skills: bool = False,
-    depth_probe: bool = False,
 ) -> dict[str, PromptNode]:
     """Return LIBERO conventions and the selected control strategy."""
     return {
@@ -104,5 +101,5 @@ def system_prompt(
         "Tabletop transfer skill": (
             SEMANTIC_TRANSFER if semantic_skills else TRANSFER_SKILL
         ),
-        "Depth measurements": DEPTH_PROBE if depth_probe and overview_images else None,
+        "Depth measurements": DEPTH_PROBE,
     }

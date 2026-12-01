@@ -76,7 +76,6 @@ class LiberoToolkit(Toolkit):
         generic_tools: bool = False,
         geometry_grounder: VisualGrounder | None = None,
         skill_grounder: VisualGrounder | None = None,
-        enable_depth_probe: bool = False,
     ) -> None:
         if mode not in {"evaluation", "exploration"}:
             raise ValueError(f"unsupported LIBERO toolkit mode: {mode!r}")
@@ -101,10 +100,7 @@ class LiberoToolkit(Toolkit):
         self._attempts_per_session: int = max(0, int(attempts_per_session))
         self._session_attempt: int = 1
         self.init_primitives(runtime_kwargs=runtime_kwargs)
-        self._register_libero_tools(
-            generic_tools=generic_tools,
-            enable_depth_probe=enable_depth_probe,
-        )
+        self._register_libero_tools(generic_tools=generic_tools)
         transfer = TransferSkill(
             state=state,
             primitives=self._primitives,
@@ -168,12 +164,8 @@ class LiberoToolkit(Toolkit):
     # ------------------------------------------------------------------
     # Registration
     # ------------------------------------------------------------------
-    def _register_libero_tools(
-        self, *, generic_tools: bool, enable_depth_probe: bool
-    ) -> None:
+    def _register_libero_tools(self, *, generic_tools: bool) -> None:
         for definition in iter_tools(libero_tools):
-            if definition.name == "probe_depth" and not enable_depth_probe:
-                continue
             if generic_tools and definition.name == "back_project":
                 continue
             self.add_tool(

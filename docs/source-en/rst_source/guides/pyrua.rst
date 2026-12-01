@@ -70,6 +70,10 @@ turn. To send a later image, use the step and PNG name from
 ``robo.view_env_state(step=-1)`` with ``robo.request_image(step, artifact)``.
 Each cell can send up to two PNGs totaling 2 MiB.
 
+Use ``robo.probe_depth`` to measure up to 32 named pixels or windows from one
+recorded RGB-D frame. Pass the observation reference from the overview or
+``robo.view_env_state``.
+
 LIBERO exposes tabletop transfer and linear pull by default. Without a Molmo
 endpoint, the planner gets ``robo.transfer_from_image`` and
 ``robo.pull_from_image``, which take pixel selections. Pass

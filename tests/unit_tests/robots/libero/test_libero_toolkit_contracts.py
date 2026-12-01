@@ -61,6 +61,7 @@ EVALUATION_TOOLS = COMMON_TOOLS | {
     "view_camera_meta",
     "segment",
     "back_project",
+    "probe_depth",
     "transfer_from_image",
     "pull_from_image",
 }
@@ -504,7 +505,7 @@ def test_libero_skill_entry_points_match_planner_guidance(
     spec.add_cli_args(parser, False)
     argv = ["--suite", "libero_object", "--task", "0"]
     if policy_mode == "code":
-        argv.extend(["--no-am", "--libero-depth-probe"])
+        argv.append("--no-am")
     if generic:
         argv.append("--rgbd-tools")
     if enable_semantic:
@@ -528,11 +529,14 @@ def test_libero_skill_entry_points_match_planner_guidance(
     skill_names = {"transfer", "pull", "transfer_from_image", "pull_from_image"}
     tools = _tool_names(robot)
     assert tools & skill_names == expected
-    assert ("probe_depth" in tools) is (policy_mode == "code")
+    assert "probe_depth" in _readonly_names(robot)
     prompt_vars = {**config.prompt_vars, "output_dir": tmp_path}
     with planner_policy(robot, args, tmp_path, prompt_vars) as (provider, variables):
         declarations = (
             provider.robot_tools() if policy_mode == "code" else provider.list_tools()
+        )
+        assert any(
+            tool.name == "probe_depth" and tool.readonly for tool in declarations
         )
         assert {
             definition.name for definition in declarations
@@ -600,6 +604,7 @@ def test_toolkit_modes_construct_with_fake_primitives(
         "view_env_state",
         "view_camera_meta",
         "back_project",
+        "probe_depth",
         "segment",
     }
     assert _readonly_names(exploration) == _readonly_names(evaluation)
