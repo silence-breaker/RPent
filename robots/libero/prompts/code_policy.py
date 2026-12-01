@@ -14,7 +14,7 @@
 
 """LIBERO operating knowledge for code policies."""
 
-from robots.libero.skills.linear_pull.prompts import LINEAR_PULL
+from robots.libero.skills.linear_pull.prompts import LINEAR_PULL, SEMANTIC_PULL
 from robots.libero.skills.transfer.prompts import SEMANTIC_TRANSFER, TRANSFER_SKILL
 from rpent.prompt.utils import PromptNode
 
@@ -84,22 +84,25 @@ def system_prompt(
     *,
     policy_kind: str | None = "vla",
     overview_images: bool = True,
-    transfer_skill: bool = False,
-    semantic_transfer: bool = False,
+    semantic_skills: bool = False,
     depth_probe: bool = False,
-    pull_skill: bool = False,
 ) -> dict[str, PromptNode]:
     """Return LIBERO conventions and the selected control strategy."""
     return {
-        "Choosing skills": SKILL_SELECTION if pull_skill or transfer_skill else None,
-        "Linear pull skill": LINEAR_PULL if pull_skill else None,
+        "Choosing skills": SKILL_SELECTION,
+        "Linear pull skill": (
+            "Call robo.pull.\n" + SEMANTIC_PULL
+            if semantic_skills
+            else "Call robo.pull_from_image.\n" + LINEAR_PULL
+        ),
         "Observation, perception and motion": CONTROL,
         "Grasp strategy": {
             None: NO_AM,
             "wam": "Use bounded `robo.wam_act` chunks and check native termination.",
             "vla": VLA_SKILLS,
         }[policy_kind],
-        "Tabletop transfer skill": TRANSFER_SKILL if transfer_skill else None,
-        "Semantic transfer": SEMANTIC_TRANSFER if semantic_transfer else None,
+        "Tabletop transfer skill": (
+            SEMANTIC_TRANSFER if semantic_skills else TRANSFER_SKILL
+        ),
         "Depth measurements": DEPTH_PROBE if depth_probe and overview_images else None,
     }

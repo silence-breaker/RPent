@@ -20,6 +20,7 @@ import numpy as np
 import pytest
 from scipy.spatial.transform import Rotation
 
+from components.models.molmo.client import MolmoResult
 from components.tools.rgbd.observation import RGBDFrameRef
 from robots.libero.skills.linear_pull.tools import (
     LinearPullSkill,
@@ -92,7 +93,8 @@ def test_low_handle_grasp_uses_bar_extent_and_support_clearance(yaw: float) -> N
 
 
 @pytest.mark.parametrize("residual", [0.020, 0.060])
-def test_pull_hands_off_a_stalled_descent(tmp_path, residual) -> None:
+@pytest.mark.parametrize("use_molmo", [False, True])
+def test_pull_hands_off_a_stalled_descent(tmp_path, residual, use_molmo) -> None:
     row, col = np.mgrid[:100, :100]
     world = np.stack((col * 0.002, np.zeros_like(row), 1 + row * 0.002), axis=-1)
     world[55:66, 35:56, 1] = 0.027
@@ -122,17 +124,28 @@ def test_pull_hands_off_a_stalled_descent(tmp_path, residual) -> None:
                 data={"final_dist_m": 0.0, "final_rotation_error_rad": 0.0}
             )
 
-    result = (
-        LinearPullSkill(state, Primitives())
-        .pull_from_image(
-            observation=RGBDFrameRef(
-                episode="pull", step=0, camera="agentview", resolution="high"
-            ),
-            handle_point=[60, 45],
-            face_point=[60, 75],
-        )
-        .data
+    args = {
+        "observation": RGBDFrameRef(
+            episode="pull", step=0, camera="agentview", resolution="high"
+        ),
+        "face_point": [60, 75],
+    }
+
+    def ground(image, handle):
+        assert image == state.load_bytes("agentview_high.png", step=0)
+        assert handle == "horizontal handle on the middle drawer"
+        return MolmoResult(found=True, point_xy=(45, 60), image_size=(100, 100))
+
+    skill = LinearPullSkill(
+        state, Primitives(), grounder=SimpleNamespace(ground=ground)
     )
+    if use_molmo:
+        result = skill.pull(
+            **args, handle="horizontal handle on the middle drawer"
+        ).data
+        assert result["handle_point"] == [60, 45]
+    else:
+        result = skill.pull_from_image(**args, handle_point=[60, 45]).data
     stages = ["clearance", "orient", "lower"]
     if residual > 0.025:
         stages.extend(["retreat", "reorient", "tilted_orient", "tilted_align"])

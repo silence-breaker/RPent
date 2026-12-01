@@ -94,7 +94,7 @@ class TransferSkill:
         destination_role = (
             "support_surface" if relation == "on" else "container_opening"
         )
-        poses = {}
+        measurements = {}
         for role, options in (
             (source_role, {"point": point}),
             (
@@ -124,11 +124,22 @@ class TransferSkill:
                     },
                     capture_observation=False,
                 )
-            poses[role] = measure
-        if relation == "on":
-            grasp, support = poses[source_role], poses[destination_role]
+            measurements[role] = measure
+        return self._execute_measurements(step, measurements, clearance_z)
+
+    def _execute_measurements(
+        self,
+        step: int,
+        measurements: dict[str, dict[str, Any]],
+        clearance_z: float | None,
+    ) -> ToolResult:
+        if "support_surface" in measurements:
+            grasp, support = (
+                measurements["adaptive_grasp"],
+                measurements["support_surface"],
+            )
             pick = np.asarray(grasp["xyz"])
-            source_height = grasp["support_z"]
+            source_height = grasp.get("support_z")
             if source_height is None:
                 return ToolResult(
                     data={
@@ -146,7 +157,7 @@ class TransferSkill:
                 clearance_z,
                 target_yaw=grasp.get("yaw"),
             )
-        poses = {role: measurement["xyz"] for role, measurement in poses.items()}
+        poses = {role: measurement["xyz"] for role, measurement in measurements.items()}
         return self._execute_transfer(step, poses, clearance_z)
 
     def _transfer_frame_error(self, observation: RGBDFrameRef) -> ToolResult | None:
@@ -236,16 +247,18 @@ class TransferSkill:
         destination_point: Annotated[list[int], Field(min_length=2, max_length=2)]
         | None = None,
         clearance_z: float | None = None,
+        relation: Literal["in", "on"] = "in",
     ) -> ToolResult:
-        """Locate and transfer a pinchable object to a visible receiving opening.
+        """Locate and move a tabletop object into a receptacle or onto a support.
 
         Args:
             observation: Current calibrated RGB-D frame reference.
             target: Describe the object, including identifying appearance or context.
             destination: Describe the intended receiving location in the scene.
             target_point: Confirmed [row, col] on the target in this frame.
-            destination_point: Confirmed [row, col] on the recipient's visible rim.
+            destination_point: Confirmed [row, col] on the receiving object.
             clearance_z: Optional travel height in metres for the route.
+            relation: Use "in" for containment and "on" for placement on a support.
         """
         if error := self._transfer_frame_error(observation):
             return error
@@ -257,10 +270,15 @@ class TransferSkill:
         )
         world = self.state.load(f"{observation.camera}_world{suffix}.npz", step=step)
         evidence = {}
-        poses = {}
+        measurements = {}
+        source_role = "adaptive_grasp" if relation == "on" else "top_grasp"
+        destination_role = (
+            "support_surface" if relation == "on" else "container_opening"
+        )
+        approach_xyz = self.state.get(step).state.get("robot0_eef_pos")
         for name, description, point, role in (
-            ("target", target, target_point, "top_grasp"),
-            ("destination", destination, destination_point, "container_opening"),
+            ("target", target, target_point, source_role),
+            ("destination", destination, destination_point, destination_role),
         ):
             self._check_cancelled()
             started = perf_counter()
@@ -271,6 +289,7 @@ class TransferSkill:
                     description,
                     point,
                     role,
+                    approach_xyz,
                 )
             except (RpcError, TimeoutError) as exc:
                 return ToolResult(
@@ -287,9 +306,9 @@ class TransferSkill:
                 "elapsed_s": perf_counter() - started,
             }
             if "xyz" in measure:
-                poses[role] = measure["xyz"]
-        if len(poses) == 2:
-            result = self._execute_transfer(step, poses, clearance_z)
+                measurements[role] = measure
+        if len(measurements) == 2:
+            result = self._execute_measurements(step, measurements, clearance_z)
             result.data["evidence"] = evidence
             return result
 
@@ -330,7 +349,8 @@ class TransferSkill:
         world: np.ndarray,
         description: str,
         point: list[int] | None,
-        measure: Literal["top_grasp", "container_opening"],
+        measure: str,
+        approach_xyz: list[float] | None,
     ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
         """Measure an agreed instance or return the candidate pixels for confirmation."""
         height, width = world.shape[:2]
@@ -376,7 +396,9 @@ class TransferSkill:
             candidates = [{"source": "confirmed", "point": point}]
         if not valid_mask or not mask[point[0], point[1]]:
             return {"error": "No usable mask at the confirmed pixel"}, candidates
-        details = libero_tools._mask_to_world(mask, world, measure=measure)
+        details = libero_tools._mask_to_world(
+            mask, world, measure=measure, approach_xyz=approach_xyz
+        )
         return details.get(
             "measurement", {"error": details.get("world_error")}
         ), candidates

@@ -21,8 +21,9 @@ TRANSFER_CAPABILITY = (
 )
 
 SEMANTIC_TRANSFER_CAPABILITY = (
-    "Move a tabletop object that can be pinched from above into a visible open "
-    "container. Pass the calibrated observation, target and destination descriptions."
+    "Move a tabletop object into a visible container or onto a visible support. "
+    "Pass the calibrated observation, target and destination descriptions, and "
+    "the placement relation."
 )
 
 TRANSFER_SKILL = """
@@ -41,7 +42,8 @@ and select a current camera if needed for recovery.
 SEMANTIC_TRANSFER = """
 For a compatible tabletop transfer, start with
 robo.transfer(observation=<current RGB-D reference>, target=<object description>,
-destination=<receiving opening description>). Include appearance or spatial
+destination=<receiving object description>, relation=<"in" or "on">).
+Use "in" for containment and "on" for support. Include appearance or spatial
 context needed to distinguish similar instances. It checks visual identity and
 measures the grasp and release using the referenced frame before moving.
 On needs_confirmation, use the returned evidence and candidate_artifact.

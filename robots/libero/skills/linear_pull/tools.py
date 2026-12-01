@@ -26,8 +26,10 @@ from scipy.spatial.transform import Rotation
 from components.tools.rgbd.observation import RGBDFrameRef
 from robots.libero.tools import LiberoPrimitives, recorded_rgbd_frame
 from rpent.tools import ToolResult, tool
+from rpent.utils.rpc import RpcError
 
 if TYPE_CHECKING:
+    from components.tools.rgbd.geometry.local_point_agent import VisualGrounder
     from rpent.session import EnvState
 
 
@@ -190,9 +192,16 @@ def _low_handle_grasp(
 class LinearPullSkill:
     """Execute a bounded straight pull using a calibrated static camera."""
 
-    def __init__(self, state: EnvState, primitives: LiberoPrimitives) -> None:
+    def __init__(
+        self,
+        state: EnvState,
+        primitives: LiberoPrimitives,
+        *,
+        grounder: VisualGrounder | None = None,
+    ) -> None:
         self._state = state
         self._primitives = primitives
+        self._grounder = grounder
 
     @tool(name="pull_from_image")
     def pull_from_image(
@@ -212,6 +221,68 @@ class LinearPullSkill:
                 automatic plane fitting returns an ambiguity.
             travel_m: Upper bound on the pull distance in metres.
         """
+        world = self._current_world(observation)
+        if isinstance(world, ToolResult):
+            return world
+        return self._pull_from_pixels(world, handle_point, face_point, travel_m)
+
+    @tool(name="pull")
+    def pull(
+        self,
+        observation: RGBDFrameRef,
+        handle: Annotated[str, Field(min_length=1, max_length=256, pattern=r"\S")],
+        handle_point: Annotated[list[int], Field(min_length=2, max_length=2)]
+        | None = None,
+        face_point: Annotated[list[int], Field(min_length=2, max_length=2)]
+        | None = None,
+        travel_m: Annotated[float, Field(ge=0.035, le=0.22)] = 0.18,
+    ) -> ToolResult:
+        """Locate a described horizontal handle on a sliding front and pull outward.
+
+        Args:
+            observation: Current calibrated agentview RGB-D frame reference.
+            handle: Describe the handle, including which sliding panel it belongs to.
+            handle_point: Confirmed [row, col] on the handle in this frame, if needed.
+            face_point: Optional [row, col] on the same moving front.
+            travel_m: Upper bound on the pull distance in metres.
+        """
+        world = self._current_world(observation)
+        if isinstance(world, ToolResult):
+            return world
+        if handle_point is None:
+            assert self._grounder is not None
+            suffix = "_high" if observation.resolution == "high" else ""
+            image = self._state.load_bytes(
+                f"agentview{suffix}.png", step=observation.step
+            )
+            try:
+                grounded = self._grounder.ground(image, handle)
+            except (RpcError, TimeoutError) as exc:
+                return self._localization_error(f"Handle localization failed: {exc}")
+            height, width = world.shape[:2]
+            if (
+                not grounded.found
+                or grounded.point_xy is None
+                or grounded.image_size != (width, height)
+                or not np.isfinite(grounded.point_xy).all()
+            ):
+                return self._localization_error(
+                    "Provide a confirmed handle_point on this frame"
+                )
+            col, row = map(round, grounded.point_xy)
+            handle_point = [row, col]
+        result = self._pull_from_pixels(world, handle_point, face_point, travel_m)
+        result.data["handle_point"] = handle_point
+        return result
+
+    @staticmethod
+    def _localization_error(message: str) -> ToolResult:
+        return ToolResult(
+            data={"phase": "localize", "error": message},
+            capture_observation=False,
+        )
+
+    def _current_world(self, observation: RGBDFrameRef) -> np.ndarray | ToolResult:
         record = self._state.latest_record()
         env = self._primitives.env
         if (
@@ -225,22 +296,23 @@ class LinearPullSkill:
             or env.terminated
             or env.truncated
         ):
-            return ToolResult(
-                data={
-                    "phase": "localize",
-                    "error": "Use a current calibrated agentview frame in an active episode",
-                },
-                capture_observation=False,
+            return self._localization_error(
+                "Use a current calibrated agentview frame in an active episode"
             )
         suffix = "_high" if observation.resolution == "high" else ""
-        world = self._state.load(f"agentview_world{suffix}.npz", step=observation.step)
+        return self._state.load(f"agentview_world{suffix}.npz", step=observation.step)
+
+    def _pull_from_pixels(
+        self,
+        world: np.ndarray,
+        handle_point: list[int],
+        face_point: list[int] | None,
+        travel_m: float,
+    ) -> ToolResult:
         try:
             geometry = measure_pull_geometry(world, handle_point, face_point)
         except ValueError as exc:
-            return ToolResult(
-                data={"phase": "localize", "error": str(exc)},
-                capture_observation=False,
-            )
+            return self._localization_error(str(exc))
         return self._pull(geometry, travel_m, _low_handle_grasp(world, geometry))
 
     def _pull(

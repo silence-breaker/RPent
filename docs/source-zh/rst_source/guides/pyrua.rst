@@ -43,6 +43,8 @@ PyRUA 模式支持 ``api``、``claude_code``、``codex`` 和 ``gemini_cli`` 规�
 
 LIBERO 使用 SAM3 与 RGB-D 定位，再调用原生的运动和夹爪工具。启用图像时，Claude Code 首轮会收到已记录的场景概览。后续可用 ``robo.view_env_state(step=-1)`` 查看观测步和 PNG 文件名，再调用 ``robo.request_image(step, artifact)`` 发送选定的图像。每个代码片段最多发送两张 PNG，总大小上限为 2 MiB。
 
+LIBERO 默认提供搬运和直线拉动技能。未配置 Molmo 时，规划器使用接收像素坐标的 ``robo.transfer_from_image`` 和 ``robo.pull_from_image``。通过 ``--molmo-endpoint`` 指定已运行的 Molmo 服务后，规划器使用接收目标描述的 ``robo.transfer`` 和 ``robo.pull``。两种搬运入口都支持用 ``in`` 表示放入容器、用 ``on`` 表示放在支撑面上。
+
 RoboDojo 也支持 ``--policy-mode code --no-am``，动作由原生 ARX-X5 控制接口执行。环境配置见 :doc:`../simulators/robodojo`。
 
 执行原理

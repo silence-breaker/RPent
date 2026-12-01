@@ -70,6 +70,13 @@ turn. To send a later image, use the step and PNG name from
 ``robo.view_env_state(step=-1)`` with ``robo.request_image(step, artifact)``.
 Each cell can send up to two PNGs totaling 2 MiB.
 
+LIBERO exposes tabletop transfer and linear pull by default. Without a Molmo
+endpoint, the planner gets ``robo.transfer_from_image`` and
+``robo.pull_from_image``, which take pixel selections. Pass
+``--molmo-endpoint`` with the address of a running Molmo server to expose
+``robo.transfer`` and ``robo.pull``, which take descriptions. Both transfer
+tools support ``in`` for a container and ``on`` for a support surface.
+
 RoboDojo also supports ``--policy-mode code --no-am`` using native ARX-X5
 controls. See :doc:`../simulators/robodojo` for its setup.
 

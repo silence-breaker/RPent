@@ -31,11 +31,11 @@ import pytest
 
 from components.models.molmo.client import MolmoResult
 from components.models.sam3.client import Sam3Result
-from robots.libero import prompt_bundle, robot_spec, toolkit
+from robots.libero import robot_spec, toolkit
 from robots.libero.observations import LiberoGeometryObservations
 from robots.libero.prompts import evaluate
 from robots.libero.skills.transfer.tools import TransferSkill
-from rpent.cli.policy import configure_policy
+from rpent.cli.policy import configure_policy, planner_policy
 from rpent.dashboard.events import NullDashboardEventSink
 from rpent.memory import MemoryManager
 from rpent.prompt.utils import Numbered
@@ -61,6 +61,8 @@ EVALUATION_TOOLS = COMMON_TOOLS | {
     "view_camera_meta",
     "segment",
     "back_project",
+    "transfer_from_image",
+    "pull_from_image",
 }
 
 
@@ -143,8 +145,9 @@ def test_wam_configuration_and_toolkit_use_local_memory(tmp_path, monkeypatch, b
 @pytest.mark.parametrize(
     "suite, variant", [("libero_object", "standard"), ("libero_object_task", "pro")]
 )
-def test_no_am_runtime_starts_only_environment_and_sam3(
-    tmp_path, monkeypatch, backend, suite, variant
+@pytest.mark.parametrize("use_molmo", [False, True])
+def test_no_am_runtime_starts_perception_services_from_config(
+    tmp_path, monkeypatch, backend, suite, variant, use_molmo
 ):
     parser = argparse.ArgumentParser()
     parser.add_argument("--output-dir")
@@ -154,9 +157,10 @@ def test_no_am_runtime_starts_only_environment_and_sam3(
     parser.add_argument("--no-am", action="store_true")
     spec = robot_spec.get_robot_spec()
     spec.add_cli_args(parser, False)
-    args = parser.parse_args(
-        ["--suite", suite, "--task", "0", "--no-am", "--am-backend", backend]
-    )
+    argv = ["--suite", suite, "--task", "0", "--no-am", "--am-backend", backend]
+    if use_molmo:
+        argv.extend(["--molmo-endpoint", "http://127.0.0.1:8115"])
+    args = parser.parse_args(argv)
     config = spec.parse_config(args)
     assert args.libero_type == variant
     assert config.task_desc["policy_kind"] is None
@@ -167,8 +171,8 @@ def test_no_am_runtime_starts_only_environment_and_sam3(
             args, spec.resolve_dashboard(args)["runtime_components"]
         )
     }
-    assert {"env", "sam3"} <= components
-    assert components.isdisjoint({"wam", "vla"})
+    expected = ["env", "sam3", *(["molmo"] if use_molmo else [])]
+    assert components == set(expected)
 
     started = []
 
@@ -179,7 +183,7 @@ def test_no_am_runtime_starts_only_environment_and_sam3(
     monkeypatch.setattr(robot_spec, "try_spawn_server", spawn)
     monkeypatch.setattr(robot_spec, "try_wait_server", lambda *a, **kw: {})
     spec.init_runtime(args, tmp_path, NullDashboardEventSink(), None)
-    assert started == ["env", "sam3"]
+    assert started == expected
 
 
 def test_toolkit_factory_configures_memory_access_by_mode(
@@ -469,19 +473,16 @@ def test_rgbd_menu_preserves_the_planners_task_and_memory_instructions(settings)
             assert actual[key] == baseline[key]
 
 
-@pytest.mark.parametrize(
-    ("enable_skill", "enable_semantic"), [(False, False), (True, False), (True, True)]
-)
-@pytest.mark.parametrize("enable_probe", [False, True])
-@pytest.mark.parametrize("enable_pull", [False, True])
-def test_optional_code_tools_match_their_prompt_guidance(
+@pytest.mark.parametrize("enable_semantic", [False, True])
+@pytest.mark.parametrize("policy_mode", ["tools", "code"])
+@pytest.mark.parametrize("generic", [False, True])
+def test_libero_skill_entry_points_match_planner_guidance(
     tmp_path,
     monkeypatch,
     fake_single_arm_primitives,
-    enable_skill,
     enable_semantic,
-    enable_probe,
-    enable_pull,
+    policy_mode,
+    generic,
 ):
     monkeypatch.setattr(
         templates, "default_variables", lambda: {"output_dir": str(tmp_path)}
@@ -497,16 +498,15 @@ def test_optional_code_tools_match_their_prompt_guidance(
     parser.add_argument("--output-dir")
     parser.add_argument("--memory-profile")
     parser.add_argument("--memory-dir")
-    parser.add_argument("--policy-mode", default="code")
+    parser.add_argument("--policy-mode", default=policy_mode)
     parser.add_argument("--no-am", action="store_true")
+    parser.set_defaults(code_timeout_s=10, code_max_calls=10, no_images=False)
     spec.add_cli_args(parser, False)
-    argv = ["--suite", "libero_object", "--task", "0", "--no-am"]
-    if enable_skill:
-        argv.append("--libero-transfer-skill")
-    if enable_probe:
-        argv.append("--libero-depth-probe")
-    if enable_pull:
-        argv.append("--libero-pull-skill")
+    argv = ["--suite", "libero_object", "--task", "0"]
+    if policy_mode == "code":
+        argv.extend(["--no-am", "--libero-depth-probe"])
+    if generic:
+        argv.append("--rgbd-tools")
     if enable_semantic:
         argv.extend(["--molmo-endpoint", "http://127.0.0.1:8115"])
     args = parser.parse_args(argv)
@@ -520,16 +520,35 @@ def test_optional_code_tools_match_their_prompt_guidance(
         dashboard_events=NullDashboardEventSink(),
         state_output_dir=tmp_path,
     )
+    expected = (
+        {"transfer", "pull"}
+        if enable_semantic
+        else {"transfer_from_image", "pull_from_image"}
+    )
+    skill_names = {"transfer", "pull", "transfer_from_image", "pull_from_image"}
     tools = _tool_names(robot)
-    guidance = prompt_bundle.code_system_prompt(config.prompt_vars)
-    assert bool(guidance["Tabletop transfer skill"]) is enable_skill
-    assert ("transfer_from_image" in tools) is enable_skill
-    assert bool(guidance["Semantic transfer"]) is enable_semantic
-    assert ("transfer" in tools) is enable_semantic
-    assert bool(guidance["Depth measurements"]) is enable_probe
-    assert ("probe_depth" in tools) is enable_probe
-    assert bool(guidance["Linear pull skill"]) is enable_pull
-    assert ("pull_from_image" in tools) is enable_pull
+    assert tools & skill_names == expected
+    assert ("probe_depth" in tools) is (policy_mode == "code")
+    prompt_vars = {**config.prompt_vars, "output_dir": tmp_path}
+    with planner_policy(robot, args, tmp_path, prompt_vars) as (provider, variables):
+        declarations = (
+            provider.robot_tools() if policy_mode == "code" else provider.list_tools()
+        )
+        assert {
+            definition.name for definition in declarations
+        } & skill_names == expected
+        prompt = spec.prompts.render("system", variables=variables)
+    for name in skill_names:
+        assert bool(re.search(rf"robo\.{name}\b|`{name}`", prompt)) is (
+            name in expected
+        )
+    with robot.state.record_step(state={}, extras={"episode_id": "test"}):
+        robot.state.save("agentview.png", np.zeros((4, 6, 3), dtype=np.uint8))
+        robot.state.save("agentview_world.npz", np.ones((4, 6, 3)))
+    overview = robot.initial_planner_observation(requested=True)
+    assert set(overview.data["available_skills"]) == {
+        f"robo.{name}" for name in expected
+    }
 
 
 def test_toolkit_modes_construct_with_fake_primitives(
@@ -796,7 +815,8 @@ def test_transfer_rejections_preserve_the_observation_step(tmp_path):
 
 
 @pytest.mark.parametrize("ambiguous", [False, True])
-def test_semantic_transfer_requires_same_frame_identity(tmp_path, ambiguous):
+@pytest.mark.parametrize("relation", ["in", "on"])
+def test_semantic_transfer_requires_same_frame_identity(tmp_path, ambiguous, relation):
     state = EnvState(tmp_path)
     rows, cols = np.indices((96, 96))
     target = (rows >= 12) & (rows < 28) & (cols >= 12) & (cols < 28)
@@ -820,6 +840,7 @@ def test_semantic_transfer_requires_same_frame_identity(tmp_path, ambiguous):
         },
         "target": "carton next to the cup",
         "destination": "woven container by the wall",
+        "relation": relation,
     }
     calls = []
 
@@ -872,7 +893,8 @@ def test_semantic_transfer_requires_same_frame_identity(tmp_path, ambiguous):
         result = robot.execute_tool("transfer", {**args, **confirmation})
     assert len(calls) == 1
     assert calls[0]["pick_xyz"] == pytest.approx([0.078, 0.078, 0.109])
-    assert calls[0]["place_xyz"] == pytest.approx([0.278, 0.278, 0.225])
+    expected_z = 0.225 if relation == "in" else 0.211
+    assert calls[0]["place_xyz"] == pytest.approx([0.278, 0.278, expected_z])
 
 
 def test_parallel_segments_preserve_artifacts_without_capturing_state(

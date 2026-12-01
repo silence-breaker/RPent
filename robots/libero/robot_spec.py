@@ -104,10 +104,7 @@ def _resolve_dashboard(args: argparse.Namespace) -> DashboardSpec:
                 **(
                     {}
                     if getattr(args, "geometry", False)
-                    or (
-                        getattr(args, "libero_transfer_skill", False)
-                        and getattr(args, "molmo_endpoint", None)
-                    )
+                    or getattr(args, "molmo_endpoint", None) is not None
                     else {"planners": ("flash",)}
                 ),
             },
@@ -209,13 +206,13 @@ def get_toolkit(
 
     primitive_kwargs = dict(runtime_kwargs)
     geometry_grounder = primitive_kwargs.pop("geometry_grounder", None)
-    transfer_grounder = primitive_kwargs.pop("transfer_grounder", None)
+    skill_grounder = primitive_kwargs.pop("skill_grounder", None)
 
     return LiberoToolkit(
         runtime_kwargs=primitive_kwargs,
         generic_tools=config.prompt_vars.get("generic_tools", False),
         geometry_grounder=geometry_grounder,
-        transfer_grounder=transfer_grounder,
+        skill_grounder=skill_grounder,
         dashboard_events=dashboard_events,
         memory=memory,
         enable_direct_action=config.enable_direct_action,
@@ -223,9 +220,7 @@ def get_toolkit(
         attempts_per_session=attempts_per_session,
         state_output_dir=state_output_dir,
         policy_kind=config.task_desc.get("policy_kind", "vla"),
-        enable_pick_place=config.task_desc.get("libero_transfer_skill", False),
         enable_depth_probe=config.task_desc.get("libero_depth_probe", False),
-        enable_pull_skill=config.task_desc.get("libero_pull_skill", False),
     )
 
 
@@ -244,16 +239,6 @@ def _add_cli_args(parser: argparse.ArgumentParser, use_dashboard: bool) -> None:
         "--enable-direct-action",
         action="store_true",
         help="Expose execute_action for one native environment action alongside existing primitives.",
-    )
-    parser.add_argument(
-        "--libero-transfer-skill",
-        action="store_true",
-        help="Enable the experimental LIBERO tabletop transfer skill in model-free code policy.",
-    )
-    parser.add_argument(
-        "--libero-pull-skill",
-        action="store_true",
-        help="Enable the LIBERO linear pull skill in model-free code policy.",
     )
     parser.add_argument(
         "--libero-depth-probe",
@@ -327,6 +312,7 @@ def _add_cli_args(parser: argparse.ArgumentParser, use_dashboard: bool) -> None:
         default=None,
         help="[protocol://]host:port of an existing Molmo server "
         "(protocol=http|socket, defaults to http). "
+        "Use description-based transfer and pull skills. "
         "Required by --planner flash or --geometry.",
     )
     parser.add_argument(
@@ -366,14 +352,8 @@ def _parse_config(args: argparse.Namespace) -> RunConfig:
     planner = getattr(args, "planner", None)
     args.libero_type = resolve_libero_type(args.suite, args.libero_type)
     no_am = getattr(args, "no_am", False)
-    transfer_skill = getattr(args, "libero_transfer_skill", False)
-    pull_skill = getattr(args, "libero_pull_skill", False)
     depth_probe = getattr(args, "libero_depth_probe", False)
     policy_mode = getattr(args, "policy_mode", "tools")
-    if transfer_skill and (not no_am or policy_mode != "code"):
-        raise ValueError("--libero-transfer-skill requires --policy-mode code --no-am")
-    if pull_skill and (not no_am or policy_mode != "code"):
-        raise ValueError("--libero-pull-skill requires --policy-mode code --no-am")
     if depth_probe and policy_mode != "code":
         raise ValueError("--libero-depth-probe requires --policy-mode code")
     if no_am and args.libero_type not in ("standard", "pro"):
@@ -405,10 +385,6 @@ def _parse_config(args: argparse.Namespace) -> RunConfig:
     elif getattr(args, "geometry", False):
         if args.molmo_endpoint is None:
             raise ValueError("--geometry requires --molmo-endpoint")
-    elif args.molmo_endpoint is not None and not transfer_skill:
-        raise ValueError(
-            "--molmo-endpoint requires --planner flash, --geometry or --libero-transfer-skill"
-        )
 
     recipe_tag = f"{args.suite.replace('libero_', '')}_t{args.task}_s{args.seed}"
     explore = bool(getattr(args, "explore", False))
@@ -463,9 +439,7 @@ def _parse_config(args: argparse.Namespace) -> RunConfig:
                 "run exploration first or use --memory-profile hf"
             )
     prompt_vars = {
-        "libero_transfer_skill": transfer_skill,
-        "libero_pull_skill": pull_skill,
-        "libero_semantic_transfer": transfer_skill and args.molmo_endpoint is not None,
+        "libero_semantic_skills": args.molmo_endpoint is not None,
         "libero_depth_probe": depth_probe,
         "generic_tools": bool(
             getattr(args, "rgbd_tools", False) or getattr(args, "geometry", False)
@@ -505,10 +479,6 @@ def _parse_config(args: argparse.Namespace) -> RunConfig:
         "policy_kind": policy_kind,
         "policy_backend": policy_backend,
     }
-    if transfer_skill:
-        task_desc["libero_transfer_skill"] = True
-    if pull_skill:
-        task_desc["libero_pull_skill"] = True
     if depth_probe:
         task_desc["libero_depth_probe"] = True
 
@@ -671,10 +641,7 @@ def _molmo_clients(args: argparse.Namespace, rpc: RpcClient) -> dict[str, Any]:
         clients["geometry_grounder"] = LocalPointAgent(
             MolmoClient(rpc, point_mode="native")
         )
-    if getattr(args, "libero_transfer_skill", False):
-        clients["transfer_grounder"] = MolmoClient(
-            rpc, point_mode="native", timeout_s=10.0
-        )
+    clients["skill_grounder"] = MolmoClient(rpc, point_mode="native", timeout_s=10.0)
     return clients
 
 
