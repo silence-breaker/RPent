@@ -62,7 +62,7 @@ EVALUATION_TOOLS = COMMON_TOOLS | {
     "segment",
     "back_project",
     "probe_depth",
-    "transfer_from_image",
+    "transfer",
     "pull_from_image",
 }
 
@@ -522,9 +522,7 @@ def test_libero_skill_entry_points_match_planner_guidance(
         state_output_dir=tmp_path,
     )
     expected = (
-        {"transfer", "pull"}
-        if enable_semantic
-        else {"transfer_from_image", "pull_from_image"}
+        {"transfer", "pull"} if enable_semantic else {"transfer", "pull_from_image"}
     )
     skill_names = {"transfer", "pull", "transfer_from_image", "pull_from_image"}
     tools = _tool_names(robot)
@@ -662,12 +660,12 @@ def test_initial_rgbd_frame_requires_matching_projection(tmp_path):
     }
     assert "skill_guidance" not in result.data
     robot._tools["pull_from_image"] = toolkit.LinearPullSkill.pull_from_image
-    robot._tools["transfer_from_image"] = toolkit.TransferSkill.transfer_from_image
+    robot._tools["transfer"] = toolkit.TransferSkill.transfer
     result = robot.initial_planner_observation(requested=True)
     assert "task instruction" in result.data["skill_guidance"]
     assert set(result.data["available_skills"]) == {
         "robo.pull_from_image",
-        "robo.transfer_from_image",
+        "robo.transfer",
     }
 
 
@@ -805,16 +803,20 @@ def test_transfer_rejections_preserve_the_observation_step(tmp_path):
         grounder=None,
         check_cancelled=robot.raise_if_cancelled,
     )
-    robot.add_tool(skill.transfer_from_image)
+    robot.add_tool(skill.transfer)
     robot.get_env_state = lambda **_: pytest.fail("Captured without moving")
     observation = robot.initial_planner_observation(requested=True).data["observation"]
-    args = {"observation": observation, "point": [1, 2], "destination": "basket"}
+    args = {"observation": observation, "destination": "basket"}
+    missing_pixel = robot.execute_tool("transfer", {**args, "target": "the carton"})
+    assert "target_point" in missing_pixel.data["error"]
+    assert state.latest_step == 0
+    args["target_point"] = [1, 2]
 
-    rejected = robot.execute_tool("transfer_from_image", args)
+    rejected = robot.execute_tool("transfer", args)
     assert rejected.data["phase"] == "localize"
     assert state.latest_step == 0
     args["observation"] = {**observation, "episode": "previous-episode"}
-    stale = robot.execute_tool("transfer_from_image", args)
+    stale = robot.execute_tool("transfer", args)
     assert "stale" in stale.data["error"]
     assert state.latest_step == 0
 
@@ -895,7 +897,8 @@ def test_semantic_transfer_requires_same_frame_identity(tmp_path, ambiguous, rel
         assert robot.execute_tool(
             "transfer", {**args, **confirmation, "observation": wrong_episode}
         ).is_error
-        result = robot.execute_tool("transfer", {**args, **confirmation})
+        confirmed = {key: value for key, value in args.items() if key != "target"}
+        result = robot.execute_tool("transfer", {**confirmed, **confirmation})
     assert len(calls) == 1
     assert calls[0]["pick_xyz"] == pytest.approx([0.078, 0.078, 0.109])
     expected_z = 0.225 if relation == "in" else 0.211

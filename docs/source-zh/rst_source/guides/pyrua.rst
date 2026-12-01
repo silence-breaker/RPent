@@ -45,7 +45,9 @@ LIBERO 使用 SAM3 与 RGB-D 定位，再调用原生的运动和夹爪工具。
 
 要从同一帧 RGB-D 观测读取多个深度测量值，可调用 ``robo.probe_depth``。每次最多测量 32 个命名像素或区域，帧引用可从首帧概览或 ``robo.view_env_state`` 获取。
 
-LIBERO 默认提供搬运和直线拉动技能。未配置 Molmo 时，规划器使用接收像素坐标的 ``robo.transfer_from_image`` 和 ``robo.pull_from_image``。通过 ``--molmo-endpoint`` 指定已运行的 Molmo 服务后，规划器使用接收目标描述的 ``robo.transfer`` 和 ``robo.pull``。两种搬运入口都支持用 ``in`` 表示放入容器、用 ``on`` 表示放在支撑面上。
+LIBERO 通过 ``robo.transfer`` 搬运桌面物体。未配置 Molmo 时，用 ``target_point`` 传入 ``[row, col]`` 像素坐标。通过 ``--molmo-endpoint`` 连接已运行的 Molmo 服务后，可用 ``target`` 描述物体，也可用 ``target_point`` 指定已经确认的像素。放入容器用 ``in``，放在支撑面上用 ``on``。
+
+直线拉动在未配置 Molmo 时使用接收像素坐标的 ``robo.pull_from_image``，配置后使用接收把手描述的 ``robo.pull``。
 
 RoboDojo 也支持 ``--policy-mode code --no-am``，动作由原生 ARX-X5 控制接口执行。环境配置见 :doc:`../simulators/robodojo`。
 

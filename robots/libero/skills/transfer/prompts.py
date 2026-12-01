@@ -16,21 +16,15 @@
 
 TRANSFER_CAPABILITY = (
     "Move a tabletop object into a visible container or onto a visible support. "
-    "Pass the calibrated observation, a point on the object, destination name "
-    "and the task's placement relation: in or on."
-)
-
-SEMANTIC_TRANSFER_CAPABILITY = (
-    "Move a tabletop object into a visible container or onto a visible support. "
-    "Pass the calibrated observation, target and destination descriptions, and "
-    "the placement relation."
+    "Pass the calibrated observation, destination description, placement relation, "
+    "and a target_point or a target description when Molmo is connected."
 )
 
 TRANSFER_SKILL = """
 Select a point on the target's visible surface. Pixels are [row, col] at the
 overview's dimensions. Call
-robo.transfer_from_image(observation=<copy the observation reference>,
-point=[row, col], destination=<receiving object>, relation=<"in" or "on">).
+robo.transfer(observation=<copy the observation reference>,
+target_point=[row, col], destination=<receiving object>, relation=<"in" or "on">).
 Use "in" for containment and "on" for support. Supply destination_point if
 the receiving object needs visual disambiguation. It measures grasp and
 placement geometry, then performs

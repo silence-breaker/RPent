@@ -56,30 +56,15 @@ class TransferSkill:
         self._grounder = grounder
         self._check_cancelled = check_cancelled
 
-    @tool(name="transfer_from_image")
-    def transfer_from_image(
+    def _transfer_from_pixels(
         self,
         observation: RGBDFrameRef,
-        point: Annotated[list[int], Field(min_length=2, max_length=2)],
+        target_point: list[int],
         destination: str,
-        clearance_z: float | None = None,
-        relation: Literal["in", "on"] = "in",
-        destination_point: Annotated[list[int], Field(min_length=2, max_length=2)]
-        | None = None,
+        clearance_z: float | None,
+        relation: Literal["in", "on"],
+        destination_point: list[int] | None,
     ) -> ToolResult:
-        """Move a tabletop object into a receptacle or onto a measured support.
-
-        Args:
-            observation: Current RGB-D frame reference shown with the calibrated image.
-            point: [row, col] on the visible top face of the target.
-            destination: Receiving object name from the instruction.
-            clearance_z: Optional travel height in metres. Defaults to 0.08 m
-                above the higher measured tool pose for a clear tabletop route.
-            relation: Use "in" for containment and "on" for placement on a support.
-            destination_point: Optional pixel on the receiving object to disambiguate it.
-        """
-        if error := self._transfer_frame_error(observation):
-            return error
         record = self.state.get(observation.step)
         step = observation.step
         words = f" {' '.join(re.findall(r'[a-z0-9]+', destination.lower()))} "
@@ -96,7 +81,7 @@ class TransferSkill:
         )
         measurements = {}
         for role, options in (
-            (source_role, {"point": point}),
+            (source_role, {"point": target_point}),
             (
                 destination_role,
                 {"point": destination_point}
@@ -240,8 +225,9 @@ class TransferSkill:
     def transfer(
         self,
         observation: RGBDFrameRef,
-        target: Annotated[str, Field(min_length=1, max_length=256, pattern=r"\S")],
         destination: Annotated[str, Field(min_length=1, max_length=256, pattern=r"\S")],
+        target: Annotated[str, Field(min_length=1, max_length=256, pattern=r"\S")]
+        | None = None,
         target_point: Annotated[list[int], Field(min_length=2, max_length=2)]
         | None = None,
         destination_point: Annotated[list[int], Field(min_length=2, max_length=2)]
@@ -253,16 +239,62 @@ class TransferSkill:
 
         Args:
             observation: Current calibrated RGB-D frame reference.
+            destination: Describe the intended receiving object in the scene.
             target: Describe the object, including identifying appearance or context.
-            destination: Describe the intended receiving location in the scene.
-            target_point: Confirmed [row, col] on the target in this frame.
+                Requires Molmo when target_point is omitted.
+            target_point: Confirmed [row, col] on the visible top of the target in
+                this frame. Required without Molmo and takes precedence over target.
             destination_point: Confirmed [row, col] on the receiving object.
             clearance_z: Optional travel height in metres for the route.
             relation: Use "in" for containment and "on" for placement on a support.
         """
         if error := self._transfer_frame_error(observation):
             return error
-        assert self._grounder is not None
+        if self._grounder is None:
+            if target_point is None:
+                return ToolResult(
+                    data={
+                        "error": "Provide target_point=[row, col] when Molmo is unavailable",
+                        "phase": "localize",
+                    },
+                    capture_observation=False,
+                )
+            return self._transfer_from_pixels(
+                observation,
+                target_point,
+                destination,
+                clearance_z,
+                relation,
+                destination_point,
+            )
+        if target is None and target_point is None:
+            return ToolResult(
+                data={
+                    "error": "Provide target or target_point=[row, col]",
+                    "phase": "localize",
+                },
+                capture_observation=False,
+            )
+        return self._transfer_from_descriptions(
+            observation,
+            target,
+            destination,
+            target_point,
+            destination_point,
+            clearance_z,
+            relation,
+        )
+
+    def _transfer_from_descriptions(
+        self,
+        observation: RGBDFrameRef,
+        target: str | None,
+        destination: str,
+        target_point: list[int] | None,
+        destination_point: list[int] | None,
+        clearance_z: float | None,
+        relation: Literal["in", "on"],
+    ) -> ToolResult:
         step = observation.step
         suffix = "_high" if observation.resolution == "high" else ""
         image_bytes = self.state.load_bytes(
@@ -347,7 +379,7 @@ class TransferSkill:
         self,
         image: bytes,
         world: np.ndarray,
-        description: str,
+        description: str | None,
         point: list[int] | None,
         measure: str,
         approach_xyz: list[float] | None,
@@ -374,7 +406,7 @@ class TransferSkill:
                 center = np.median(pixels, axis=0)
                 nearest = np.argmin(np.square(pixels - center).sum(axis=1))
                 candidates.append({"source": "SAM3", "point": pixels[nearest].tolist()})
-            assert self._grounder is not None
+            assert self._grounder is not None and description is not None
             grounded = self._grounder.ground(image, description)
             self._check_cancelled()
             if (
