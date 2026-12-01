@@ -31,12 +31,13 @@ import json
 import queue
 import re
 import time
-from collections.abc import AsyncIterable, Callable
+from collections.abc import AsyncIterable, Awaitable, Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
+from rpent.code_policy.toolkit import CodePolicyTools
 from rpent.dashboard.events import (
     DashboardEventSink,
     TranscriptEvent,
@@ -175,6 +176,7 @@ class ClaudeCodePlanner(Planner):
         reader = None
         driver = None
         run_task = None
+        background = _BackgroundCell() if isinstance(toolkit, CodePolicyTools) else None
         with (
             artifacts.output_path.open("w") as output,
             artifacts.raw_stream_path.open("w") as raw,
@@ -224,6 +226,7 @@ class ClaudeCodePlanner(Planner):
                         name, result
                     ),
                     run_id=run_id,
+                    background=background,
                 )
                 if run_id is not None:
                     capture = ClaudeTraceCapture(toolkit.state, run_id, prompt, options)
@@ -234,6 +237,7 @@ class ClaudeCodePlanner(Planner):
                     emit=emit,
                     toolkit=toolkit,
                     control=control,
+                    background=background,
                 )
                 if terminal is not None:
                     reader = asyncio.create_task(terminal.read_input())
@@ -299,6 +303,7 @@ class ClaudeCodePlanner(Planner):
                 else 0,
                 "turns_used": toolkit.tool_calls_used,
                 **({"claude_trace": capture.stats} if capture else {}),
+                **({"background_python": background.stats()} if background else {}),
             },
             error=error,
             stop_reason=stop_reason,
@@ -315,6 +320,7 @@ class ClaudeCodePlanner(Planner):
         system_prompt: str | None = None,
         on_tool_result: Callable[[str, ToolResult], None] | None = None,
         run_id: str | None = None,
+        background: _BackgroundCell | None = None,
     ) -> Any:
         allowed = (
             self._allowed_tools.replace(",", " ").split()
@@ -342,6 +348,7 @@ class ClaudeCodePlanner(Planner):
                     toolkit=toolkit,
                     on_tool_result=on_tool_result,
                     run_id=run_id,
+                    background=background,
                 ),
             },
             strict_mcp_config=not toolkit.allow_planner_host_tools,
@@ -400,6 +407,7 @@ class _ClaudeSessionDriver:
         emit: Callable[[Any], None],
         toolkit: Toolkit,
         control: PlannerInteractionControl | None = None,
+        background: _BackgroundCell | None = None,
     ) -> None:
         self._sdk = sdk
         self._options = options
@@ -407,6 +415,7 @@ class _ClaudeSessionDriver:
         self._emit = emit
         self._toolkit = toolkit
         self._control = control
+        self._background = background
         self._client: Any | None = None
         self._turn_done = asyncio.Event()
         self._turn_done.set()
@@ -456,6 +465,8 @@ class _ClaudeSessionDriver:
                 if self._control is not None:
                     self._control.end()
                 try:
+                    if self._background is not None:
+                        await self._background.cancel()
                     await cancel_and_wait(self._toolkit.cancel_active_and_wait)
                 except Exception as exc:
                     self.cleanup_complete = False
@@ -511,6 +522,8 @@ class _ClaudeSessionDriver:
             return 0
         self._recorder.interrupt_requested = True
         try:
+            if self._background is not None:
+                await self._background.cancel()
             await self._client.interrupt()
             # The SDK acknowledgement can precede old tool request completion.
             await asyncio.wait_for(self._turn_done.wait(), timeout=15)
@@ -823,42 +836,171 @@ class _Recorder:
 # ---------------------------------------------------------------------------
 
 
+class _BackgroundCell:
+    """Keep at most one submitted cell until Claude collects its result."""
+
+    def __init__(self) -> None:
+        self.task: asyncio.Task[dict[str, Any]] | None = None
+        self._collecting = False
+        self._started = 0.0
+        self._completed = 0.0
+        self._submitted = 0
+        self._collected = 0
+        self._unblocked_s = 0.0
+
+    def start(self, call: Callable[[], Awaitable[dict[str, Any]]]) -> None:
+        self._started = time.monotonic()
+        self._completed = 0.0
+        self._submitted += 1
+
+        async def run() -> dict[str, Any]:
+            try:
+                return await call()
+            finally:
+                self._completed = time.monotonic()
+
+        self.task = asyncio.create_task(run())
+
+    async def collect(self) -> dict[str, Any]:
+        if self.task is None or self._collecting:
+            return _tool_result_to_mcp(
+                ToolResult(data={"error": "No background cell to collect"})
+            )
+        self._collecting = True
+        joined = time.monotonic()
+        task = self.task
+        try:
+            result = await asyncio.shield(task)
+            self._collected += 1
+            self._unblocked_s += max(0.0, min(joined, self._completed) - self._started)
+            return result
+        finally:
+            if task.done():
+                self.task = None
+            self._collecting = False
+
+    async def cancel(self) -> None:
+        task = self.task
+        if task is not None:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            self.task = None
+
+    def stats(self) -> dict[str, int | float]:
+        return {
+            "submitted": self._submitted,
+            "collected": self._collected,
+            "unblocked_s": round(self._unblocked_s, 3),
+        }
+
+
 def _build_rpent_server(
     sdk: Any,
     *,
     toolkit: Toolkit,
     on_tool_result: Callable[[str, ToolResult], None] | None = None,
     run_id: str | None = None,
+    background: _BackgroundCell | None = None,
 ) -> Any:
     sdk_tools = []
+    pending_result: ToolResult | None = None
+    foreground_calls = 0
+
+    def save_result(_name: str, result: ToolResult) -> None:
+        nonlocal pending_result
+        pending_result = result
+
     for declaration in toolkit.list_tools():
         name = declaration.name
         description = declaration.description
         input_schema = substitute(declaration.input_schema)
+        if background is not None and name == "python":
+            input_schema["properties"]["background"] = {
+                "type": "boolean",
+                "default": False,
+            }
+            description += (
+                "\nUse background=true for a long cell if you can plan an independent "
+                "step while it runs. The reply acknowledges submission only. "
+                'Collect the actual result with python(code="") before acting on its '
+                "outcome, starting another cell, or ending the task. Use ordinary "
+                "synchronous calls when the next decision needs the resulting observation."
+            )
 
         async def run_tool(
             args: dict[str, Any],
             *,
             tool_name: str = name,
         ) -> dict[str, Any]:
-            arguments = args or {}
-            if run_id is None:
-                result = await execute_tool(toolkit, tool_name, arguments)
-                if on_tool_result is not None:
-                    on_tool_result(tool_name, result)
-                return _tool_result_to_mcp(result)
-            try:
-                meta = server["instance"].request_context.meta
-            except LookupError:
-                meta = None
-            return await _run_captured_tool(
-                toolkit,
-                tool_name,
-                arguments,
-                run_id,
-                getattr(meta, "claudecode/toolUseId", None),
-                on_tool_result=on_tool_result,
+            nonlocal foreground_calls, pending_result
+            arguments = dict(args or {})
+            defer = (
+                arguments.pop("background", False)
+                if background is not None and tool_name == "python"
+                else False
             )
+            if background is not None and background.task is not None:
+                if tool_name == "python" and arguments == {"code": ""} and not defer:
+                    reply = await background.collect()
+                    if pending_result is not None and background.task is None:
+                        if on_tool_result is not None:
+                            on_tool_result(tool_name, pending_result)
+                        pending_result = None
+                    return reply
+                return _tool_result_to_mcp(
+                    ToolResult(
+                        data={
+                            "error": 'Collect the running cell with python(code="") first',
+                        }
+                    )
+                )
+            tool_use_id = None
+            if run_id is not None:
+                try:
+                    meta = server["instance"].request_context.meta
+                except LookupError:
+                    meta = None
+                tool_use_id = getattr(meta, "claudecode/toolUseId", None)
+            acknowledge = (
+                _tool_result_to_mcp(ToolResult(data={"status": "submitted"}))
+                if defer
+                else None
+            )
+
+            async def invoke() -> dict[str, Any]:
+                notify = save_result if defer else on_tool_result
+                if run_id is not None:
+                    return await _run_captured_tool(
+                        toolkit,
+                        tool_name,
+                        arguments,
+                        run_id,
+                        tool_use_id,
+                        on_tool_result=notify,
+                        sent_feedback=acknowledge,
+                    )
+                result = await execute_tool(toolkit, tool_name, arguments)
+                if notify is not None:
+                    notify(tool_name, result)
+                return _tool_result_to_mcp(result)
+
+            if background is not None and acknowledge is not None:
+                if foreground_calls:
+                    return _tool_result_to_mcp(
+                        ToolResult(
+                            data={
+                                "error": "Wait for the current tool call before submitting a background cell",
+                            }
+                        )
+                    )
+                pending_result = None
+                background.start(invoke)
+                return acknowledge
+            foreground_calls += 1
+            try:
+                return await invoke()
+            finally:
+                foreground_calls -= 1
 
         run_tool.__name__ = f"rpent_{name}"
         sdk_tools.append(sdk.tool(name, description, input_schema)(run_tool))
@@ -875,6 +1017,7 @@ async def _run_captured_tool(
     tool_use_id: str | None,
     *,
     on_tool_result: Callable[[str, ToolResult], None] | None = None,
+    sent_feedback: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     state = toolkit.state
     source_ids = {"claude.run_id": run_id}
@@ -925,15 +1068,16 @@ async def _run_captured_tool(
             },
         )
         raise
+    recorded_feedback = sent_feedback if sent_feedback is not None else feedback
     state.update_tool_call(
         tool_id,
         feedback=Payload(
             "claude.sdk_tool_result",
-            feedback,
+            recorded_feedback,
             completeness="complete",
             base64_paths={
                 f"/content/{i}/data": ""
-                for i, block in enumerate(feedback["content"])
+                for i, block in enumerate(recorded_feedback["content"])
                 if block["type"] == "image"
             },
         ),

@@ -35,6 +35,7 @@ from rpent.memory import MemoryManager
 from rpent.planner.base import exploration_handoff
 from rpent.planner.claude_code import (
     ClaudeCodePlanner,
+    _BackgroundCell,
     _build_rpent_server,
     _ClaudeSessionDriver,
     _Recorder,
@@ -302,6 +303,73 @@ def test_in_process_mcp_bridge_maps_schema_dispatch_and_errors() -> None:
     assert response["is_error"] is True
     assert [block["type"] for block in response["content"]] == ["text", "image"]
     assert response["content"][1]["mimeType"] == "image/png"
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+def test_background_python_returns_before_motion_and_drains(tmp_path, cancel):
+    class Robot(Toolkit):
+        @tool
+        def move(self) -> ToolResult:
+            """Wait for the simulated action to reach its target."""
+            started.set()
+            for _ in range(500):
+                self.raise_if_cancelled()
+                if resume.wait(0.01):
+                    break
+            return ToolResult(data={"value": 42}, capture_observation=False)
+
+    started = threading.Event()
+    resume = threading.Event()
+    robot = Robot(
+        state=EnvState(tmp_path), dashboard_events=RecordingSink(), memory=None
+    )
+    robot.add_tool(robot.move)
+    args = Namespace(
+        policy_mode="code", code_timeout_s=6, code_max_calls=8, no_images=True
+    )
+    observed = []
+
+    async def drive(policy):
+        background = _BackgroundCell()
+        server = _build_rpent_server(
+            FakeSdkTools(),
+            toolkit=policy,
+            on_tool_result=lambda name, result: observed.append((name, result)),
+            background=background,
+        )
+        [python] = server["tools"]
+        try:
+            submission = await python(
+                {"code": "print(robo.move()['value'])", "background": True}
+            )
+            assert json.loads(submission["content"][0]["text"]) == {
+                "status": "submitted"
+            }
+            assert await asyncio.to_thread(started.wait, 2)
+            rejected = await python({"code": "raise Exception('Second cell ran')"})
+            assert rejected["is_error"]
+            assert not observed
+            if cancel:
+                await asyncio.wait_for(background.cancel(), timeout=3)
+                assert background.task is None
+                assert policy.tool_calls_used == 1
+                assert not observed
+                return
+            collection = asyncio.create_task(python({"code": ""}))
+            await asyncio.sleep(0)
+            assert not collection.done()
+            resume.set()
+            feedback = await collection
+            assert json.loads(feedback["content"][0]["text"])["stdout"] == "42\n"
+            assert policy.tool_calls_used == 1
+            assert len(observed) == 1
+            assert background.stats()["collected"] == 1
+        finally:
+            resume.set()
+            await background.cancel()
+
+    with planner_policy(robot, args, tmp_path, {}) as (policy, _):
+        asyncio.run(drive(policy))
 
 
 def test_successful_fake_sdk_stream_accounts_for_finish_and_hides_image_payload(

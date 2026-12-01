@@ -112,6 +112,11 @@ RPent terminates the current code cell and ends the planning session.
 When available, use ``request_scene_reset`` and ``request_operator_verdict``
 as separate planner tools so human input can arrive outside the cell timeout.
 
+With Claude Code, ``python(code=..., background=True)`` returns while the
+cell runs, so Claude can keep planning. Claude calls ``python(code="")``
+to collect the result before starting another cell. Use a synchronous call
+if the next decision depends on an observation from the cell.
+
 
 Inspect a Run
 -------------

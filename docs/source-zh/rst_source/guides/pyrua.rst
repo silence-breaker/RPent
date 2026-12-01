@@ -64,6 +64,8 @@ Python 可以导入标准库和 NumPy，并在会话的临时目录写入文件�
 
 如果工具集提供 ``request_scene_reset`` 或 ``request_operator_verdict``，请让规划器单独调用这些工具，等待人工输入的时间由工具自身管理。
 
+使用 Claude Code 时，``python(code=..., background=True)`` 会在代码运行期间返回，Claude 可以继续规划。启动下一段代码前，Claude 先调用 ``python(code="")`` 取回结果。下一步需要查看这段代码产生的观测时，使用同步调用。
+
 
 查看运行记录
 ------------
