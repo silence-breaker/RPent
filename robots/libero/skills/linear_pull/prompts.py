@@ -28,8 +28,11 @@ SEMANTIC_HANDLE_INPUT = (
 PULL_RECOVERY = """
 If localization asks for a face_point, retry with a flat patch beside the
 handle on the same moving panel. If log.result reports needs_continuation,
-inspect the new observation and recovery data. Use the reported stage, target
-and gripper state to continue with bounded primitives while the target is valid.
+inspect the current pose, aperture, stage and verified travel. During approach,
+keep the gripper open and use move_to or move_pose to reach a clear contact
+pose before closing. Continue a held pull with gripper=1 and check front
+motion. If the grip was lost, re-localize on the current frame before regrasping.
+After release, check native termination and inspect the panel if still active.
 """
 
 LINEAR_PULL = (

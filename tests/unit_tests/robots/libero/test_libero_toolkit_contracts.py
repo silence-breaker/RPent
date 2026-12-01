@@ -45,7 +45,7 @@ from rpent.memory import MemoryManager
 from rpent.prompt.utils import Numbered
 from rpent.robots import RunConfig
 from rpent.robots.runtime import select_runtime_components
-from rpent.session import EnvState
+from rpent.session import EnvState, StepRecord
 from rpent.tools import Toolkit, ToolResult, tool
 from rpent.tools.common import CommonTools
 from rpent.utils import templates
@@ -71,8 +71,8 @@ EVALUATION_TOOLS = COMMON_TOOLS | {
 }
 
 
-def _record(step_idx: int = 0) -> SimpleNamespace:
-    return SimpleNamespace(step_idx=step_idx, terminated=False)
+def _record(step_idx: int = 0) -> StepRecord:
+    return StepRecord(step_idx=step_idx, state={})
 
 
 def _tool_names(robot_toolkit: Toolkit) -> set[str]:
@@ -292,6 +292,12 @@ def test_generic_localization_is_registered_with_libero_observations(
     assert after_action == ToolResult(
         data={**expected_view.data, "agent_elapsed_s": 0.5}, images=expected_view.images
     )
+    partial_result = {"status": "needs_continuation", "phase": "descend"}
+    after_stall = tk.get_env_state(
+        command={"action": "transfer"}, result=partial_result, elapsed_s=0.5
+    )
+    assert "Stopped at descend" in after_stall.data["next_action"]
+    assert "log.result" in after_stall.data["next_action"]
 
     selected = tk.execute_tool(
         "back_project",
@@ -799,6 +805,34 @@ def test_pinned_segment_does_not_fall_back_to_another_resolution(tmp_path):
     )
     result = primitives.segment(state=state, step=0, point=[1, 2], resolution="high")
     assert result.data["error"] == "complete segment artifacts not found"
+
+
+def test_pick_place_reports_the_open_gripper_and_targets_after_a_stall():
+    pose = {"states": [0.0, 0.0, 0.2, 0.0, 0.0, 0.0, 0.04, -0.04]}
+    env = SimpleNamespace(
+        terminated=False,
+        truncated=False,
+        step=lambda action: (pose, 0.0, False, False, {}),
+    )
+    primitives = toolkit.libero_tools.LiberoPrimitives(
+        env=env, model=None, sam3_client=None, check_cancelled=lambda: None
+    )
+    primitives.set_obs(pose)
+    result = primitives.pick_place(
+        step=0, pick_xyz=[0, 0, 0.03], place_xyz=[0.1, 0, 0.1], clearance_z=0.2
+    )
+
+    assert result.capture_observation
+    assert result.data["status"] == "needs_continuation"
+    assert result.data["phase"] == "descend"
+    assert result.data["moves"][-1]["final_dist_m"] == pytest.approx(0.17)
+    assert result.data["recovery"] == {
+        "pick_xyz": [0, 0, 0.03],
+        "place_xyz": [0.1, 0, 0.1],
+        "clearance_z": pytest.approx(0.2),
+        "target_yaw": None,
+        "gripper_command": -1,
+    }
 
 
 @pytest.mark.parametrize(

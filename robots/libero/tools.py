@@ -879,6 +879,17 @@ class LiberoPrimitives:
             }
             if error is not None:
                 result["error"] = error
+            if not (result["terminated"] or result["truncated"]):
+                result["status"] = "needs_continuation"
+                result["recovery"] = {
+                    "pick_xyz": pick.tolist(),
+                    "place_xyz": place.tolist(),
+                    "clearance_z": high,
+                    "target_yaw": target_yaw,
+                    "gripper_command": 1
+                    if phase in ("lift", "transfer", "lower")
+                    else -1,
+                }
             return ToolResult(data=result)
 
         def move(

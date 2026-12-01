@@ -317,6 +317,17 @@ class LiberoToolkit(Toolkit):
                 f"Episode ended. Call finish with status={status!r}; "
                 "further motion is invalid."
             )
+        elif not (record.terminated or record.truncated):
+            if result.get("status") == "needs_continuation":
+                out.data["next_action"] = (
+                    f"Stopped at {result['phase']}. Inspect the current observation "
+                    "and log.result before continuing with a primitive or re-localizing."
+                )
+            elif result.get("interrupted"):
+                out.data["next_action"] = (
+                    "Motion may have advanced. Use view_env_state to inspect "
+                    "the current pose and grip before continuing."
+                )
         if result.get("interrupted"):
             out.data.update(result)
         return out
