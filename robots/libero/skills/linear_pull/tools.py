@@ -555,7 +555,7 @@ class LinearPullSkill:
             move = primitives.move_to(
                 xyz=target.tolist(),
                 gripper=1,
-                tol=0.006,
+                tol=0.010,
                 step_clip=0.008,
                 max_steps=90,
             ).data
