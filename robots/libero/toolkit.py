@@ -32,7 +32,10 @@ from PIL import Image
 
 from robots.libero import tools as libero_tools
 from robots.libero.prompts.code_policy import SKILL_SELECTION
-from robots.libero.skills.linear_pull.prompts import LINEAR_PULL_CAPABILITY
+from robots.libero.skills.linear_pull.prompts import (
+    LINEAR_PULL_CAPABILITY,
+    SEMANTIC_PULL_CAPABILITY,
+)
 from robots.libero.skills.linear_pull.tools import LinearPullSkill
 from robots.libero.skills.transfer.prompts import (
     SEMANTIC_TRANSFER_CAPABILITY,
@@ -72,10 +75,8 @@ class LiberoToolkit(Toolkit):
         policy_kind: str | None = "vla",
         generic_tools: bool = False,
         geometry_grounder: VisualGrounder | None = None,
-        transfer_grounder: VisualGrounder | None = None,
-        enable_pick_place: bool = False,
+        skill_grounder: VisualGrounder | None = None,
         enable_depth_probe: bool = False,
-        enable_pull_skill: bool = False,
     ) -> None:
         if mode not in {"evaluation", "exploration"}:
             raise ValueError(f"unsupported LIBERO toolkit mode: {mode!r}")
@@ -102,22 +103,20 @@ class LiberoToolkit(Toolkit):
         self.init_primitives(runtime_kwargs=runtime_kwargs)
         self._register_libero_tools(
             generic_tools=generic_tools,
-            enable_pick_place=enable_pick_place,
             enable_depth_probe=enable_depth_probe,
         )
-        if enable_pick_place and not generic_tools:
-            transfer = TransferSkill(
-                state=state,
-                primitives=self._primitives,
-                sam3_client=runtime_kwargs["sam3_client"],
-                grounder=transfer_grounder,
-                check_cancelled=self.raise_if_cancelled,
-            )
-            self.add_tool(transfer.transfer_from_image)
-            if transfer_grounder is not None:
-                self.add_tool(transfer.transfer)
-        if enable_pull_skill:
-            self.add_tool(LinearPullSkill(state, self._primitives).pull_from_image)
+        transfer = TransferSkill(
+            state=state,
+            primitives=self._primitives,
+            sam3_client=sam3,
+            grounder=skill_grounder,
+            check_cancelled=self.raise_if_cancelled,
+        )
+        pull = LinearPullSkill(state, self._primitives, grounder=skill_grounder)
+        if skill_grounder is None:
+            self.add_tools((transfer.transfer_from_image, pull.pull_from_image))
+        else:
+            self.add_tools((transfer.transfer, pull.pull))
         self._geometry = None
         if generic_tools:
             from components.tools.rgbd.back_project import back_project
@@ -170,7 +169,7 @@ class LiberoToolkit(Toolkit):
     # Registration
     # ------------------------------------------------------------------
     def _register_libero_tools(
-        self, *, generic_tools: bool, enable_pick_place: bool, enable_depth_probe: bool
+        self, *, generic_tools: bool, enable_depth_probe: bool
     ) -> None:
         for definition in iter_tools(libero_tools):
             if definition.name == "probe_depth" and not enable_depth_probe:
@@ -185,7 +184,7 @@ class LiberoToolkit(Toolkit):
         )
         for definition in iter_tools(self._primitives):
             if definition.name == "pick_place":
-                if enable_pick_place:
+                if self._policy_kind is None:
                     self.add_tool(definition.with_handler(self._pick_place))
                 continue
             if generic_tools and definition.name == "segment":
@@ -359,6 +358,7 @@ class LiberoToolkit(Toolkit):
                     f"robo.{name}": description
                     for name, description in (
                         ("pull_from_image", LINEAR_PULL_CAPABILITY),
+                        ("pull", SEMANTIC_PULL_CAPABILITY),
                         ("transfer_from_image", TRANSFER_CAPABILITY),
                         ("transfer", SEMANTIC_TRANSFER_CAPABILITY),
                     )

@@ -22,6 +22,14 @@ from robots.libero.prompts import code_policy as code_parts
 from robots.libero.prompts import evaluate as evaluate_parts
 from robots.libero.prompts import explore as explore_parts
 from robots.libero.prompts import user as user_parts
+from robots.libero.skills.linear_pull.prompts import (
+    LINEAR_PULL_CAPABILITY,
+    SEMANTIC_PULL_CAPABILITY,
+)
+from robots.libero.skills.transfer.prompts import (
+    SEMANTIC_TRANSFER_CAPABILITY,
+    TRANSFER_CAPABILITY,
+)
 from rpent.prompt.utils import PromptNode
 
 
@@ -35,9 +43,27 @@ def system_prompt(
         variables.get("mode", "eval") == "explore"
         and variables.get("policy_kind") != "wam"
     ):
-        return explore_parts.system_prompt(variables)
-
-    return evaluate_parts.system_prompt(variables)
+        prompt = explore_parts.system_prompt(variables)
+    else:
+        prompt = evaluate_parts.system_prompt(variables)
+    if "libero_semantic_skills" in variables:
+        transfer, pull = (
+            (
+                f"`transfer`. {SEMANTIC_TRANSFER_CAPABILITY}",
+                f"`pull`. {SEMANTIC_PULL_CAPABILITY}",
+            )
+            if variables["libero_semantic_skills"]
+            else (
+                f"`transfer_from_image`. {TRANSFER_CAPABILITY}",
+                f"`pull_from_image`. {LINEAR_PULL_CAPABILITY}",
+            )
+        )
+        prompt["Tabletop skills"] = (
+            f"{code_parts.SKILL_SELECTION}\n"
+            "Get the current frame reference from `view_env_state` (observations).\n"
+            f"{transfer}\n{pull}"
+        )
+    return prompt
 
 
 def code_system_prompt(variables: Mapping[str, object] | None = None) -> PromptNode:
@@ -46,12 +72,7 @@ def code_system_prompt(variables: Mapping[str, object] | None = None) -> PromptN
     return code_parts.system_prompt(
         policy_kind=variables.get("policy_kind", "vla"),
         depth_probe=bool(variables.get("libero_depth_probe")),
-        pull_skill=bool(variables.get("libero_pull_skill")),
-        semantic_transfer=bool(variables.get("libero_semantic_transfer")),
-        transfer_skill=bool(
-            variables.get("libero_transfer_skill")
-            and not (variables.get("generic_tools") or variables.get("geometry"))
-        ),
+        semantic_skills=bool(variables.get("libero_semantic_skills")),
         overview_images=bool(
             variables.get("code_policy_images", True)
             and not (variables.get("generic_tools") or variables.get("geometry"))
