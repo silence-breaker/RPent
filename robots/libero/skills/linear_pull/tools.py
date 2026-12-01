@@ -16,7 +16,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Annotated
 
 import numpy as np
@@ -24,6 +24,12 @@ from pydantic import Field
 from scipy.spatial.transform import Rotation
 
 from components.tools.rgbd.observation import RGBDFrameRef
+from robots.libero.skills.linear_pull.prompts import (
+    LINEAR_PULL,
+    LINEAR_PULL_CAPABILITY,
+    SEMANTIC_PULL,
+)
+from robots.libero.skills.registry import SkillBinding, SkillContext
 from robots.libero.tools import LiberoPrimitives, recorded_rgbd_frame
 from rpent.tools import ToolResult, tool
 from rpent.utils.rpc import RpcError
@@ -203,54 +209,40 @@ class LinearPullSkill:
         self._primitives = primitives
         self._grounder = grounder
 
-    @tool(name="pull_from_image")
-    def pull_from_image(
-        self,
-        observation: RGBDFrameRef,
-        handle_point: Annotated[list[int], Field(min_length=2, max_length=2)],
-        face_point: Annotated[list[int], Field(min_length=2, max_length=2)]
-        | None = None,
-        travel_m: Annotated[float, Field(ge=0.035, le=0.22)] = 0.18,
-    ) -> ToolResult:
-        """Grasp a visible horizontal bar on a sliding front and pull it outward.
-
-        Args:
-            observation: Current calibrated agentview RGB-D frame reference.
-            handle_point: [row, col] centered on the exposed handle bar.
-            face_point: Optional [row, col] on the same moving front. Use when
-                automatic plane fitting returns an ambiguity.
-            travel_m: Upper bound on the pull distance in metres.
-        """
-        world = self._current_world(observation)
-        if isinstance(world, ToolResult):
-            return world
-        return self._pull_from_pixels(world, handle_point, face_point, travel_m)
-
     @tool(name="pull")
     def pull(
         self,
         observation: RGBDFrameRef,
-        handle: Annotated[str, Field(min_length=1, max_length=256, pattern=r"\S")],
+        handle: Annotated[str, Field(min_length=1, max_length=256, pattern=r"\S")]
+        | None = None,
         handle_point: Annotated[list[int], Field(min_length=2, max_length=2)]
         | None = None,
         face_point: Annotated[list[int], Field(min_length=2, max_length=2)]
         | None = None,
         travel_m: Annotated[float, Field(ge=0.035, le=0.22)] = 0.18,
     ) -> ToolResult:
-        """Locate a described horizontal handle on a sliding front and pull outward.
+        """Grasp a visible horizontal handle on a sliding front and pull outward.
 
         Args:
             observation: Current calibrated agentview RGB-D frame reference.
-            handle: Describe the handle, including which sliding panel it belongs to.
-            handle_point: Confirmed [row, col] on the handle in this frame, if needed.
-            face_point: Optional [row, col] on the same moving front.
+            handle: Describe the handle and its sliding panel when using Molmo.
+            handle_point: Confirmed [row, col] on the handle. Required without
+                Molmo and takes precedence over handle.
+            face_point: Optional [row, col] on the same front if plane fitting is ambiguous.
             travel_m: Upper bound on the pull distance in metres.
         """
         world = self._current_world(observation)
         if isinstance(world, ToolResult):
             return world
         if handle_point is None:
-            assert self._grounder is not None
+            if self._grounder is None:
+                return self._localization_error(
+                    "Provide handle_point=[row, col] when Molmo is unavailable"
+                )
+            if handle is None:
+                return self._localization_error(
+                    "Provide handle or handle_point=[row, col]"
+                )
             suffix = "_high" if observation.resolution == "high" else ""
             image = self._state.load_bytes(
                 f"agentview{suffix}.png", step=observation.step
@@ -574,3 +566,14 @@ class LinearPullSkill:
         ):
             return None
         return observed
+
+
+def bind_pull(context: SkillContext) -> SkillBinding:
+    """Bind the linear pull tool and describe its active localization inputs."""
+    skill = LinearPullSkill(
+        context.state, context.primitives, grounder=context.grounder
+    )
+    guide = LINEAR_PULL if context.grounder is None else SEMANTIC_PULL
+    return SkillBinding(
+        replace(skill.pull, description=guide.strip()), LINEAR_PULL_CAPABILITY
+    )

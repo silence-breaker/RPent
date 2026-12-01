@@ -20,6 +20,7 @@ import hashlib
 import re
 from collections.abc import Iterable
 from dataclasses import dataclass
+from dataclasses import field as dataclass_field
 from pathlib import Path
 from typing import Any
 
@@ -62,6 +63,7 @@ FIELDS = frozenset(
         "index-url",
         "extra-index-urls",
         "index-strategy",
+        "runtime",
     }
 )
 _FULL_COMMIT = re.compile(r"^[0-9a-f]{40}$")
@@ -93,6 +95,7 @@ class Component:
     extra_index_urls: tuple[str, ...]
     index_strategy: str | None
     manifest_sha256: str
+    runtime: dict[str, Any] = dataclass_field(default_factory=dict)
 
     @property
     def manifest_path(self) -> Path:
@@ -212,6 +215,11 @@ def load_component(path: Path, kind: str) -> Component:
             f"{path}: unknown field(s): {', '.join(unknown)}; "
             f"expected {', '.join(sorted(FIELDS))}"
         )
+    runtime = data.get("runtime", {})
+    if "runtime" in data and (kind != "robot" or not isinstance(runtime, dict)):
+        raise InstallConfigError(
+            f"{path}: 'runtime' must be a robot configuration table"
+        )
     expected_name = f"{prefix(kind)}{path.parent.name}"
     name = data.get("name")
     if not isinstance(name, str) or not name:
@@ -273,6 +281,7 @@ def load_component(path: Path, kind: str) -> Component:
         extra_index_urls=_string_list(data, "extra-index-urls", path),
         index_strategy=index_strategy,
         manifest_sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
+        runtime=runtime,
     )
 
 

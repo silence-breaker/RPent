@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Callable
+from dataclasses import replace
 from io import BytesIO
 from time import perf_counter
 from typing import TYPE_CHECKING, Annotated, Any, Literal
@@ -29,6 +30,12 @@ from pydantic import Field
 
 from components.tools.rgbd.observation import RGBDFrameRef
 from robots.libero import tools as libero_tools
+from robots.libero.skills.registry import SkillBinding, SkillContext
+from robots.libero.skills.transfer.prompts import (
+    SEMANTIC_TRANSFER,
+    TRANSFER_CAPABILITY,
+    TRANSFER_SKILL,
+)
 from rpent.tools import ToolResult, tool
 from rpent.utils.rpc import RpcError
 
@@ -434,3 +441,20 @@ class TransferSkill:
         return details.get(
             "measurement", {"error": details.get("world_error")}
         ), candidates
+
+
+def bind_transfer(context: SkillContext) -> SkillBinding | None:
+    """Bind the transfer tool to the session's active perception services."""
+    if context.sam3_client is None:
+        return None
+    skill = TransferSkill(
+        state=context.state,
+        primitives=context.primitives,
+        sam3_client=context.sam3_client,
+        grounder=context.grounder,
+        check_cancelled=context.check_cancelled,
+    )
+    guide = TRANSFER_SKILL if context.grounder is None else SEMANTIC_TRANSFER
+    return SkillBinding(
+        replace(skill.transfer, description=guide.strip()), TRANSFER_CAPABILITY
+    )

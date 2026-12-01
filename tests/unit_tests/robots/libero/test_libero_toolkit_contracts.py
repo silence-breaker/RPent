@@ -21,6 +21,7 @@ import json
 import re
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
@@ -34,6 +35,9 @@ from components.models.sam3.client import Sam3Result
 from robots.libero import robot_spec, toolkit
 from robots.libero.observations import LiberoGeometryObservations
 from robots.libero.prompts import evaluate
+from robots.libero.skills import registry
+from robots.libero.skills.linear_pull.tools import LinearPullSkill
+from robots.libero.skills.registry import SkillBinding
 from robots.libero.skills.transfer.tools import TransferSkill
 from rpent.cli.policy import configure_policy, planner_policy
 from rpent.dashboard.events import NullDashboardEventSink
@@ -42,7 +46,7 @@ from rpent.prompt.utils import Numbered
 from rpent.robots import RunConfig
 from rpent.robots.runtime import select_runtime_components
 from rpent.session import EnvState
-from rpent.tools import Toolkit, ToolResult
+from rpent.tools import Toolkit, ToolResult, tool
 from rpent.tools.common import CommonTools
 from rpent.utils import templates
 
@@ -63,7 +67,7 @@ EVALUATION_TOOLS = COMMON_TOOLS | {
     "back_project",
     "probe_depth",
     "transfer",
-    "pull_from_image",
+    "pull",
 }
 
 
@@ -477,6 +481,7 @@ def test_rgbd_menu_preserves_the_planners_task_and_memory_instructions(settings)
 @pytest.mark.parametrize("enable_semantic", [False, True])
 @pytest.mark.parametrize("policy_mode", ["tools", "code"])
 @pytest.mark.parametrize("generic", [False, True])
+@pytest.mark.parametrize("no_images", [False, True])
 def test_libero_skill_entry_points_match_planner_guidance(
     tmp_path,
     monkeypatch,
@@ -484,6 +489,7 @@ def test_libero_skill_entry_points_match_planner_guidance(
     enable_semantic,
     policy_mode,
     generic,
+    no_images,
 ):
     monkeypatch.setattr(
         templates, "default_variables", lambda: {"output_dir": str(tmp_path)}
@@ -501,7 +507,7 @@ def test_libero_skill_entry_points_match_planner_guidance(
     parser.add_argument("--memory-dir")
     parser.add_argument("--policy-mode", default=policy_mode)
     parser.add_argument("--no-am", action="store_true")
-    parser.set_defaults(code_timeout_s=10, code_max_calls=10, no_images=False)
+    parser.set_defaults(code_timeout_s=10, code_max_calls=10, no_images=no_images)
     spec.add_cli_args(parser, False)
     argv = ["--suite", "libero_object", "--task", "0"]
     if policy_mode == "code":
@@ -521,9 +527,7 @@ def test_libero_skill_entry_points_match_planner_guidance(
         dashboard_events=NullDashboardEventSink(),
         state_output_dir=tmp_path,
     )
-    expected = (
-        {"transfer", "pull"} if enable_semantic else {"transfer", "pull_from_image"}
-    )
+    expected = {"transfer", "pull"}
     skill_names = {"transfer", "pull", "transfer_from_image", "pull_from_image"}
     tools = _tool_names(robot)
     assert tools & skill_names == expected
@@ -539,11 +543,15 @@ def test_libero_skill_entry_points_match_planner_guidance(
         assert {
             definition.name for definition in declarations
         } & skill_names == expected
+        by_name = {definition.name: definition for definition in declarations}
+        assert (
+            "describe target and destination" in by_name["transfer"].description
+        ) is enable_semantic
+        assert ("Describe the handle" in by_name["pull"].description) is enable_semantic
         prompt = spec.prompts.render("system", variables=variables)
-    for name in skill_names:
-        assert bool(re.search(rf"robo\.{name}\b|`{name}`", prompt)) is (
-            name in expected
-        )
+    if policy_mode == "code":
+        for name in skill_names:
+            assert bool(re.search(rf"robo\.{name}\b", prompt)) is (name in expected)
     with robot.state.record_step(state={}, extras={"episode_id": "test"}):
         robot.state.save("agentview.png", np.zeros((4, 6, 3), dtype=np.uint8))
         robot.state.save("agentview_world.npz", np.ones((4, 6, 3)))
@@ -551,6 +559,66 @@ def test_libero_skill_entry_points_match_planner_guidance(
     assert set(overview.data["available_skills"]) == {
         f"robo.{name}" for name in expected
     }
+
+
+def test_configured_custom_skill_uses_the_same_registration_and_prompt(
+    tmp_path, monkeypatch, fake_single_arm_primitives
+):
+    monkeypatch.setattr("rpent.utils.logging._output_dir", tmp_path)
+    load = registry.load_component
+
+    def load_with_custom_skill(path, kind):
+        component = load(path, kind)
+        return replace(component, runtime={**component.runtime, "skills": ["inspect"]})
+
+    monkeypatch.setattr(registry, "load_component", load_with_custom_skill)
+    monkeypatch.setattr(
+        toolkit.libero_tools,
+        "LiberoPrimitives",
+        fake_single_arm_primitives.for_robot(toolkit.libero_tools.LiberoPrimitives),
+    )
+    monkeypatch.setattr(toolkit.libero_tools, "dump_state", lambda *a, **kw: _record())
+
+    def bind_inspect(context):
+        @tool(readonly=True)
+        def custom_inspect() -> ToolResult:
+            """Read the current recorded step."""
+            return ToolResult(data={"step": context.state.latest_step})
+
+        return SkillBinding(custom_inspect, "Inspect the current step.")
+
+    robot = toolkit.LiberoToolkit(
+        runtime_kwargs={"env": object(), "sam3_client": object()},
+        dashboard_events=NullDashboardEventSink(),
+        memory=None,
+        state_output_dir=tmp_path / "state",
+        skill_factories={"inspect": bind_inspect},
+    )
+    assert {"transfer", "pull"}.isdisjoint(_tool_names(robot))
+    with robot.state.record_step(state={}, extras={"episode_id": "test"}):
+        robot.state.save("agentview.png", np.zeros((4, 6, 3), dtype=np.uint8))
+        robot.state.save("agentview_world.npz", np.ones((4, 6, 3)))
+    overview = robot.initial_planner_observation(requested=True)
+    assert overview.data["available_skills"] == {
+        "robo.custom_inspect": "Inspect the current step."
+    }
+    args = argparse.Namespace(
+        policy_mode="code", code_timeout_s=10, code_max_calls=10, no_images=True
+    )
+    with planner_policy(robot, args, tmp_path, {"policy_mode": "code"}) as (
+        provider,
+        variables,
+    ):
+        prompt = robot_spec.get_robot_spec().prompts.render(
+            "system", variables=variables
+        )
+        assert "robo.custom_inspect" in prompt
+        assert "Read the current recorded step" in prompt
+        assert provider.initial_planner_observation() is None
+        result = provider.execute_tool(
+            "python", {"code": "print(robo.custom_inspect()['step'])"}
+        )
+        assert result.data["stdout"] == "0\n"
 
 
 def test_toolkit_modes_construct_with_fake_primitives(
@@ -577,14 +645,14 @@ def test_toolkit_modes_construct_with_fake_primitives(
     )
 
     evaluation = toolkit.LiberoToolkit(
-        runtime_kwargs={"env": object()},
+        runtime_kwargs={"env": object(), "sam3_client": object()},
         dashboard_events=NullDashboardEventSink(),
         memory=MemoryManager(tmp_path / "evaluation-memory"),
         mode="evaluation",
         state_output_dir=tmp_path / "evaluation",
     )
     exploration = toolkit.LiberoToolkit(
-        runtime_kwargs={"env": object()},
+        runtime_kwargs={"env": object(), "sam3_client": object()},
         dashboard_events=NullDashboardEventSink(),
         memory=MemoryManager(
             tmp_path / "exploration-memory",
@@ -650,6 +718,7 @@ def test_initial_rgbd_frame_requires_matching_projection(tmp_path):
     robot = object.__new__(toolkit.LiberoToolkit)
     robot._state = state
     robot._tools = {}
+    robot._skill_summaries = {}
     result = robot.initial_planner_observation(requested=True)
     assert result.data["image_size"] == [4, 6]
     assert result.data["observation"] == {
@@ -659,12 +728,13 @@ def test_initial_rgbd_frame_requires_matching_projection(tmp_path):
         "resolution": "low",
     }
     assert "skill_guidance" not in result.data
-    robot._tools["pull_from_image"] = toolkit.LinearPullSkill.pull_from_image
-    robot._tools["transfer"] = toolkit.TransferSkill.transfer
+    robot._tools["pull"] = LinearPullSkill.pull
+    robot._tools["transfer"] = TransferSkill.transfer
+    robot._skill_summaries.update(pull="Pull summary", transfer="Transfer summary")
     result = robot.initial_planner_observation(requested=True)
     assert "task instruction" in result.data["skill_guidance"]
     assert set(result.data["available_skills"]) == {
-        "robo.pull_from_image",
+        "robo.pull",
         "robo.transfer",
     }
 
@@ -792,6 +862,7 @@ def test_transfer_rejections_preserve_the_observation_step(tmp_path):
     Toolkit.__init__(
         robot, state=state, memory=None, dashboard_events=NullDashboardEventSink()
     )
+    robot._skill_summaries = {}
     robot._primitives = SimpleNamespace(
         env=SimpleNamespace(terminated=False, truncated=False),
         segment=lambda **_: ToolResult(data={"error": "No reliable mask"}),

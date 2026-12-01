@@ -17,3 +17,18 @@ requires = [
 env_conflicts = ["robot-franka", "robot-dual_franka", "robot-robotwin"]
 
 dependencies = []
+
+[runtime]
+# Skill IDs select the factories bound to this LIBERO toolkit.
+skills = ["transfer", "pull"]
+
+[runtime.tools]
+# LIBERO-owned tools. RPent attaches session, Python, memory and MCP tools separately.
+observation = ["view_env_state", "view_camera_meta", "back_project", "segment", "probe_depth"]
+motion = ["move_to", "move_pose", "rotate_wrist", "rotate_pitch", "set_gripper", "release"]
+no_action_model = ["pick_place"]
+vla = ["pi0_pick", "pi0_doubled"]
+wam = ["wam_act"]
+exploration = ["reset"]
+# Geometry and direct action require their corresponding CLI options.
+optional = ["geometry", "execute_action"]

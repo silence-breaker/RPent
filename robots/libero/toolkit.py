@@ -20,7 +20,7 @@ LIBERO primitives (``move_to``, ``pi0_pick``, ``release``, ...) on top.
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import replace
 from functools import partial
 from io import BytesIO
@@ -32,13 +32,11 @@ from PIL import Image
 
 from robots.libero import tools as libero_tools
 from robots.libero.prompts.code_policy import SKILL_SELECTION
-from robots.libero.skills.linear_pull.prompts import (
-    LINEAR_PULL_CAPABILITY,
-    SEMANTIC_PULL_CAPABILITY,
+from robots.libero.skills.registry import (
+    SkillContext,
+    SkillFactory,
+    configured_skill_factories,
 )
-from robots.libero.skills.linear_pull.tools import LinearPullSkill
-from robots.libero.skills.transfer.prompts import TRANSFER_CAPABILITY
-from robots.libero.skills.transfer.tools import TransferSkill
 from rpent.dashboard.events import DashboardEventSink
 from rpent.session import EnvState, StepRecord
 from rpent.session.env_capture import CapturingEnvClient
@@ -73,6 +71,7 @@ class LiberoToolkit(Toolkit):
         generic_tools: bool = False,
         geometry_grounder: VisualGrounder | None = None,
         skill_grounder: VisualGrounder | None = None,
+        skill_factories: Mapping[str, SkillFactory] | None = None,
     ) -> None:
         if mode not in {"evaluation", "exploration"}:
             raise ValueError(f"unsupported LIBERO toolkit mode: {mode!r}")
@@ -80,6 +79,7 @@ class LiberoToolkit(Toolkit):
         generic_tools = generic_tools or geometry_grounder is not None
         if generic_tools and sam3 is None:
             raise ValueError("Generic localization requires a SAM3 client.")
+        factories = configured_skill_factories(skill_factories)
         self._state_output_dir = Path(state_output_dir or get_output_dir())
         state = EnvState(self._state_output_dir)
         super().__init__(
@@ -98,16 +98,19 @@ class LiberoToolkit(Toolkit):
         self._session_attempt: int = 1
         self.init_primitives(runtime_kwargs=runtime_kwargs)
         self._register_libero_tools(generic_tools=generic_tools)
-        transfer = TransferSkill(
+        context = SkillContext(
             state=state,
             primitives=self._primitives,
             sam3_client=sam3,
             grounder=skill_grounder,
             check_cancelled=self.raise_if_cancelled,
         )
-        self.add_tool(transfer.transfer)
-        pull = LinearPullSkill(state, self._primitives, grounder=skill_grounder)
-        self.add_tool(pull.pull if skill_grounder is not None else pull.pull_from_image)
+        self._skill_summaries: dict[str, str] = {}
+        for factory in factories:
+            if binding := factory(context):
+                self.add_tool(binding.tool)
+                if binding.tool.name in self._tools:
+                    self._skill_summaries[binding.tool.name] = binding.summary
         self._geometry = None
         if generic_tools:
             from components.tools.rgbd.back_project import back_project
@@ -343,11 +346,7 @@ class LiberoToolkit(Toolkit):
                     continue
                 skills = {
                     f"robo.{name}": description
-                    for name, description in (
-                        ("pull_from_image", LINEAR_PULL_CAPABILITY),
-                        ("pull", SEMANTIC_PULL_CAPABILITY),
-                        ("transfer", TRANSFER_CAPABILITY),
-                    )
+                    for name, description in self._skill_summaries.items()
                     if name in self._tools
                 }
                 return ToolResult(
