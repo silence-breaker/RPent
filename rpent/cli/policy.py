@@ -62,7 +62,6 @@ def planner_policy(
         yield toolkit, prompt_vars
         return
 
-    feedback = getattr(args, "code_feedback", "legacy")
     with ExitStack() as stack:
         policy = CodePolicyTools(
             toolkit,
@@ -70,17 +69,13 @@ def planner_policy(
             timeout_s=args.code_timeout_s,
             max_calls=args.code_max_calls,
             include_images=not args.no_images,
-            compact_feedback=feedback == "compact",
-            stream_feedback=feedback == "stream",
         )
         stack.callback(policy.close)
         yield (
             policy,
             {
                 **prompt_vars,
-                "compact_code_feedback": feedback != "legacy",
-                "stream_code_feedback": feedback == "stream",
-                "code_feedback_images": not args.no_images,
+                "code_policy_images": not args.no_images,
                 "code_policy_api": code_policy_api_reference(policy.robot_tools()),
             },
         )

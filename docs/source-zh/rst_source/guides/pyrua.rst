@@ -41,7 +41,7 @@ PyRUA 模式支持 ``api``、``claude_code``、``codex`` 和 ``gemini_cli`` 规�
      --planner claude_code --model deepseek-v4.1-flash-1017 \
      --policy-mode code --no-am
 
-标准 LIBERO 使用 SAM3 与 RGB-D 定位，再调用原生的运动和夹爪工具执行动作。动作回复包含状态。需要查看图像时，调用 ``robo.view_env_state(step=-1)``。
+LIBERO 使用 SAM3 与 RGB-D 定位，再调用原生的运动和夹爪工具。启用图像时，Claude Code 首轮会收到已记录的场景概览。后续可用 ``robo.view_env_state(step=-1)`` 查看观测步和 PNG 文件名，再调用 ``robo.request_image(step, artifact)`` 发送选定的图像。每个代码片段最多发送两张 PNG，总大小上限为 2 MiB。
 
 RoboDojo 也支持 ``--policy-mode code --no-am``，动作由原生 ARX-X5 控制接口执行。环境配置见 :doc:`../simulators/robodojo`。
 
@@ -50,7 +50,7 @@ RoboDojo 也支持 ``--policy-mode code --no-am``，动作由原生 ARX-X5 控�
 
 规划器通过 ``python(code)`` 提交代码，用 ``robo.<tool_name>(argument=value)`` 调用机器人工具。用 ``print(...)`` 显示结果，变量可在后续代码片段中复用。
 
-Python 可以导入标准库和 NumPy，并在会话的临时目录写入文件。沙箱隔离 worker 与宿主机的工作区、环境变量和网络。规划器的 Shell 权限独立配置。
+Python 可以导入标准库和 NumPy，并在会话的临时目录写入文件。沙箱隔离 worker 与宿主机的工作区、环境变量和网络。此模式下，Claude Code 的内置 Shell 和文件工具关闭。
 
 每段代码默认限时 120 秒（含工具调用），最多调用 100 次机器人工具，可分别用 ``--code-timeout-s`` 和 ``--code-max-calls`` 调整。调用 ``robo.finish(...)`` 并成功返回结束标记后，RPent 停止当前代码片段并结束本次规划。
 

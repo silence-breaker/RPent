@@ -199,12 +199,6 @@ def _build_argparser() -> argparse.ArgumentParser:
         help="Maximum robot tool calls per Python cell in code policy mode.",
     )
     ap.add_argument(
-        "--code-feedback",
-        choices=("legacy", "compact", "stream"),
-        default="legacy",
-        help="Cell feedback: automatic images, compact status, or compact status with an initial observation.",
-    )
-    ap.add_argument(
         "--model",
         default=None,
         help="Model id. For the 'api' planner, prefix the provider "
@@ -241,10 +235,8 @@ def _build_argparser() -> argparse.ArgumentParser:
     ap.add_argument(
         "--no-images",
         action="store_true",
-        help="Never send image bytes to the model (api planner only). "
-        "Use for text-only models that reject image input "
-        "(e.g. 400 \"message type 'image_url' is not supported\"); "
-        "read_image then returns the image name instead, with a notice.",
+        help="Omit image bytes from API planner requests. With --policy-mode "
+        "code, disable the initial observation image and robo.request_image.",
     )
     ap.add_argument(
         "--planner-timeout-s",
@@ -1038,7 +1030,6 @@ def main() -> int:
         "policy_mode": args.policy_mode,
         "code_timeout_s": args.code_timeout_s,
         "code_max_calls": args.code_max_calls,
-        "code_feedback": args.code_feedback,
         "elapsed_s": round(elapsed, 1),
         "finish": finish_result,
         "error": agent_error,

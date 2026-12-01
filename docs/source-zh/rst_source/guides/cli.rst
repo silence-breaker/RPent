@@ -66,7 +66,7 @@
      - 外部 MCP 配置文件（YAML）路径，其中的 ``mcp_servers`` 会自动注册到当前机器人的 ``toolkit`` 中；支持在线规划器，``flash`` 会拒绝此参数。参见 :ref:`external-mcp-servers`。
    * - ``--no-images``
      - ``false``
-     - 省略发给 API 规划器的图像。在 ``--policy-mode code`` 下，所有受支持的规划器收到的 Python 执行结果都省略工具图像。
+     - 省略发给 API 规划器的图像。在 ``--policy-mode code`` 下关闭首帧图像和 ``robo.request_image``。
    * - ``--claude-code-max-budget-usd``
      - ``—``
      - Claude Code 美元预算；默认取 ``MAX_BUDGET_USD`` 或 10。

@@ -45,7 +45,7 @@ destination=<receiving opening description>). Include appearance or spatial
 context needed to distinguish similar instances. It checks visual identity and
 measures the grasp and release using the referenced frame before moving.
 On needs_confirmation, use the returned evidence and candidate_artifact.
-In compact feedback, attach that PNG in the same cell with
+When image feedback is available, attach that PNG in the same cell with
 robo.request_image(step=result["step"], artifact=result["candidate_artifact"])
 when candidate_artifact is available.
 Continue with the same reference and the confirmed target_point or

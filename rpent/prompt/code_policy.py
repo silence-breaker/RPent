@@ -44,16 +44,9 @@ inspect the images before continuing. Recorded reads do not capture a
 new scene: use the environment's observation tools to refresh when required.
 """
 
-INITIAL_READ = """
-Start by reading the current observation with `robo.view_env_state(step=-1)`
-if registered.
-"""
-LEGACY_FEEDBACK = """
-The latest returned tool images are attached when images are enabled. A later
-state-changing call replaces earlier images.
-"""
-
-COMPACT_FEEDBACK = """
+CELL_FEEDBACK = """
+When an initial recorded observation is supplied, use its task and observation
+to begin. Otherwise read the current scene with the registered observation tools.
 Keep phases in a single cell when numeric results can guide the next action.
 Retain the full robot results in Python. Report the phase outcome, key values and
 any blocking error with print; the outer feedback includes only the last tool's
@@ -65,12 +58,6 @@ Attach evidence with robo.request_image(step=observation_step, artifact=png_name
 Use a PNG name from the same recorded step and check the request result. Other
 calls attach no images. Each cell can attach two unique images, in request order,
 up to 2 MiB total. The feedback labels each image with its step, name and dimensions.
-"""
-
-STREAM_FEEDBACK = """
-When the initial recorded observation is supplied, use its task and image to
-start the first task phase immediately. Use Python tools for observations,
-geometry and actions. Call the next tool directly and keep output to results.
 """
 
 SCORING = """
@@ -98,22 +85,11 @@ current state before recovering; never automatically replay an interrupted cell.
 """
 
 
-def system_prompt(
-    *,
-    compact_feedback: bool = False,
-    include_images: bool = True,
-    stream_feedback: bool = False,
-) -> dict[str, PromptNode]:
+def system_prompt(*, include_images: bool = True) -> dict[str, PromptNode]:
     """Return execution rules shared by every code policy."""
-    feedback = COMPACT_FEEDBACK if compact_feedback else LEGACY_FEEDBACK
-    if compact_feedback and include_images:
-        feedback += EXPLICIT_IMAGES
-    if stream_feedback:
-        feedback += STREAM_FEEDBACK
     return {
-        "How you control the robot": CONTROL
-        + ("" if stream_feedback else INITIAL_READ),
-        "Cell feedback": feedback,
+        "How you control the robot": CONTROL,
+        "Cell feedback": CELL_FEEDBACK + (EXPLICIT_IMAGES if include_images else ""),
         "How the episode is scored": SCORING,
         "Workspace and execution limits": EXECUTION_LIMITS,
     }

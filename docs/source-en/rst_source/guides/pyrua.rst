@@ -15,7 +15,7 @@ The workflow consists of three steps:
 1. The planner decides **what to do** and submits a Python code cell.
 2. The Python runtime executes the cell, while the robot toolkit handles
    each ``robo.<tool_name>(...)`` call.
-3. RPent returns the execution output and latest tool result to the
+3. RPent returns the execution output and a summary of the latest tool result to the
    planner, which then determines the next step.
 
 Run a Task
@@ -64,9 +64,11 @@ server or pass ``--sam3-endpoint`` to reuse one.
      --planner claude_code --model deepseek-v4.1-flash-1017 \
      --policy-mode code --no-am
 
-The standard LIBERO controller uses SAM3 and RGB-D localization, then
-native motion and gripper tools. Its action replies carry state. Call
-``robo.view_env_state(step=-1)`` when you need images.
+LIBERO uses SAM3 and RGB-D localization with native motion and gripper tools.
+With images enabled, Claude Code receives the recorded overview in its first
+turn. To send a later image, use the step and PNG name from
+``robo.view_env_state(step=-1)`` with ``robo.request_image(step, artifact)``.
+Each cell can send up to two PNGs totaling 2 MiB.
 
 RoboDojo also supports ``--policy-mode code --no-am`` using native ARX-X5
 controls. See :doc:`../simulators/robodojo` for its setup.
@@ -80,8 +82,8 @@ values; variables remain available in subsequent cells.
 
 Python can import the standard library and NumPy and write to the session's
 scratch directory. The sandbox separates the worker from the host workspace,
-environment variables and network. Planner shell permissions are configured
-separately.
+environment variables and network. Claude Code runs with its built-in shell
+and file tools disabled in this mode.
 
 Each cell has a default timeout of 120 seconds, including tool calls,
 and allows up to 100 robot tool calls. These limits can be adjusted
