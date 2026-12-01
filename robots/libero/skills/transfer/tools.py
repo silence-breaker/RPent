@@ -82,7 +82,7 @@ class TransferSkill:
         matching = [label for label in labels if f" {label} " in words]
         if len(matching) == 1:
             destination = matching[0]
-        source_role = "adaptive_grasp" if relation == "on" else "top_grasp"
+        source_role = "adaptive_grasp"
         destination_role = (
             "support_surface" if relation == "on" else "container_opening"
         )
@@ -125,12 +125,16 @@ class TransferSkill:
         measurements: dict[str, dict[str, Any]],
         clearance_z: float | None,
     ) -> ToolResult:
-        if "support_surface" in measurements:
-            grasp, support = (
-                measurements["adaptive_grasp"],
-                measurements["support_surface"],
-            )
-            pick = np.asarray(grasp["xyz"])
+        grasp = measurements["adaptive_grasp"]
+        pick = np.asarray(grasp["xyz"])
+        destination_role = (
+            "support_surface"
+            if "support_surface" in measurements
+            else "container_opening"
+        )
+        place = np.asarray(measurements[destination_role]["xyz"])
+        place[:2] += pick[:2] - grasp.get("center_xy", pick[:2])
+        if destination_role == "support_surface":
             source_height = grasp.get("support_z")
             if source_height is None:
                 return ToolResult(
@@ -140,17 +144,13 @@ class TransferSkill:
                     },
                     capture_observation=False,
                 )
-            place = np.asarray(support["xyz"])
-            place[:2] += pick[:2] - grasp.get("center_xy", pick[:2])
             place[2] += pick[2] - source_height + 0.012
-            return self._execute_transfer(
-                step,
-                {"top_grasp": pick.tolist(), "support_surface": place.tolist()},
-                clearance_z,
-                target_yaw=grasp.get("yaw"),
-            )
-        poses = {role: measurement["xyz"] for role, measurement in measurements.items()}
-        return self._execute_transfer(step, poses, clearance_z)
+        return self._execute_transfer(
+            step,
+            {"top_grasp": pick.tolist(), destination_role: place.tolist()},
+            clearance_z,
+            target_yaw=grasp.get("yaw"),
+        )
 
     def _transfer_frame_error(self, observation: RGBDFrameRef) -> ToolResult | None:
         record = self.state.latest_record()
@@ -253,7 +253,8 @@ class TransferSkill:
                 this frame. Required without Molmo and takes precedence over target.
             destination_point: Confirmed [row, col] on the receiving object.
             clearance_z: Optional travel height in metres for the route.
-            relation: Use "in" for containment and "on" for placement on a support.
+            relation: Use "in" for containment in an open receptacle and "on"
+                for resting on a support such as a plate or shelf. Pass it explicitly.
         """
         if error := self._transfer_frame_error(observation):
             return error
@@ -310,7 +311,7 @@ class TransferSkill:
         world = self.state.load(f"{observation.camera}_world{suffix}.npz", step=step)
         evidence = {}
         measurements = {}
-        source_role = "adaptive_grasp" if relation == "on" else "top_grasp"
+        source_role = "adaptive_grasp"
         destination_role = (
             "support_surface" if relation == "on" else "container_opening"
         )

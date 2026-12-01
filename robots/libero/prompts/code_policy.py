@@ -18,9 +18,12 @@ from rpent.prompt.utils import PromptNode
 
 SKILL_SELECTION = (
     "Use the task instruction and current observation to select an available "
-    "skill whose preconditions match the next task step. Call it as soon as the "
-    "inputs are known. Use motion or perception primitives for unsupported "
-    "steps and to continue from a skill's partial result."
+    "skill whose preconditions match the next task step. When the initial "
+    "recorded observation identifies the inputs, pass its observation field "
+    "directly to the skill in the first cell. It measures its own geometry. "
+    "Read view_env_state().observations in the cell when a current reference "
+    "is needed. Use motion or perception primitives for unsupported steps "
+    "and to continue from a skill's partial result."
 )
 
 CONTROL = """

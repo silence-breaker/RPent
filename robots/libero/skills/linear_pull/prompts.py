@@ -15,8 +15,9 @@
 """Planner guidance for the LIBERO linear pull skill."""
 
 LINEAR_PULL_CAPABILITY = (
-    "Move a sliding panel outward by its visible horizontal handle. "
-    "Use the current calibrated agentview observation."
+    "Open a sliding panel by pulling its visible bar handle. Use the current "
+    "calibrated agentview observation. A horizontal bar in the scene can appear "
+    "steeply slanted in the image."
 )
 
 PULL_RECOVERY = """
@@ -28,8 +29,10 @@ and gripper state to continue with bounded primitives while the target is valid.
 
 LINEAR_PULL = (
     LINEAR_PULL_CAPABILITY
-    + "\nPass handle_point=[row, col] on the handle of the requested panel.\n"
-    + PULL_RECOVERY
+    + "\nPass handle_point=[row, col] at the midpoint of the bar on the "
+    "requested panel. The skill fits the front plane and estimates the pull "
+    "direction from depth. Use the default travel unless the task calls for "
+    "a partial pull.\n" + PULL_RECOVERY
 )
 SEMANTIC_PULL = (
     LINEAR_PULL_CAPABILITY
