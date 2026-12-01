@@ -32,33 +32,29 @@ LIBERO 在步记录中保存机械臂位姿、夹爪开度、动作结果和环�
 | 消费方 | 数据 |
 | --- | --- |
 | Python cell | 结构化的工具结果。通过 `view_env_state` 读取记录和图像工件名，通过感知工具读固定帧。 |
-| Claude planner | `stream` 模式在首轮附带任务与校准概览。后续回包给出 cell 输出、观测 step、终止状态和最近工具摘要。 |
+| Claude planner | 启用图像时，LIBERO 首轮附带任务、校准概览和已注册技能。后续回包提供 cell 输出、最新观测 step、终止状态和最近工具摘要。 |
 | 评测与回放 | 观测、工具调用、轨迹和分阶段计时保存在本次运行目录。 |
 
-| `--code-feedback` | 行为 |
-| --- | --- |
-| `legacy`（默认） | 返回 cell 执行结果，工具产生的图像会按回包预算自动附上。 |
-| `compact` | 返回精简输出、观测 step、终止状态和最近工具摘要。Planner 用 `robo.request_image(step, artifact)` 显式选图。 |
-| `stream` | 沿用紧凑回包，在首轮附带校准概览。环境报告原生成功后，运行时调用 `finish`。 |
+在 `--policy-mode code` 下，planner 用 `robo.request_image(step, artifact)` 从已记录的观测选图。每个 cell 可附带最多两张 PNG，合计上限 2 MiB。`--no-images` 关闭首帧图像和显式选图。LIBERO 无动作模型评测以环境的 `terminated` 判定成功。Cell 产生新的原生成功观测后，运行时可调用 `finish`。Claude 的 `Bash`、`Read`、`Write`、`Glob`、`Grep` 等宿主工具在 code policy 中固定关闭。 [反馈策略](../rpent/code_policy/toolkit.py) · [原生成功判定](../robots/libero/toolkit.py) · [Claude 接入](../rpent/planner/claude_code.py)
 
-显式选图每个 cell 最多两张 PNG，合计上限 2 MiB。三种回包模式都关闭 Claude 的宿主命令和文件工具。LIBERO 无动作模型评测以环境的 `terminated` 判定成功。 [反馈策略](../rpent/code_policy/toolkit.py) · [原生成功判定](../robots/libero/toolkit.py) · [Claude 接入](../rpent/planner/claude_code.py)
-
-在需要对同一帧检查多个像素时，可用 `--libero-depth-probe` 启用只读的 `robo.probe_depth(observation, points, windows)`。单批最多 32 个命名点或区域，共用一次坐标图加载。录制帧上的 25 点回放中，耗时中位数从 532.67 ms 降至 22.14 ms，XYZ 一致。四组联机配对的 planner 等待均增加，因此这个工具仍按需开启。 [批量测量实现](../robots/libero/tools.py)
+LIBERO 默认注册只读工具 `probe_depth`，Python cell 中可直接调用 `robo.probe_depth(observation, points, windows)`。需要检查同一帧上的多个像素时，单批最多可提交 32 个命名点或区域，共用一次坐标图加载。录制帧上的 25 点回放中，耗时中位数从 532.67 ms 降至 22.14 ms，XYZ 一致。同一批早期联机实验的四组配对中，planner 等待均增加。 [批量测量实现](../robots/libero/tools.py)
 
 ## 搬运技能
 
 搬运提示和组合工具集中在 `robots/libero/skills/transfer/`。LIBERO Toolkit 管理工具注册、调度和动作观测，技能复用分割、坐标测量和 `pick_place`。Planner 根据任务选择目标、目的地和放置关系。 [技能提示](../robots/libero/skills/transfer/prompts.py) · [组合工具](../robots/libero/skills/transfer/tools.py) · [底层运动](../robots/libero/tools.py)
 
-| 入口 | 用户配置与 planner 输入 | 定位方式 |
-| --- | --- | --- |
-| `robo.transfer_from_image` | 开启 `--libero-transfer-skill`。传入当前观测、目标点、目的地名称和关系 `in` 或 `on`。可用 `destination_point` 指定接收物。 | SAM3 和 RGB-D 估计抓取位姿，以及容器开口或支撑面。 |
-| `robo.transfer` | 再提供 `--molmo-endpoint`。传入当前观测、目标描述和目的地描述，可继续使用像素入口。 | 本地 Molmo 返回描述对应的图像坐标，SAM3 返回目标掩码。两者一致后用同一份 RGB-D 数据计算位姿。 |
+LIBERO 根据 `component.toml` 中的 `runtime.skills` 装配搬运和直线拉动。`runtime.tools` 列出原语及其可用条件。搬运统一通过 `robo.transfer` 调用，技能按是否连接 Molmo 选择定位方式。Planner 按任务决定是否使用技能。 [组件清单](../robots/libero/component.toml) · [技能装配](../robots/libero/skills/registry.py)
 
-两种入口都检查当前 episode 和 step。像素入口使用 `on` 时，会根据同一份掩码检查可见薄沿与内部深度，测量出可夹取的边缘后计算夹爪偏航。夹持后先短抬检查，再按夹持点相对物体中心的偏移补偿释放位置。支撑面或抓取几何不明确时返回定位原因。语义入口用于容器开口，定位有分歧时返回 `needs_confirmation` 和标注图。Planner 可为同一帧确认 `target_point` 或 `destination_point`。 [搬运实现](../robots/libero/skills/transfer/tools.py) · [抓取几何与运动原语](../robots/libero/tools.py)
+| 启动配置 | `robo.transfer` 的输入 | 定位方式 |
+| --- | --- | --- |
+| 未配置 Molmo | 传入当前观测、`target_point=[row, col]`、目的地名称和关系 `in` 或 `on`。可用 `destination_point` 指定接收物。 | SAM3 和 RGB-D 估计抓取位姿，以及容器开口或支撑面。 |
+| 提供 `--molmo-endpoint` | 传入当前观测、`target` 描述或已确认的 `target_point`、目的地描述和关系 `in` 或 `on`。 | 对未确认的像素，Molmo 返回图像坐标，SAM3 返回掩码。两者一致后用同一份 RGB-D 数据计算位姿。 |
+
+两种定位方式都检查当前 episode 和 step。使用 `on` 时，技能根据掩码检查可见薄沿与内部深度，并根据测得的抓取点计算夹爪偏航和释放位置。语义定位有分歧时，`transfer` 返回 `needs_confirmation` 和标注图。Planner 可在同一帧确认 `target_point` 或 `destination_point`，然后继续调用 `transfer`。 [搬运实现](../robots/libero/skills/transfer/tools.py) · [抓取几何与运动原语](../robots/libero/tools.py)
 
 ## 直线拉动技能
 
-在 `--policy-mode code --no-am` 下用 `--libero-pull-skill` 开启 `robo.pull_from_image`。`stream` 首帧列出当前注册技能及其适用条件。Planner 根据任务目标和所见场景决定哪一步可交给技能，并在输入齐备时调用。Pull 适用于可见的横杆把手和近似竖直、沿法向滑动的面板。Planner 在校准的 `agentview` 中选择横杆中心 `[row, col]`。技能拟合附近的深度数据，根据把手与面板关系确定拉轴。面板有歧义时，可在同一帧补选同一滑动面板的 `face_point`。 [技能提示](../robots/libero/skills/linear_pull/prompts.py) · [几何与控制实现](../robots/libero/skills/linear_pull/tools.py)
+直线拉动适用于可见的横杆把手和近似竖直、沿法向滑动的面板，两种配置均调用 `robo.pull`。未配置 Molmo 时，传入当前校准观测和把手中心 `handle_point=[row, col]`。配置 `--molmo-endpoint` 后，也可用 `handle` 描述把手，Molmo 在同帧上定位横杆，技能再从深度拟合拉轴。已确认的 `handle_point` 优先，用于定位失败后重试。面板有歧义时可补选同一滑动面板上的 `face_point`。 [技能提示](../robots/libero/skills/linear_pull/prompts.py) · [几何与控制实现](../robots/libero/skills/linear_pull/tools.py)
 
 技能根据深度图估计横杆范围和把手下方净空。净空较小时，从横杆侧端接近，沿横杆方向闭合两指。侧夹准备位转腕停滞时，可抬高准备位再尝试一次。常规接近使用 `move_to` 分开下降、前移和接触，下降出现大残差时尝试退回并斜向接近。夹持后检查开度和面板随动。任务仍活跃且技能停止时，`log.result` 提供 `needs_continuation`、停点、目标位姿、夹爪命令和已确认行程。任务成功由环境原生 `terminated` 判定。 [位姿控制](../robots/libero/tools.py)
 
@@ -71,8 +67,8 @@ run_dir=$(mktemp -d /data/wj/RPent/results/agent-async-pro.XXXXXX)
 python -m rpent.cli.main --robot libero --libero-type pro \
     --suite libero_object_lan --task 5 --seed 0 --max-episode-steps 900 \
     --planner claude_code --model deepseek-v4.1-flash-1017 \
-    --policy-mode code --no-am --code-feedback stream \
-    --libero-transfer-skill --max-turns 30 --planner-timeout-s 300 \
+    --policy-mode code --no-am \
+    --max-turns 30 --planner-timeout-s 300 \
     --output-dir "$run_dir"
 ```
 
@@ -95,30 +91,11 @@ LIBERO-PRO 配对覆盖任务扰动下的奶油奶酪盒（`libero_object_task` 
 
 评测读取 transcript 的 `environment_success` 和 `elapsed_s`。Planner 等待用 `stats.elapsed_s` 减去该次会话中 `code_policy/cell_*.json` 的 `elapsed_s` 总和，占比再除以任务端到端时间。Molmo 和 SAM3 在 cell 内的耗时计入端到端时间，可在 `code_policy/calls.jsonl` 的搬运证据中查看。
 
-### 标准 LIBERO 回包模式对照
+### 标准 LIBERO 的搬运技能对照
 
-用 `e6ebc63` 在标准 LIBERO 跑了 18 次联机实验。每个任务选 seed 0、1，各跑 `legacy`、`compact`、`stream` 一次。三个模式均使用 Claude Code `deepseek-v4.1-flash-1017`、`--reasoning-effort none`、`--policy-mode code --no-am` 和相同的宿主工具隔离。搬运技能、Molmo 和批量深度探测关闭。每轮限 30 次 planner 工具调用、300 秒 planner 墙钟和 900 个仿真步。每个任务和 seed 固定用一张 A100，六组覆盖三种模式的六种运行顺序。 [配置与顺序](/data/wj/RPent/results/agent-async-feedback-matrix.0p8O7o/matrix.json) · [启动脚本](/data/wj/RPent/results/agent-async-feedback-matrix.0p8O7o/run_matrix.py)
+基线来自 `e6ebc63` 的六组实验。在 `5a48d52` 用相同的首帧观测和按需返图配置重跑，只增加 `--libero-transfer-skill` 并更换输出目录。两轮的运行时代码、任务、seed、GPU、Claude 模型、工具权限和预算一致。每轮限 30 次 planner 工具调用、300 秒 planner 墙钟和 900 个仿真步。实验使用像素入口，Molmo 和批量深度探测均关闭。 [基线记录](/data/wj/RPent/results/agent-async-feedback-matrix.0p8O7o/summary.csv) · [复测配置](/data/wj/RPent/results/agent-async-stream-skill.I3HtZQ/config.json)
 
-表中每个单元格依次为原生结果、端到端秒数和 planner 等待秒数。
-
-| 任务 | Seed | `legacy` | `compact` | `stream` |
-| --- | ---: | --- | --- | --- |
-| `libero_object` task 5，罐入篮 | 0 | 成功 237.1 / 189.11 | 成功 258.8 / 203.60 | 失败 308.1 / 255.41 |
-| `libero_object` task 5，罐入篮 | 1 | 成功 134.2 / 98.94 | 成功 212.3 / 163.02 | 成功 120.7 / 87.47 |
-| `libero_spatial` task 1，碗放上盘 | 0 | 失败 268.9 / 215.55 | 失败 308.8 / 266.75 | 失败 314.1 / 251.16 |
-| `libero_spatial` task 1，碗放上盘 | 1 | 失败 314.9 / 260.21 | 失败 314.6 / 264.63 | 成功 224.0 / 180.30 |
-| `libero_goal` task 0，打开中层抽屉 | 0 | 失败 313.9 / 281.50 | 成功 281.9 / 236.64 | 失败 314.5 / 289.48 |
-| `libero_goal` task 0，打开中层抽屉 | 1 | 失败 325.1 / 285.13 | 失败 314.0 / 287.45 | 失败 317.0 / 290.35 |
-
-`legacy`、`compact`、`stream` 的原生成功分别为 2/6、3/6、2/6，图像数中位数分别为 18、7.5、7.5 张（含首图）。11 次失败中，10 次触及 300 秒 planner 上限，另一次耗尽 30 次调用预算。18 次运行的最低 planner 等待占比为 72.5%。番茄酱 seed 1 是唯一三个模式都原生成功的配对，`stream` 同时用时最短。成功样本覆盖的任务不同，汇总耗时无法单独用于选定默认模式。 [逐次结果](/data/wj/RPent/results/agent-async-feedback-matrix.0p8O7o/summary.csv)
-
-番茄酱配对的三份初始概览逐像素一致。碗和抽屉配对的初始机械臂状态相同，初始概览有 13.5%–22.1% 的像素发生变化。每组只跑一次，且同一任务的两个 seed 以相同模式开跑。结果保留这两项限制，以及模型采样与并行请求负载带来的波动。
-
-### 标准 LIBERO 的 Stream 与搬运技能
-
-在 `5a48d52` 上重跑上述六组 `stream` 命令，仅增加 `--libero-transfer-skill` 并更换输出目录。两轮的运行时代码、任务、seed、GPU、Claude 模型、工具权限和预算一致。本轮使用像素入口，Molmo 和批量深度探测均关闭。 [配置](/data/wj/RPent/results/agent-async-stream-skill.I3HtZQ/config.json) · [启动脚本](/data/wj/RPent/results/agent-async-stream-skill.I3HtZQ/run_skill.py)
-
-| 任务 | Seed | `stream`<br>原生结果、端到端秒数 / Planner 等待秒数 | `stream + skill`<br>原生结果、端到端秒数 / Planner 等待秒数 | Planner 等待占比<br>开启技能后 | 开启技能后的执行路径 |
+| 任务 | Seed | 基线<br>原生结果、端到端秒数 / Planner 等待秒数 | 开启搬运技能<br>原生结果、端到端秒数 / Planner 等待秒数 | Planner 等待占比<br>开启技能后 | 开启技能后的执行路径 |
 | --- | ---: | --- | --- | ---: | --- |
 | `libero_object` task 5，罐入篮 | 0 | 失败 308.1 / 255.41 | 成功 31.8 / 9.95 | 31.3% | 第 1 个 cell 调用像素搬运并成功 |
 | `libero_object` task 5，罐入篮 | 1 | 成功 120.7 / 87.47 | 成功 50.4 / 26.47 | 52.5% | 第 5 个 cell 调用像素搬运并成功 |
