@@ -1675,20 +1675,20 @@ def _grasp_support_height(
 ) -> float | None:
     """Estimate a horizontal support surface from the RGB-D pixels around the mask."""
     margin = max(2, int(round(min(np.ptp(rows), np.ptp(cols)) * 0.2)))
-    row_slice = slice(max(0, rows.min() - margin), rows.max() + margin + 1)
-    col_slice = slice(max(0, cols.min() - margin), cols.max() + margin + 1)
-    nearby = world_map[row_slice, col_slice][~mask[row_slice, col_slice]]
-    valid = np.isfinite(nearby).all(axis=1) & (np.abs(nearby).sum(axis=1) > 1e-6)
-    heights = nearby[valid, 2]
-    if heights.size < 20:
-        return None
-
-    # The lower quartile separates the support from missed object and rim pixels.
-    low = np.percentile(heights, 25)
-    plane = heights[np.abs(heights - low) <= 0.002]
-    if plane.size < max(20, heights.size * 0.25):
-        return None
-    return float(np.median(plane))
+    # A point mask can cover only the top of an object, leaving its support
+    # outside the first window.
+    for padding in (margin, 2 * margin):
+        row_slice = slice(max(0, rows.min() - padding), rows.max() + padding + 1)
+        col_slice = slice(max(0, cols.min() - padding), cols.max() + padding + 1)
+        nearby = world_map[row_slice, col_slice][~mask[row_slice, col_slice]]
+        valid = np.isfinite(nearby).all(axis=1) & (np.abs(nearby).sum(axis=1) > 1e-6)
+        heights = nearby[valid, 2]
+        if heights.size >= 20:
+            low = np.percentile(heights, 25)
+            plane = heights[np.abs(heights - low) <= 0.002]
+            if plane.size >= max(20, heights.size * 0.25):
+                return float(np.median(plane))
+    return None
 
 
 def _measure_transfer_pose(
