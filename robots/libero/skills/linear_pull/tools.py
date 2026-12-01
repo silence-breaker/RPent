@@ -157,6 +157,47 @@ def _fit_front(face: np.ndarray, center: np.ndarray) -> PullGeometry:
     return PullGeometry(surface, center, axis * np.sign(protrusion), abs(protrusion))
 
 
+def _nearby_handle(
+    world: np.ndarray, point: list[int]
+) -> tuple[list[int], PullGeometry] | None:
+    row, col = point
+    height, width = world.shape[:2]
+    if not (0 <= row < height and 0 <= col < width):
+        return None
+
+    # Require several nearby samples to agree on a single front and handle height.
+    stride = max(1, min(height, width) // 64)
+    candidates = []
+    for dr in (-stride, 0, stride):
+        for dc in (-stride, 0, stride):
+            if dr == dc == 0:
+                continue
+            sample = [row + dr, col + dc]
+            try:
+                geometry = measure_pull_geometry(world, sample)
+            except ValueError:
+                continue
+            candidates.append((dr * dr + dc * dc, sample, geometry))
+    for _, sample, geometry in sorted(candidates, key=lambda candidate: candidate[0]):
+        # A reversed fit can mistake the protrusion for the moving front.
+        if any(
+            float(geometry.axis @ other.axis) < -0.985
+            and abs(float((other.handle - geometry.surface) @ geometry.axis)) < 0.008
+            and abs(float((other.surface - geometry.handle) @ geometry.axis)) < 0.008
+            for _, _, other in candidates
+        ):
+            continue
+        votes = sum(
+            float(geometry.axis @ other.axis) > 0.985
+            and abs(float((other.surface - geometry.surface) @ geometry.axis)) < 0.008
+            and abs(float(other.handle[2] - geometry.handle[2])) < 0.012
+            for _, _, other in candidates
+        )
+        if votes >= 3 and 2 * votes > len(candidates):
+            return sample, geometry
+    return None
+
+
 def _low_handle_grasp(
     world: np.ndarray,
     geometry: PullGeometry,
@@ -300,11 +341,18 @@ class LinearPullSkill:
         face_point: list[int] | None,
         travel_m: float,
     ) -> ToolResult:
+        refined_point = None
         try:
             geometry = measure_pull_geometry(world, handle_point, face_point)
         except ValueError as exc:
-            return self._localization_error(str(exc))
-        return self._pull(geometry, travel_m, _low_handle_grasp(world, geometry))
+            nearby = _nearby_handle(world, handle_point) if face_point is None else None
+            if nearby is None:
+                return self._localization_error(str(exc))
+            refined_point, geometry = nearby
+        result = self._pull(geometry, travel_m, _low_handle_grasp(world, geometry))
+        if refined_point is not None:
+            result.data["refined_handle_point"] = refined_point
+        return result
 
     def _pull(
         self,

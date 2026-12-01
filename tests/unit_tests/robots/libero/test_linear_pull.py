@@ -26,6 +26,7 @@ from robots.libero.skills.linear_pull.tools import (
     LinearPullSkill,
     PullGeometry,
     _low_handle_grasp,
+    _nearby_handle,
     measure_pull_geometry,
 )
 from rpent.session import EnvState
@@ -59,6 +60,26 @@ def test_linear_pull_rejects_a_flat_surface_without_a_handle() -> None:
     world = np.stack((col * 0.002, np.zeros_like(row), 1 + row * 0.002), axis=-1)
     with pytest.raises(ValueError, match="Handle depth is inconsistent"):
         measure_pull_geometry(world, [60, 45], [60, 75])
+
+
+def test_nearby_handle_requires_agreeing_samples() -> None:
+    row, col = np.mgrid[:256, :256]
+    world = np.stack((col * 0.002, np.zeros_like(row), 1 + row * 0.002), axis=-1)
+    selection = [128, 128]
+    assert _nearby_handle(world, selection) is None
+    world[123:134, 129:155, 1] = 0.027
+    assert _nearby_handle(world, selection) is None
+
+    world[123:134, 100:129, 1] = 0.027
+    world[128, 128] = np.nan
+
+    with pytest.raises(ValueError):
+        measure_pull_geometry(world, selection)
+    nearby = _nearby_handle(world, selection)
+    assert nearby is not None
+    point, geometry = nearby
+    assert max(map(abs, np.asarray(point) - selection)) == 4
+    np.testing.assert_allclose(geometry.axis, [0, 1, 0], atol=1e-6)
 
 
 @pytest.mark.parametrize("yaw", [0, 63, -120])
