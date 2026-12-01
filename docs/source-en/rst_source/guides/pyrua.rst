@@ -74,12 +74,14 @@ Use ``robo.probe_depth`` to measure up to 32 named pixels or windows from one
 recorded RGB-D frame. Pass the observation reference from the overview or
 ``robo.view_env_state``.
 
-LIBERO exposes tabletop transfer and linear pull by default. Without a Molmo
-endpoint, the planner gets ``robo.transfer_from_image`` and
-``robo.pull_from_image``, which take pixel selections. Pass
-``--molmo-endpoint`` with the address of a running Molmo server to expose
-``robo.transfer`` and ``robo.pull``, which take descriptions. Both transfer
-tools support ``in`` for a container and ``on`` for a support surface.
+LIBERO exposes ``robo.transfer`` for tabletop transfers. Without Molmo, pass a
+``target_point`` in ``[row, col]`` order. With ``--molmo-endpoint`` pointing
+to a running Molmo server, you can pass a ``target`` description. You can also
+pass ``target_point`` to use a confirmed pixel in the current frame. Use
+``in`` for containers and ``on`` for support surfaces.
+
+For linear pull, LIBERO exposes the pixel-based ``robo.pull_from_image``
+without Molmo, and the description-based ``robo.pull`` with Molmo.
 
 RoboDojo also supports ``--policy-mode code --no-am`` using native ARX-X5
 controls. See :doc:`../simulators/robodojo` for its setup.

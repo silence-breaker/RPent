@@ -26,10 +26,7 @@ from robots.libero.skills.linear_pull.prompts import (
     LINEAR_PULL_CAPABILITY,
     SEMANTIC_PULL_CAPABILITY,
 )
-from robots.libero.skills.transfer.prompts import (
-    SEMANTIC_TRANSFER_CAPABILITY,
-    TRANSFER_CAPABILITY,
-)
+from robots.libero.skills.transfer.prompts import TRANSFER_CAPABILITY
 from rpent.prompt.utils import PromptNode
 
 
@@ -47,21 +44,15 @@ def system_prompt(
     else:
         prompt = evaluate_parts.system_prompt(variables)
     if "libero_semantic_skills" in variables:
-        transfer, pull = (
-            (
-                f"`transfer`. {SEMANTIC_TRANSFER_CAPABILITY}",
-                f"`pull`. {SEMANTIC_PULL_CAPABILITY}",
-            )
+        pull = (
+            f"`pull`. {SEMANTIC_PULL_CAPABILITY}"
             if variables["libero_semantic_skills"]
-            else (
-                f"`transfer_from_image`. {TRANSFER_CAPABILITY}",
-                f"`pull_from_image`. {LINEAR_PULL_CAPABILITY}",
-            )
+            else f"`pull_from_image`. {LINEAR_PULL_CAPABILITY}"
         )
         prompt["Tabletop skills"] = (
             f"{code_parts.SKILL_SELECTION}\n"
             "Get the current frame reference from `view_env_state` (observations).\n"
-            f"{transfer}\n{pull}"
+            f"`transfer`. {TRANSFER_CAPABILITY}\n{pull}"
         )
     return prompt
 

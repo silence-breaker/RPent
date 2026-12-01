@@ -37,10 +37,7 @@ from robots.libero.skills.linear_pull.prompts import (
     SEMANTIC_PULL_CAPABILITY,
 )
 from robots.libero.skills.linear_pull.tools import LinearPullSkill
-from robots.libero.skills.transfer.prompts import (
-    SEMANTIC_TRANSFER_CAPABILITY,
-    TRANSFER_CAPABILITY,
-)
+from robots.libero.skills.transfer.prompts import TRANSFER_CAPABILITY
 from robots.libero.skills.transfer.tools import TransferSkill
 from rpent.dashboard.events import DashboardEventSink
 from rpent.session import EnvState, StepRecord
@@ -108,11 +105,9 @@ class LiberoToolkit(Toolkit):
             grounder=skill_grounder,
             check_cancelled=self.raise_if_cancelled,
         )
+        self.add_tool(transfer.transfer)
         pull = LinearPullSkill(state, self._primitives, grounder=skill_grounder)
-        if skill_grounder is None:
-            self.add_tools((transfer.transfer_from_image, pull.pull_from_image))
-        else:
-            self.add_tools((transfer.transfer, pull.pull))
+        self.add_tool(pull.pull if skill_grounder is not None else pull.pull_from_image)
         self._geometry = None
         if generic_tools:
             from components.tools.rgbd.back_project import back_project
@@ -351,8 +346,7 @@ class LiberoToolkit(Toolkit):
                     for name, description in (
                         ("pull_from_image", LINEAR_PULL_CAPABILITY),
                         ("pull", SEMANTIC_PULL_CAPABILITY),
-                        ("transfer_from_image", TRANSFER_CAPABILITY),
-                        ("transfer", SEMANTIC_TRANSFER_CAPABILITY),
+                        ("transfer", TRANSFER_CAPABILITY),
                     )
                     if name in self._tools
                 }
