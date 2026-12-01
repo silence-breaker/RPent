@@ -28,16 +28,10 @@ from rpent.prompt.utils import PromptNode
 def system_prompt(
     variables: Mapping[str, object] | None = None,
 ) -> PromptNode:
-    """Assemble the LIBERO system prompt for the selected run mode."""
+    """Build the system prompt for direct tool calls in this run mode."""
     variables = variables or {}
-
-    if (
-        variables.get("mode", "eval") == "explore"
-        and variables.get("policy_kind") != "wam"
-    ):
-        prompt = explore_parts.system_prompt(variables)
-    else:
-        prompt = evaluate_parts.system_prompt(variables)
+    parts = explore_parts if variables.get("mode") == "explore" else evaluate_parts
+    prompt = parts.system_prompt(variables)
     prompt["Choosing skills"] = (
         f"{code_parts.SKILL_SELECTION}\n"
         "Get the current frame reference from `view_env_state` (observations)."
@@ -46,15 +40,14 @@ def system_prompt(
 
 
 def code_system_prompt(variables: Mapping[str, object] | None = None) -> PromptNode:
-    """Return operating guidance for Python cells."""
-    variables = variables or {}
+    """Build Python-cell guidance for the selected action model."""
     return code_parts.system_prompt(
-        policy_kind=variables.get("policy_kind", "vla"),
+        policy_kind=(variables or {}).get("policy_kind", "vla"),
     )
 
 
 def user_prompt(variables: Mapping[str, object] | None = None) -> PromptNode:
-    """Assemble the LIBERO user prompt tree."""
+    """Build the first task message for the selected tool interface."""
     variables = variables or {}
 
     if variables.get("policy_mode") == "code":

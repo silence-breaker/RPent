@@ -34,6 +34,7 @@ LINEAR_PULL = (
 SEMANTIC_PULL = (
     LINEAR_PULL_CAPABILITY
     + "\nDescribe the handle, for example 'horizontal handle on the middle drawer'. "
+    "With Molmo connected, handle takes precedence over handle_point. "
     "If localization needs another attempt, confirm the handle on the same "
-    "frame and pass handle_point=[row, col] to reuse that pixel.\n" + PULL_RECOVERY
+    "frame, then pass handle_point=[row, col] alone.\n" + PULL_RECOVERY
 )

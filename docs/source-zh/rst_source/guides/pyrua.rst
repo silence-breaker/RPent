@@ -47,7 +47,7 @@ LIBERO 使用 SAM3 与 RGB-D 定位，再调用原生的运动和夹爪工具。
 
 LIBERO 通过 ``robo.transfer`` 搬运桌面物体。未配置 Molmo 时，用 ``target_point`` 传入 ``[row, col]`` 像素坐标。通过 ``--molmo-endpoint`` 连接已运行的 Molmo 服务后，可用 ``target`` 描述物体，也可用 ``target_point`` 指定已经确认的像素。放入容器用 ``in``，放在支撑面上用 ``on``。
 
-用 ``robo.pull`` 拉动带可见横杆把手的滑动面板。可用 ``handle_point`` 传入 ``[row, col]`` 像素坐标，连接 Molmo 后也可用 ``handle`` 描述把手。已确认的像素优先于描述。
+用 ``robo.pull`` 拉动带可见横杆把手的滑动面板。连接 Molmo 后用 ``handle`` 描述把手，同时传入描述和像素时优先使用描述。未连接 Molmo 或用确认过的像素重试时，只传入 ``handle_point=[row, col]``。
 
 LIBERO 组件清单中的 ``runtime.skills`` 列出启用的技能，``runtime.tools`` 列出机器人工具。规划器看到的是当前运行中可用的工具。
 

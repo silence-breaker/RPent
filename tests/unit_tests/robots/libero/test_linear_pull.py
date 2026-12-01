@@ -131,9 +131,12 @@ def test_pull_hands_off_a_stalled_descent(tmp_path, residual, use_molmo) -> None
         "face_point": [60, 75],
     }
 
+    grounding_calls = []
+
     def ground(image, handle):
         assert image == state.load_bytes("agentview_high.png", step=0)
         assert handle == "horizontal handle on the middle drawer"
+        grounding_calls.append(handle)
         return MolmoResult(found=True, point_xy=(45, 60), image_size=(100, 100))
 
     skill = LinearPullSkill(
@@ -143,9 +146,13 @@ def test_pull_hands_off_a_stalled_descent(tmp_path, residual, use_molmo) -> None
     )
     if use_molmo:
         result = skill.pull(
-            **args, handle="horizontal handle on the middle drawer"
+            **args, handle="horizontal handle on the middle drawer", handle_point=[0, 0]
         ).data
         assert result["handle_point"] == [60, 45]
+        assert len(grounding_calls) == 1
+        retry = skill.pull(**args, handle_point=[60, 45])
+        assert retry.data["status"] == result["status"]
+        assert len(grounding_calls) == 1
     else:
         missing = skill.pull(**args, handle="horizontal handle on the middle drawer")
         assert "handle_point" in missing.data["error"]

@@ -81,8 +81,9 @@ pass ``target_point`` to use a confirmed pixel in the current frame. Use
 ``in`` for containers and ``on`` for support surfaces.
 
 Use ``robo.pull`` to pull a sliding panel by its visible horizontal handle.
-Pass ``handle_point`` in ``[row, col]`` order, or describe the ``handle`` when
-Molmo is connected. A confirmed pixel takes precedence over the description.
+With Molmo connected, describe the ``handle``. The description takes
+precedence when both inputs are supplied. Without Molmo or when retrying
+with a confirmed pixel, pass ``handle_point`` alone in ``[row, col]`` order.
 
 The LIBERO component manifest lists the enabled skills under ``runtime.skills``
 and the robot's tools under ``runtime.tools``. The planner sees the tools

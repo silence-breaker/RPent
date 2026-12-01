@@ -226,23 +226,16 @@ class LinearPullSkill:
         Args:
             observation: Current calibrated agentview RGB-D frame reference.
             handle: Describe the handle and its sliding panel when using Molmo.
+                With Molmo, a description takes precedence over handle_point.
             handle_point: Confirmed [row, col] on the handle. Required without
-                Molmo and takes precedence over handle.
+                Molmo. For a pixel-based retry, supply the point alone.
             face_point: Optional [row, col] on the same front if plane fitting is ambiguous.
             travel_m: Upper bound on the pull distance in metres.
         """
         world = self._current_world(observation)
         if isinstance(world, ToolResult):
             return world
-        if handle_point is None:
-            if self._grounder is None:
-                return self._localization_error(
-                    "Provide handle_point=[row, col] when Molmo is unavailable"
-                )
-            if handle is None:
-                return self._localization_error(
-                    "Provide handle or handle_point=[row, col]"
-                )
+        if self._grounder is not None and handle is not None:
             suffix = "_high" if observation.resolution == "high" else ""
             image = self._state.load_bytes(
                 f"agentview{suffix}.png", step=observation.step
@@ -259,10 +252,16 @@ class LinearPullSkill:
                 or not np.isfinite(grounded.point_xy).all()
             ):
                 return self._localization_error(
-                    "Provide a confirmed handle_point on this frame"
+                    "Confirm the handle on this frame and retry with handle_point alone"
                 )
             col, row = map(round, grounded.point_xy)
             handle_point = [row, col]
+        elif handle_point is None:
+            return self._localization_error(
+                "Provide handle_point=[row, col] when Molmo is unavailable"
+                if self._grounder is None
+                else "Provide handle or handle_point=[row, col]"
+            )
         result = self._pull_from_pixels(world, handle_point, face_point, travel_m)
         result.data["handle_point"] = handle_point
         return result
