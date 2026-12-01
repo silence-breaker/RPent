@@ -58,9 +58,10 @@ def configured_skill_factories(
 ) -> tuple[SkillFactory, ...]:
     """Resolve the manifest's skill IDs against built-in and caller-supplied factories."""
     from robots.libero.skills.linear_pull.tools import bind_pull
+    from robots.libero.skills.push.tools import bind_push
     from robots.libero.skills.transfer.tools import bind_transfer
 
-    factories = {"transfer": bind_transfer, "pull": bind_pull}
+    factories = {"transfer": bind_transfer, "pull": bind_pull, "push": bind_push}
     if extra:
         if duplicates := sorted(factories.keys() & extra.keys()):
             raise ValueError(

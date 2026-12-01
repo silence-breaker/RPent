@@ -37,7 +37,8 @@ from robots.libero.observations import LiberoGeometryObservations
 from robots.libero.prompts import evaluate
 from robots.libero.skills import registry
 from robots.libero.skills.linear_pull.tools import LinearPullSkill
-from robots.libero.skills.registry import SkillBinding
+from robots.libero.skills.push.tools import bind_push
+from robots.libero.skills.registry import SkillBinding, SkillContext
 from robots.libero.skills.transfer.tools import TransferSkill
 from rpent.cli.policy import configure_policy, planner_policy
 from rpent.dashboard.events import NullDashboardEventSink
@@ -68,6 +69,7 @@ EVALUATION_TOOLS = COMMON_TOOLS | {
     "probe_depth",
     "transfer",
     "pull",
+    "push",
 }
 
 
@@ -543,8 +545,8 @@ def test_libero_skill_entry_points_match_planner_guidance(
         dashboard_events=NullDashboardEventSink(),
         state_output_dir=tmp_path,
     )
-    expected = {"transfer", "pull"}
-    skill_names = {"transfer", "pull", "transfer_from_image", "pull_from_image"}
+    expected = {"transfer", "pull", "push"}
+    skill_names = expected | {"transfer_from_image", "pull_from_image"}
     tools = _tool_names(robot)
     assert tools & skill_names == expected
     assert "probe_depth" in _readonly_names(robot)
@@ -615,7 +617,7 @@ def test_configured_custom_skill_uses_the_same_registration_and_prompt(
         state_output_dir=tmp_path / "state",
         skill_factories={"inspect": bind_inspect},
     )
-    assert {"transfer", "pull"}.isdisjoint(_tool_names(robot))
+    assert {"transfer", "pull", "push"}.isdisjoint(_tool_names(robot))
     with robot.state.record_step(state={}, extras={"episode_id": "test"}):
         robot.state.save("agentview.png", np.zeros((4, 6, 3), dtype=np.uint8))
         robot.state.save("agentview_world.npz", np.ones((4, 6, 3)))
@@ -843,6 +845,65 @@ def test_pick_place_reports_the_open_gripper_and_targets_after_a_stall():
         "target_yaw": None,
         "gripper_command": -1,
     }
+
+
+def test_push_stops_at_a_blocked_approach_and_rejects_stale_frames(tmp_path):
+    pose = {"states": [0.0, 0.0, 0.34, 0.0, 0.0, 0.0, 0.0, 0.0]}
+    actions = []
+
+    def step(action):
+        actions.append(action.copy())
+        return pose, 0.0, False, False, {}
+
+    env = SimpleNamespace(
+        terminated=False,
+        truncated=False,
+        step=step,
+        raw_obs=lambda: {
+            "robot0_eef_pos": pose["states"][:3],
+            "robot0_eef_quat": [1.0, 0.0, 0.0, 0.0],
+            "robot0_gripper_qpos": pose["states"][-2:],
+        },
+    )
+    primitives = toolkit.libero_tools.LiberoPrimitives(
+        env=env, model=None, sam3_client=None, check_cancelled=lambda: None
+    )
+    primitives.set_obs(pose)
+    state = EnvState(tmp_path)
+    with state.record_step(state={}, extras={"episode_id": "push"}):
+        state.save("agentview.png", np.zeros((4, 4, 3), dtype=np.uint8))
+        state.save("agentview_world.npz", np.full((4, 4, 3), 0.2))
+        state.save("agentview_depth.npz", np.ones((4, 4)))
+    robot = Toolkit(state=state, memory=None, dashboard_events=NullDashboardEventSink())
+    robot.add_tool(
+        bind_push(
+            SkillContext(state, primitives, None, None, robot.raise_if_cancelled)
+        ).tool
+    )
+    robot.get_env_state = lambda *, command, result, elapsed_s: ToolResult(data=result)
+    args = {
+        "observation": {
+            "episode": "push",
+            "step": 0,
+            "camera": "agentview",
+            "resolution": "low",
+        },
+        "contact_point": [2, 2],
+        "direction_xy": [0.0, 2.0],
+    }
+
+    stale = robot.execute_tool(
+        "push", {**args, "observation": {**args["observation"], "step": 1}}
+    )
+    assert stale.is_error
+    assert not actions
+    stalled = robot.execute_tool("push", args).data
+    assert stalled["phase"] == "approach"
+    assert stalled["status"] == "needs_continuation"
+    assert stalled["push_direction"] == [0.0, 1.0, 0.0]
+    assert stalled["recovery"]["target_xyz"] == pytest.approx([0.1, 0.0575, 0.34])
+    assert [move["stage"] for move in stalled["moves"]] == ["clearance", "approach"]
+    assert all(action[6] == 1 for action in actions)
 
 
 @pytest.mark.parametrize(
