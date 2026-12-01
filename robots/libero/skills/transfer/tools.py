@@ -323,6 +323,7 @@ class TransferSkill:
         )
         current_state = self.state.get(step).state
         approach_xyz = current_state.get("robot0_eef_pos")
+        approach_quat = current_state.get("robot0_eef_quat")
         destination_label = _destination_label(
             destination, current_state.get("object_names", [])
         )
@@ -346,6 +347,7 @@ class TransferSkill:
                     point,
                     role,
                     approach_xyz,
+                    approach_quat=approach_quat,
                     segment_prompt=segment_prompt,
                 )
             except (RpcError, TimeoutError) as exc:
@@ -409,6 +411,7 @@ class TransferSkill:
         measure: str,
         approach_xyz: list[float] | None,
         *,
+        approach_quat: list[float] | None,
         segment_prompt: str | None,
     ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
         """Measure an agreed instance or return the candidate pixels for confirmation."""
@@ -456,7 +459,11 @@ class TransferSkill:
         if not valid_mask or not mask[point[0], point[1]]:
             return {"error": "No usable mask at the confirmed pixel"}, candidates
         details = libero_tools._mask_to_world(
-            mask, world, measure=measure, approach_xyz=approach_xyz
+            mask,
+            world,
+            measure=measure,
+            approach_xyz=approach_xyz,
+            approach_quat=approach_quat,
         )
         return details.get(
             "measurement", {"error": details.get("world_error")}

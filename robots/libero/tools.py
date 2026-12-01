@@ -1070,7 +1070,10 @@ class LiberoPrimitives:
                     world_map,
                     measure=measure,
                     **(
-                        {"approach_xyz": record.state.get("robot0_eef_pos")}
+                        {
+                            "approach_xyz": record.state.get("robot0_eef_pos"),
+                            "approach_quat": record.state.get("robot0_eef_quat"),
+                        }
                         if measure == "adaptive_grasp"
                         else {}
                     ),
@@ -1606,6 +1609,7 @@ def _mask_to_world(
     ]
     | None = None,
     approach_xyz: list[float] | None = None,
+    approach_quat: list[float] | None = None,
 ) -> dict:
     if world_map.ndim != 3 or world_map.shape[2] < 3:
         return {
@@ -1660,18 +1664,74 @@ def _mask_to_world(
     ]
     if measure is not None:
         support_z = (
-            _grasp_support_height(mask, world_map, ys, xs)
+            _grasp_support_height(
+                mask, world_map, ys, xs, float(np.percentile(pts[:, 2], 95))
+            )
             if measure in ("top_grasp", "adaptive_grasp")
             else None
         )
-        result["measurement"] = _measure_transfer_pose(
+        measurement = _measure_transfer_pose(
             pts[:, :3], measure, support_z=support_z, approach_xyz=approach_xyz
         )
+        if (
+            measure == "adaptive_grasp"
+            and approach_quat is not None
+            and support_z is not None
+            and "xyz" in measurement
+            and "yaw" not in measurement
+            and np.percentile(pts[:, 2], 95) - support_z <= 0.035
+        ):
+            yaw = _clear_top_grasp_yaw(
+                mask, world_map, pts, measurement["xyz"], approach_quat
+            )
+            if yaw is not None:
+                measurement["yaw"] = yaw
+        result["measurement"] = measurement
     return result
 
 
+def _clear_top_grasp_yaw(
+    mask: np.ndarray,
+    world: np.ndarray,
+    source: np.ndarray,
+    pick: list[float],
+    current_quat: list[float],
+) -> float | None:
+    from scipy.spatial.transform import Rotation
+
+    heading = Rotation.from_quat(current_quat).as_matrix()[:2, 0]
+    current_yaw = float(np.arctan2(heading[1], heading[0]))
+    stride = max(1, min(mask.shape) // 512)
+    nearby = world[::stride, ::stride][~mask[::stride, ::stride], :3] - pick
+    # Panda's palm spans about 64 x 208 mm and ends 31 mm above the grip site.
+    # Use the visible raised points and leave a margin around the palm.
+    nearby = nearby[
+        (np.abs(nearby[:, :2]).max(axis=1) < 0.13) & (nearby[:, 2] > 0.030),
+        :2,
+    ]
+    for offset in (0, -15, 15, -30, 30, -45, 45, -60, 60, -75, 75, 90):
+        yaw = current_yaw + np.deg2rad(offset)
+        palm_x = np.array([np.cos(yaw), np.sin(yaw)])
+        jaw_axis = np.array([-palm_x[1], palm_x[0]])
+        blocked = (np.abs(nearby @ palm_x) < 0.042) & (
+            np.abs(nearby @ jaw_axis) < 0.113
+        )
+        if np.count_nonzero(blocked) >= 8:
+            continue
+        if offset == 0:
+            return None
+        jaw_span = np.ptp(np.percentile(source[:, :2] @ jaw_axis, [3, 97]))
+        if jaw_span <= 0.072:
+            return float(yaw)
+    return None
+
+
 def _grasp_support_height(
-    mask: np.ndarray, world_map: np.ndarray, rows: np.ndarray, cols: np.ndarray
+    mask: np.ndarray,
+    world_map: np.ndarray,
+    rows: np.ndarray,
+    cols: np.ndarray,
+    top_z: float,
 ) -> float | None:
     """Estimate a horizontal support surface from the RGB-D pixels around the mask."""
     margin = max(2, int(round(min(np.ptp(rows), np.ptp(cols)) * 0.2)))
@@ -1686,7 +1746,7 @@ def _grasp_support_height(
         if heights.size >= 20:
             low = np.percentile(heights, 25)
             plane = heights[np.abs(heights - low) <= 0.002]
-            if plane.size >= max(20, heights.size * 0.25):
+            if low <= top_z - 0.004 and plane.size >= max(20, heights.size * 0.25):
                 return float(np.median(plane))
     return None
 

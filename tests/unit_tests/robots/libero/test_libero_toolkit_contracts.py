@@ -830,6 +830,35 @@ def test_top_grasp_respects_the_local_support(tmp_path, object_height, grasp_hei
     )
 
 
+def test_top_grasp_ignores_the_object_top_outside_a_partial_mask():
+    rows, cols = np.mgrid[-60:61, -60:61] * 0.001
+    object_top = (abs(rows) <= 0.022) & (abs(cols) <= 0.030)
+    mask = (abs(rows) <= 0.019) & (abs(cols) <= 0.027)
+    world = np.stack((cols, rows, 0.018 * object_top), axis=-1)
+
+    grasp = toolkit.libero_tools._mask_to_world(mask, world, measure="top_grasp")[
+        "measurement"
+    ]
+    assert grasp["support_z"] == pytest.approx(0.0)
+    assert grasp["xyz"][2] == pytest.approx(0.009)
+
+
+@pytest.mark.parametrize("side", [-1, 1])
+def test_adaptive_grasp_turns_away_from_a_raised_neighbor(side):
+    rows, cols = np.mgrid[-100:101, -100:101] * 0.0015
+    mask = (abs(cols) < 0.04) & (abs(rows) < 0.02)
+    neighbor = (cols - side * 0.045) ** 2 + (rows - 0.085) ** 2 < 0.02**2
+    height = 0.018 * mask + 0.11 * neighbor
+    world = np.stack((cols, rows, height), axis=-1)
+    arguments = {"measure": "adaptive_grasp", "approach_quat": [1.0, 0.0, 0.0, 0.0]}
+
+    grasp = toolkit.libero_tools._mask_to_world(mask, world, **arguments)["measurement"]
+    assert 0 < side * grasp["yaw"] <= np.pi / 4
+    world[neighbor, 2] = 0.0
+    clear = toolkit.libero_tools._mask_to_world(mask, world, **arguments)["measurement"]
+    assert "yaw" not in clear
+
+
 def test_transfer_measures_hollow_rim_and_flat_support():
     grid = np.linspace(-0.06, 0.06, 61)
     x, y = np.meshgrid(grid, grid)
