@@ -25,6 +25,7 @@ from components.tools.rgbd.observation import RGBDFrameRef
 from robots.libero.skills.linear_pull.tools import (
     LinearPullSkill,
     PullGeometry,
+    _front_band_shifts,
     _low_handle_grasp,
     _nearby_handle,
     measure_pull_geometry,
@@ -190,3 +191,27 @@ def test_pull_hands_off_a_stalled_descent(tmp_path, residual, use_molmo) -> None
     assert result["recovery"]["gripper_command"] == -1
     assert result["recovery"]["observed_travel_m"] == 0.0
     assert result["terminated"] is False
+
+
+def test_pull_tracks_the_front_beside_the_handle(tmp_path) -> None:
+    row, col = np.mgrid[-40:41, -40:41]
+    original = np.stack((col * 0.002, np.zeros_like(row), 1 + row * 0.002), axis=-1)
+    original[35:46, 22:59, 1] = 0.027
+    front = PullGeometry(
+        surface=np.array([0.0, 0.0, 1.0]),
+        handle=np.array([0.0, 0.027, 1.0]),
+        axis=np.array([0.0, 1.0, 0.0]),
+        protrusion=0.027,
+    )
+    moved = original.copy()
+    moved[..., 1] += 0.026
+    moved[35:46, 22:59] = np.nan
+    reference = _front_band_shifts(original, front, 0.0)
+    live = original
+    primitives = SimpleNamespace(camera_world_map=lambda *_: (live, {}))
+    skill = LinearPullSkill(EnvState(tmp_path), primitives)
+
+    assert len(reference) == 2
+    assert skill._front_displacement(front, 0.028, reference) is None
+    live = moved
+    assert skill._front_displacement(front, 0.028, reference) == pytest.approx(0.026)

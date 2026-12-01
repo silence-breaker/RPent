@@ -70,6 +70,32 @@ def _finite(points: np.ndarray) -> np.ndarray:
     return points[np.isfinite(points).all(axis=1) & np.any(points != 0, axis=1)]
 
 
+def _front_band_shifts(
+    world: np.ndarray, geometry: PullGeometry, expected_m: float
+) -> dict[float, float]:
+    # Measure above and below the handle to keep its protrusion out of the fit.
+    delta = world.reshape(-1, 3) - geometry.surface
+    axis = geometry.axis
+    depth = delta[:, 0] * axis[0] + delta[:, 1] * axis[1]
+    tangent = delta[:, 0] * axis[1] - delta[:, 1] * axis[0]
+    height = delta[:, 2]
+    nearby = (abs(tangent) < 0.045) & (abs(depth - expected_m) < 0.012)
+    shifts = {}
+    for level in (-0.022, 0.022):
+        band = nearby & (abs(height - level) < 0.010)
+        if np.count_nonzero(band) < 20:
+            continue
+        shift = float(np.median(depth[band]))
+        on_plane = band & (abs(depth - shift) < 0.004)
+        if (
+            np.count_nonzero(on_plane) >= 12
+            and np.ptp(tangent[on_plane]) >= 0.012
+            and np.ptp(height[on_plane]) >= 0.008
+        ):
+            shifts[level] = shift
+    return shifts
+
+
 def measure_pull_geometry(
     world: np.ndarray, handle_point: list[int], face_point: list[int] | None = None
 ) -> PullGeometry:
@@ -351,7 +377,12 @@ class LinearPullSkill:
             if nearby is None:
                 return self._localization_error(str(exc))
             refined_point, geometry = nearby
-        result = self._pull(geometry, travel_m, _low_handle_grasp(world, geometry))
+        result = self._pull(
+            geometry,
+            travel_m,
+            _low_handle_grasp(world, geometry),
+            _front_band_shifts(world, geometry, 0.0),
+        )
         if refined_point is not None:
             result.data["refined_handle_point"] = refined_point
         return result
@@ -361,6 +392,7 @@ class LinearPullSkill:
         geometry: PullGeometry,
         travel_m: float,
         low_grasp: tuple[np.ndarray, Rotation] | None,
+        front_bands: dict[float, float],
     ) -> ToolResult:
         primitives = self._primitives
         env = primitives.env
@@ -544,7 +576,8 @@ class LinearPullSkill:
         primitives.set_gripper(gripper=1, steps=15)
         if env.terminated or env.truncated:
             return outcome()
-        aperture = float(np.abs(env.raw_obs()["robot0_gripper_qpos"]).sum())
+        grasp_obs = env.raw_obs()
+        aperture = float(np.abs(grasp_obs["robot0_gripper_qpos"]).sum())
         if not 0.006 <= aperture <= 0.060:
             return outcome(
                 "Finger separation does not indicate a held handle", aperture_m=aperture
@@ -569,7 +602,10 @@ class LinearPullSkill:
                 return outcome(
                     "Pull stalled or the fingers lost the handle", aperture_m=aperture
                 )
-            displacement = self._front_displacement(geometry, travel)
+            achieved = float(
+                (np.asarray(move["final_eef_pos"]) - grasp_obs["robot0_eef_pos"]) @ axis
+            )
+            displacement = self._front_displacement(geometry, achieved, front_bands)
             if displacement is None:
                 return outcome(
                     "Depth does not confirm that the front moved with the grip",
@@ -582,10 +618,22 @@ class LinearPullSkill:
         return outcome(travel_m=travel_m, observed_travel_m=displacement)
 
     def _front_displacement(
-        self, geometry: PullGeometry, travel_m: float
+        self, geometry: PullGeometry, achieved_m: float, front_bands: dict[float, float]
     ) -> float | None:
         world, calibration = self._primitives.camera_world_map("agentview", 512)
-        expected = geometry.surface + travel_m * geometry.axis
+        measured = _front_band_shifts(world, geometry, achieved_m)
+        shifts = [
+            shift - front_bands[level]
+            for level, shift in measured.items()
+            if level in front_bands and shift - front_bands[level] >= 0.012
+        ]
+        if len(shifts) == 2:
+            return (
+                float(np.mean(shifts)) if abs(shifts[0] - shifts[1]) <= 0.008 else None
+            )
+        if len(front_bands) == 2 and not shifts:
+            return None
+        expected = geometry.surface + achieved_m * geometry.axis
         extrinsic = np.asarray(calibration["extrinsic_cam2world"])
         camera = extrinsic[:3, :3].T @ (expected - extrinsic[:3, 3])
         projection = np.asarray(calibration["intrinsic_K"]) @ camera
@@ -599,7 +647,7 @@ class LinearPullSkill:
         distance = delta @ geometry.axis
         lateral = delta - distance[:, None] * geometry.axis
         in_window = (np.linalg.norm(lateral, axis=1) < 0.030) & (
-            abs(distance - travel_m) < 0.019
+            abs(distance - achieved_m) < 0.012
         )
         nearby = distance[in_window]
         if len(nearby) < 20:
@@ -610,6 +658,8 @@ class LinearPullSkill:
         tangent = np.cross(geometry.axis, [0, 0, 1])
         if (
             len(support) < 12
+            or observed < 0.012
+            or (shifts and abs(observed - shifts[0]) > 0.008)
             or np.ptp(support @ tangent) < 0.012
             or np.ptp(support[:, 2]) < 0.008
         ):
