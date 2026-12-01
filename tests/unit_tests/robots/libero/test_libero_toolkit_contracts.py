@@ -902,7 +902,9 @@ def test_semantic_transfer_requires_same_frame_identity(tmp_path, ambiguous, rel
     world = np.stack(
         (cols * 0.004, rows * 0.004, 0.1 + target * 0.018 + receiver * 0.09), -1
     )
-    with state.record_step(state={}, extras={"episode_id": "episode-a"}):
+    with state.record_step(
+        state={"object_names": ["container_1"]}, extras={"episode_id": "episode-a"}
+    ):
         state.save("agentview_high.png", np.zeros((96, 96, 3), dtype=np.uint8))
         state.save("agentview_world_high.npz", world)
     robot = object.__new__(toolkit.LiberoToolkit)
@@ -923,6 +925,8 @@ def test_semantic_transfer_requires_same_frame_identity(tmp_path, ambiguous, rel
     calls = []
 
     def segment(image, *, text_prompt, point):
+        if point is None:
+            assert text_prompt in {args["target"], "container"}
         is_target = text_prompt == args["target"] or point == [20, 20]
         return Sam3Result(found=True, mask=target if is_target else receiver)
 

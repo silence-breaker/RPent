@@ -45,6 +45,15 @@ if TYPE_CHECKING:
     from rpent.session import EnvState
 
 
+def _destination_label(description: str, object_names: list[str]) -> str:
+    words = f" {' '.join(re.findall(r'[a-z0-9]+', description.lower()))} "
+    labels = [
+        re.sub(r"_\d+$", "", name).replace("_", " ").lower() for name in object_names
+    ]
+    matching = [label for label in labels if f" {label} " in words]
+    return matching[0] if len(matching) == 1 else description
+
+
 class TransferSkill:
     """Compose same-frame localization and checked tabletop pick-and-place."""
 
@@ -74,14 +83,9 @@ class TransferSkill:
     ) -> ToolResult:
         record = self.state.get(observation.step)
         step = observation.step
-        words = f" {' '.join(re.findall(r'[a-z0-9]+', destination.lower()))} "
-        labels = [
-            re.sub(r"_\d+$", "", name).replace("_", " ").lower()
-            for name in record.state.get("object_names", ())
-        ]
-        matching = [label for label in labels if f" {label} " in words]
-        if len(matching) == 1:
-            destination = matching[0]
+        destination = _destination_label(
+            destination, record.state.get("object_names", [])
+        )
         source_role = "adaptive_grasp"
         destination_role = (
             "support_surface" if relation == "on" else "container_opening"
@@ -315,10 +319,20 @@ class TransferSkill:
         destination_role = (
             "support_surface" if relation == "on" else "container_opening"
         )
-        approach_xyz = self.state.get(step).state.get("robot0_eef_pos")
-        for name, description, point, role in (
-            ("target", target, target_point, source_role),
-            ("destination", destination, destination_point, destination_role),
+        current_state = self.state.get(step).state
+        approach_xyz = current_state.get("robot0_eef_pos")
+        destination_label = _destination_label(
+            destination, current_state.get("object_names", [])
+        )
+        for name, description, point, role, segment_prompt in (
+            ("target", target, target_point, source_role, target),
+            (
+                "destination",
+                destination,
+                destination_point,
+                destination_role,
+                destination_label,
+            ),
         ):
             self._check_cancelled()
             started = perf_counter()
@@ -330,6 +344,7 @@ class TransferSkill:
                     point,
                     role,
                     approach_xyz,
+                    segment_prompt=segment_prompt,
                 )
             except (RpcError, TimeoutError) as exc:
                 return ToolResult(
@@ -391,13 +406,15 @@ class TransferSkill:
         point: list[int] | None,
         measure: str,
         approach_xyz: list[float] | None,
+        *,
+        segment_prompt: str | None,
     ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
         """Measure an agreed instance or return the candidate pixels for confirmation."""
         height, width = world.shape[:2]
         if point is not None and not (0 <= point[0] < height and 0 <= point[1] < width):
             return {"error": "Confirmed pixel is outside the observation"}, []
         result = self._sam3_client.segment(
-            image, text_prompt=description if point is None else None, point=point
+            image, text_prompt=segment_prompt if point is None else None, point=point
         )
         self._check_cancelled()
         mask = result.mask
