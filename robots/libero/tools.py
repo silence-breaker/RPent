@@ -1722,19 +1722,25 @@ def _clear_top_grasp_yaw(
     ]
     for offset in (0, -15, 15, -30, 30, -45, 45, -60, 60, -75, 75, 90):
         yaw = current_yaw + np.deg2rad(offset)
-        palm_x = np.array([np.cos(yaw), np.sin(yaw)])
-        jaw_axis = np.array([-palm_x[1], palm_x[0]])
-        blocked = (np.abs(nearby @ palm_x) < 0.042) & (
-            np.abs(nearby @ jaw_axis) < 0.113
-        )
-        if np.count_nonzero(blocked) >= 8:
+        if top_down_palm_blocked(nearby, yaw):
             continue
         if offset == 0:
             return None
+        jaw_axis = np.array([-np.sin(yaw), np.cos(yaw)])
         jaw_span = np.ptp(np.percentile(source[:, :2] @ jaw_axis, [3, 97]))
         if jaw_span <= 0.072:
             return float(yaw)
     return None
+
+
+def top_down_palm_blocked(relative_xy: np.ndarray, yaw: float) -> bool:
+    """Check raised scene samples against the Panda palm footprint."""
+    palm_x = np.array([np.cos(yaw), np.sin(yaw)])
+    jaw_axis = np.array([-palm_x[1], palm_x[0]])
+    inside = (np.abs(relative_xy @ palm_x) < 0.042) & (
+        np.abs(relative_xy @ jaw_axis) < 0.113
+    )
+    return bool(np.count_nonzero(inside) >= 8)
 
 
 def _grasp_support_height(

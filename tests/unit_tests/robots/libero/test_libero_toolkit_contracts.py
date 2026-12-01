@@ -578,6 +578,7 @@ def test_libero_skill_entry_points_match_planner_guidance(
         f"robo.{name}" for name in expected
     }
     summaries = overview.data["available_skills"]
+    assert ("contact_point=[row, col]" in summaries["robo.push"]) is not enable_semantic
     assert ("handle_point=[row, col]" in summaries["robo.pull"]) is not enable_semantic
     assert (
         "target_point=[row, col]" in summaries["robo.transfer"]
@@ -847,7 +848,8 @@ def test_pick_place_reports_the_open_gripper_and_targets_after_a_stall():
     }
 
 
-def test_push_stops_at_a_blocked_approach_and_rejects_stale_frames(tmp_path):
+@pytest.mark.parametrize("semantic", [False, True])
+def test_push_stops_at_a_blocked_approach_and_rejects_stale_frames(tmp_path, semantic):
     pose = {"states": [0.0, 0.0, 0.34, 0.0, 0.0, 0.0, 0.0, 0.0]}
     actions = []
 
@@ -875,9 +877,16 @@ def test_push_stops_at_a_blocked_approach_and_rejects_stale_frames(tmp_path):
         state.save("agentview_world.npz", np.full((4, 4, 3), 0.2))
         state.save("agentview_depth.npz", np.ones((4, 4)))
     robot = Toolkit(state=state, memory=None, dashboard_events=NullDashboardEventSink())
+
+    def ground(image, query):
+        assert image == state.load_bytes("agentview.png")
+        assert query == "side of the visible panel"
+        return MolmoResult(found=True, point_xy=(2, 1), image_size=(4, 4))
+
+    grounder = SimpleNamespace(ground=ground) if semantic else None
     robot.add_tool(
         bind_push(
-            SkillContext(state, primitives, None, None, robot.raise_if_cancelled)
+            SkillContext(state, primitives, None, grounder, robot.raise_if_cancelled)
         ).tool
     )
     robot.get_env_state = lambda *, command, result, elapsed_s: ToolResult(data=result)
@@ -891,6 +900,8 @@ def test_push_stops_at_a_blocked_approach_and_rejects_stale_frames(tmp_path):
         "contact_point": [2, 2],
         "direction_xy": [0.0, 2.0],
     }
+    if semantic:
+        args["contact"] = "side of the visible panel"
 
     stale = robot.execute_tool(
         "push", {**args, "observation": {**args["observation"], "step": 1}}
@@ -900,6 +911,7 @@ def test_push_stops_at_a_blocked_approach_and_rejects_stale_frames(tmp_path):
     stalled = robot.execute_tool("push", args).data
     assert stalled["phase"] == "approach"
     assert stalled["status"] == "needs_continuation"
+    assert stalled["contact_point"] == ([1, 2] if semantic else [2, 2])
     assert stalled["push_direction"] == [0.0, 1.0, 0.0]
     assert stalled["recovery"]["target_xyz"] == pytest.approx([0.1, 0.0575, 0.34])
     assert [move["stage"] for move in stalled["moves"]] == ["clearance", "approach"]
