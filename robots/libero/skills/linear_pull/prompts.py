@@ -16,14 +16,7 @@
 
 LINEAR_PULL_CAPABILITY = (
     "Move a sliding panel outward by its visible horizontal handle. "
-    "Pass the calibrated observation and handle_point=[row, col] on the "
-    "handle belonging to the panel identified in the task."
-)
-
-SEMANTIC_PULL_CAPABILITY = (
-    "Move a sliding panel outward by its visible horizontal handle. "
-    "Pass the calibrated observation and a handle description that identifies "
-    "the requested panel, for example 'horizontal handle on the middle drawer'."
+    "Use the current calibrated agentview observation."
 )
 
 PULL_RECOVERY = """
@@ -33,9 +26,14 @@ inspect the new observation and recovery data. Use the reported stage, target
 and gripper state to continue with bounded primitives while the target is valid.
 """
 
-LINEAR_PULL = LINEAR_PULL_CAPABILITY + "\n" + PULL_RECOVERY
+LINEAR_PULL = (
+    LINEAR_PULL_CAPABILITY
+    + "\nPass handle_point=[row, col] on the handle of the requested panel.\n"
+    + PULL_RECOVERY
+)
 SEMANTIC_PULL = (
-    SEMANTIC_PULL_CAPABILITY
-    + "\nIf localization needs another attempt, confirm the handle on the same "
+    LINEAR_PULL_CAPABILITY
+    + "\nDescribe the handle, for example 'horizontal handle on the middle drawer'. "
+    "If localization needs another attempt, confirm the handle on the same "
     "frame and pass handle_point=[row, col] to reuse that pixel.\n" + PULL_RECOVERY
 )

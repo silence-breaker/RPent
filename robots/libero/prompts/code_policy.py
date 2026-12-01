@@ -14,8 +14,6 @@
 
 """LIBERO operating knowledge for code policies."""
 
-from robots.libero.skills.linear_pull.prompts import LINEAR_PULL, SEMANTIC_PULL
-from robots.libero.skills.transfer.prompts import SEMANTIC_TRANSFER, TRANSFER_SKILL
 from rpent.prompt.utils import PromptNode
 
 SKILL_SELECTION = (
@@ -82,24 +80,15 @@ for subsequent checks in the cell.
 def system_prompt(
     *,
     policy_kind: str | None = "vla",
-    semantic_skills: bool = False,
 ) -> dict[str, PromptNode]:
     """Return LIBERO conventions and the selected control strategy."""
     return {
         "Choosing skills": SKILL_SELECTION,
-        "Linear pull skill": (
-            "Call robo.pull.\n" + SEMANTIC_PULL
-            if semantic_skills
-            else "Call robo.pull_from_image.\n" + LINEAR_PULL
-        ),
         "Observation, perception and motion": CONTROL,
         "Grasp strategy": {
             None: NO_AM,
             "wam": "Use bounded `robo.wam_act` chunks and check native termination.",
             "vla": VLA_SKILLS,
         }[policy_kind],
-        "Tabletop transfer skill": (
-            SEMANTIC_TRANSFER if semantic_skills else TRANSFER_SKILL
-        ),
         "Depth measurements": DEPTH_PROBE,
     }

@@ -207,12 +207,14 @@ def get_toolkit(
     primitive_kwargs = dict(runtime_kwargs)
     geometry_grounder = primitive_kwargs.pop("geometry_grounder", None)
     skill_grounder = primitive_kwargs.pop("skill_grounder", None)
+    skill_factories = primitive_kwargs.pop("skill_factories", None)
 
     return LiberoToolkit(
         runtime_kwargs=primitive_kwargs,
         generic_tools=config.prompt_vars.get("generic_tools", False),
         geometry_grounder=geometry_grounder,
         skill_grounder=skill_grounder,
+        skill_factories=skill_factories,
         dashboard_events=dashboard_events,
         memory=memory,
         enable_direct_action=config.enable_direct_action,
@@ -429,7 +431,6 @@ def _parse_config(args: argparse.Namespace) -> RunConfig:
                 "run exploration first or use --memory-profile hf"
             )
     prompt_vars = {
-        "libero_semantic_skills": args.molmo_endpoint is not None,
         "generic_tools": bool(
             getattr(args, "rgbd_tools", False) or getattr(args, "geometry", False)
         ),

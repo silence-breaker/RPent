@@ -80,8 +80,13 @@ to a running Molmo server, you can pass a ``target`` description. You can also
 pass ``target_point`` to use a confirmed pixel in the current frame. Use
 ``in`` for containers and ``on`` for support surfaces.
 
-For linear pull, LIBERO exposes the pixel-based ``robo.pull_from_image``
-without Molmo, and the description-based ``robo.pull`` with Molmo.
+Use ``robo.pull`` to pull a sliding panel by its visible horizontal handle.
+Pass ``handle_point`` in ``[row, col]`` order, or describe the ``handle`` when
+Molmo is connected. A confirmed pixel takes precedence over the description.
+
+The LIBERO component manifest lists the enabled skills under ``runtime.skills``
+and the robot's tools under ``runtime.tools``. The planner sees the tools
+available for the current run.
 
 RoboDojo also supports ``--policy-mode code --no-am`` using native ARX-X5
 controls. See :doc:`../simulators/robodojo` for its setup.

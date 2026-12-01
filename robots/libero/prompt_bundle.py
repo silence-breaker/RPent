@@ -22,11 +22,6 @@ from robots.libero.prompts import code_policy as code_parts
 from robots.libero.prompts import evaluate as evaluate_parts
 from robots.libero.prompts import explore as explore_parts
 from robots.libero.prompts import user as user_parts
-from robots.libero.skills.linear_pull.prompts import (
-    LINEAR_PULL_CAPABILITY,
-    SEMANTIC_PULL_CAPABILITY,
-)
-from robots.libero.skills.transfer.prompts import TRANSFER_CAPABILITY
 from rpent.prompt.utils import PromptNode
 
 
@@ -43,17 +38,10 @@ def system_prompt(
         prompt = explore_parts.system_prompt(variables)
     else:
         prompt = evaluate_parts.system_prompt(variables)
-    if "libero_semantic_skills" in variables:
-        pull = (
-            f"`pull`. {SEMANTIC_PULL_CAPABILITY}"
-            if variables["libero_semantic_skills"]
-            else f"`pull_from_image`. {LINEAR_PULL_CAPABILITY}"
-        )
-        prompt["Tabletop skills"] = (
-            f"{code_parts.SKILL_SELECTION}\n"
-            "Get the current frame reference from `view_env_state` (observations).\n"
-            f"`transfer`. {TRANSFER_CAPABILITY}\n{pull}"
-        )
+    prompt["Choosing skills"] = (
+        f"{code_parts.SKILL_SELECTION}\n"
+        "Get the current frame reference from `view_env_state` (observations)."
+    )
     return prompt
 
 
@@ -62,7 +50,6 @@ def code_system_prompt(variables: Mapping[str, object] | None = None) -> PromptN
     variables = variables or {}
     return code_parts.system_prompt(
         policy_kind=variables.get("policy_kind", "vla"),
-        semantic_skills=bool(variables.get("libero_semantic_skills")),
     )
 
 

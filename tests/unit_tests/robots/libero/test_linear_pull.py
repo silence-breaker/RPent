@@ -137,7 +137,9 @@ def test_pull_hands_off_a_stalled_descent(tmp_path, residual, use_molmo) -> None
         return MolmoResult(found=True, point_xy=(45, 60), image_size=(100, 100))
 
     skill = LinearPullSkill(
-        state, Primitives(), grounder=SimpleNamespace(ground=ground)
+        state,
+        Primitives(),
+        grounder=SimpleNamespace(ground=ground) if use_molmo else None,
     )
     if use_molmo:
         result = skill.pull(
@@ -145,7 +147,10 @@ def test_pull_hands_off_a_stalled_descent(tmp_path, residual, use_molmo) -> None
         ).data
         assert result["handle_point"] == [60, 45]
     else:
-        result = skill.pull_from_image(**args, handle_point=[60, 45]).data
+        missing = skill.pull(**args, handle="horizontal handle on the middle drawer")
+        assert "handle_point" in missing.data["error"]
+        assert not missing.capture_observation
+        result = skill.pull(**args, handle_point=[60, 45]).data
     stages = ["clearance", "orient", "lower"]
     if residual > 0.025:
         stages.extend(["retreat", "reorient", "tilted_orient", "tilted_align"])
