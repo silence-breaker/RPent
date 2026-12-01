@@ -319,10 +319,20 @@ class LiberoToolkit(Toolkit):
             )
         elif not (record.terminated or record.truncated):
             if result.get("status") == "needs_continuation":
-                out.data["next_action"] = (
-                    f"Stopped at {result['phase']}. Inspect the current observation "
-                    "and log.result before continuing with a primitive or re-localizing."
+                stage = result.get("stage", result["phase"])
+                details = [f"Stopped at {stage}."]
+                if error := result.get("error"):
+                    details.append(error + ".")
+                if moves := result.get("moves"):
+                    if (residual := moves[-1].get("final_dist_m")) is not None:
+                        details.append(f"Last move residual {residual:.3f} m.")
+                if (aperture := result.get("aperture_m")) is not None:
+                    details.append(f"Gripper aperture {aperture:.3f} m.")
+                details.append(
+                    "Use the returned state and log.result to choose a primitive. "
+                    "Inspect the returned step if the grip or target is uncertain."
                 )
+                out.data["next_action"] = " ".join(details)
             elif result.get("interrupted"):
                 out.data["next_action"] = (
                     "Motion may have advanced. Use view_env_state to inspect "

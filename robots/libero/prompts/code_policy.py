@@ -21,9 +21,11 @@ SKILL_SELECTION = (
     "skill whose preconditions match the next task step. When the initial "
     "recorded observation identifies the inputs, pass its observation field "
     "directly to the skill in the first cell. It measures its own geometry. "
-    "Read view_env_state().observations in the cell when a current reference "
-    "is needed. Use motion or perception primitives for unsupported steps "
-    "and to continue from a skill's partial result."
+    "Use the observation and log.result returned by a partial skill call in "
+    "the same cell when they determine the next primitive. Use request_image "
+    "on the returned step when available and recovery needs visual evidence. "
+    "Read view_env_state() when the last result has no current observation. "
+    "Use primitives for steps outside the skill's scope."
 )
 
 CONTROL = """

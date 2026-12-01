@@ -33,19 +33,24 @@ keep the gripper open and use move_to or move_pose to reach a clear contact
 pose before closing. Continue a held pull with gripper=1 and check front
 motion. If the grip was lost, re-localize on the current frame before regrasping.
 After release, check native termination and inspect the panel if still active.
+Confirm the same panel and its remaining travel before pulling again.
 """
+
+PULL_TRAVEL = "Use the default travel unless the task calls for a partial pull."
 
 LINEAR_PULL = (
     LINEAR_PULL_CAPABILITY
     + "\nPass handle_point=[row, col] at the midpoint of the bar on the "
     "requested panel. The skill fits the front plane and estimates the pull "
-    "direction from depth. Use the default travel unless the task calls for "
-    "a partial pull.\n" + PULL_RECOVERY
+    "direction from depth. " + PULL_TRAVEL + "\n" + PULL_RECOVERY
 )
 SEMANTIC_PULL = (
     LINEAR_PULL_CAPABILITY
     + "\nDescribe the handle, for example 'horizontal handle on the middle drawer'. "
     "With Molmo connected, handle takes precedence over handle_point. "
     "If localization needs another attempt, confirm the handle on the same "
-    "frame, then pass handle_point=[row, col] alone.\n" + PULL_RECOVERY
+    "frame, then pass handle_point=[row, col] alone. "
+    + PULL_TRAVEL
+    + "\n"
+    + PULL_RECOVERY
 )

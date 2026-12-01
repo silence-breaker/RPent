@@ -292,11 +292,21 @@ def test_generic_localization_is_registered_with_libero_observations(
     assert after_action == ToolResult(
         data={**expected_view.data, "agent_elapsed_s": 0.5}, images=expected_view.images
     )
-    partial_result = {"status": "needs_continuation", "phase": "descend"}
+    partial_result = {
+        "status": "needs_continuation",
+        "phase": "approach",
+        "stage": "contact",
+        "error": "Translation did not converge",
+        "aperture_m": 0.079,
+        "moves": [{"final_dist_m": 0.029}],
+    }
     after_stall = tk.get_env_state(
-        command={"action": "transfer"}, result=partial_result, elapsed_s=0.5
+        command={"action": "pull"}, result=partial_result, elapsed_s=0.5
     )
-    assert "Stopped at descend" in after_stall.data["next_action"]
+    assert "Stopped at contact" in after_stall.data["next_action"]
+    assert "Translation did not converge" in after_stall.data["next_action"]
+    assert "0.079 m" in after_stall.data["next_action"]
+    assert "0.029 m" in after_stall.data["next_action"]
     assert "log.result" in after_stall.data["next_action"]
 
     selected = tk.execute_tool(
