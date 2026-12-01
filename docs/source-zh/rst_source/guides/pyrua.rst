@@ -60,7 +60,7 @@ RoboDojo 也支持 ``--policy-mode code --no-am``，动作由原生 ARX-X5 控�
 
 Python 可以导入标准库和 NumPy，并在会话的临时目录写入文件。沙箱隔离 worker 与宿主机的工作区、环境变量和网络。此模式下，Claude Code 的内置 Shell 和文件工具关闭。
 
-每段代码默认限时 120 秒（含工具调用），最多调用 100 次机器人工具，可分别用 ``--code-timeout-s`` 和 ``--code-max-calls`` 调整。调用 ``robo.finish(...)`` 并成功返回结束标记后，RPent 停止当前代码片段并结束本次规划。
+每段代码默认限时 200 秒（含工具调用），最多调用 100 次机器人工具。用 ``--code-timeout-s`` 调整时限，用 ``--code-max-calls`` 调整调用次数。调用 ``robo.finish(...)`` 并成功返回结束标记后，RPent 停止当前代码片段并结束本次规划。
 
 如果工具集提供 ``request_scene_reset`` 或 ``request_operator_verdict``，请让规划器单独调用这些工具，等待人工输入的时间由工具自身管理。
 

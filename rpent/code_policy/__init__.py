@@ -13,3 +13,5 @@
 # limitations under the License.
 
 """Persistent Python execution for code policies."""
+
+DEFAULT_CELL_TIMEOUT_S = 200.0

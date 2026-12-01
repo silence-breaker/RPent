@@ -104,9 +104,9 @@ scratch directory. The sandbox separates the worker from the host workspace,
 environment variables and network. Claude Code runs with its built-in shell
 and file tools disabled in this mode.
 
-Each cell has a default timeout of 120 seconds, including tool calls,
-and allows up to 100 robot tool calls. These limits can be adjusted
-using ``--code-timeout-s`` and ``--code-max-calls``, respectively.
+By default, each cell runs for up to 200 seconds, including tool calls,
+and can call robot tools up to 100 times. Use ``--code-timeout-s``
+to change the time limit and ``--code-max-calls`` to change the call limit.
 When ``robo.finish(...)`` successfully returns a completion marker,
 RPent terminates the current code cell and ends the planning session.
 When available, use ``request_scene_reset`` and ``request_operator_verdict``

@@ -27,6 +27,7 @@ from typing import Any, Literal
 
 from pydantic import ValidationError
 
+from rpent.code_policy import DEFAULT_CELL_TIMEOUT_S
 from rpent.code_policy.runtime import CodeSession
 from rpent.dashboard.events import NullDashboardEventSink
 from rpent.session import Payload
@@ -57,7 +58,7 @@ class CodePolicyTools(Toolkit):
         toolkit: Toolkit,
         *,
         output_dir: Path,
-        timeout_s: float = 120.0,
+        timeout_s: float = DEFAULT_CELL_TIMEOUT_S,
         max_calls: int = 100,
         include_images: bool = True,
     ) -> None:

@@ -41,7 +41,7 @@ These options control the planner, memory, output directory, and Dashboard.
      - ``false``
      - Disable action model services and tools with ``--policy-mode code`` on standard LIBERO and RoboDojo.
    * - ``--code-timeout-s``
-     - ``120``
+     - ``200``
      - Time limit in seconds per Python cell, including robot tool calls.
    * - ``--code-max-calls``
      - ``100``

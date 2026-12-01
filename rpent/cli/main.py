@@ -47,6 +47,7 @@ from dataclasses import replace
 from importlib.util import find_spec
 from pathlib import Path
 
+from rpent.code_policy import DEFAULT_CELL_TIMEOUT_S
 from rpent.dashboard.events import (
     NullDashboardEventSink,
     RunStartedEvent,
@@ -189,7 +190,7 @@ def _build_argparser() -> argparse.ArgumentParser:
     ap.add_argument(
         "--code-timeout-s",
         type=float,
-        default=120.0,
+        default=DEFAULT_CELL_TIMEOUT_S,
         help="Wall-clock limit for each Python cell in code policy mode.",
     )
     ap.add_argument(

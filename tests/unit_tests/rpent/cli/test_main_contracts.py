@@ -92,6 +92,12 @@ def _cli_module():
     return cli
 
 
+def test_code_cell_time_limit_defaults_to_200_seconds():
+    parser = _cli_module()._build_argparser()
+    assert parser.parse_args([]).code_timeout_s == 200.0
+    assert parser.parse_args(["--code-timeout-s", "120"]).code_timeout_s == 120.0
+
+
 def _run_cli_help(*args: str) -> subprocess.CompletedProcess[str]:
     env = os.environ.copy()
     env["PYTHONPATH"] = os.pathsep.join(

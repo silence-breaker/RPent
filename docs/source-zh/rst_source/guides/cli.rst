@@ -41,7 +41,7 @@
      - ``false``
      - 标准 LIBERO 和 RoboDojo 在 ``--policy-mode code`` 下可用此选项关闭动作模型服务及工具。
    * - ``--code-timeout-s``
-     - ``120``
+     - ``200``
      - 每段 Python 代码的时间上限，单位为秒，包含工具调用。
    * - ``--code-max-calls``
      - ``100``
