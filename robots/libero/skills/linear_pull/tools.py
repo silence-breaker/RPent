@@ -27,6 +27,8 @@ from components.tools.rgbd.observation import RGBDFrameRef
 from robots.libero.skills.linear_pull.prompts import (
     LINEAR_PULL,
     LINEAR_PULL_CAPABILITY,
+    PIXEL_HANDLE_INPUT,
+    SEMANTIC_HANDLE_INPUT,
     SEMANTIC_PULL,
 )
 from robots.libero.skills.registry import SkillBinding, SkillContext
@@ -621,6 +623,8 @@ def bind_pull(context: SkillContext) -> SkillBinding:
         context.state, context.primitives, grounder=context.grounder
     )
     guide = LINEAR_PULL if context.grounder is None else SEMANTIC_PULL
+    inputs = PIXEL_HANDLE_INPUT if context.grounder is None else SEMANTIC_HANDLE_INPUT
     return SkillBinding(
-        replace(skill.pull, description=guide.strip()), LINEAR_PULL_CAPABILITY
+        replace(skill.pull, description=guide.strip()),
+        f"{LINEAR_PULL_CAPABILITY} {inputs}",
     )

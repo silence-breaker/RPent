@@ -20,6 +20,11 @@ LINEAR_PULL_CAPABILITY = (
     "steeply slanted in the image."
 )
 
+PIXEL_HANDLE_INPUT = "Pass handle_point=[row, col] on the requested handle."
+SEMANTIC_HANDLE_INPUT = (
+    "Pass handle as a description of the requested handle and panel."
+)
+
 PULL_RECOVERY = """
 If localization asks for a face_point, retry with a flat patch beside the
 handle on the same moving panel. If log.result reports needs_continuation,

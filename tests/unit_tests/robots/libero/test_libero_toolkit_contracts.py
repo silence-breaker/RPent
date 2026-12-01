@@ -559,6 +559,11 @@ def test_libero_skill_entry_points_match_planner_guidance(
     assert set(overview.data["available_skills"]) == {
         f"robo.{name}" for name in expected
     }
+    summaries = overview.data["available_skills"]
+    assert ("handle_point=[row, col]" in summaries["robo.pull"]) is not enable_semantic
+    assert (
+        "target_point=[row, col]" in summaries["robo.transfer"]
+    ) is not enable_semantic
 
 
 def test_configured_custom_skill_uses_the_same_registration_and_prompt(

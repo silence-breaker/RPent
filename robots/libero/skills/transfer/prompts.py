@@ -20,6 +20,9 @@ TRANSFER_CAPABILITY = (
     "objects going inside an open container."
 )
 
+PIXEL_TRANSFER_INPUT = "Pass target_point=[row, col] and name the destination."
+SEMANTIC_TRANSFER_INPUT = "Describe target and destination."
+
 TRANSFER_SKILL = (
     TRANSFER_CAPABILITY
     + """

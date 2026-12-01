@@ -32,7 +32,9 @@ from components.tools.rgbd.observation import RGBDFrameRef
 from robots.libero import tools as libero_tools
 from robots.libero.skills.registry import SkillBinding, SkillContext
 from robots.libero.skills.transfer.prompts import (
+    PIXEL_TRANSFER_INPUT,
     SEMANTIC_TRANSFER,
+    SEMANTIC_TRANSFER_INPUT,
     TRANSFER_CAPABILITY,
     TRANSFER_SKILL,
 )
@@ -473,6 +475,10 @@ def bind_transfer(context: SkillContext) -> SkillBinding | None:
         check_cancelled=context.check_cancelled,
     )
     guide = TRANSFER_SKILL if context.grounder is None else SEMANTIC_TRANSFER
+    inputs = (
+        PIXEL_TRANSFER_INPUT if context.grounder is None else SEMANTIC_TRANSFER_INPUT
+    )
     return SkillBinding(
-        replace(skill.transfer, description=guide.strip()), TRANSFER_CAPABILITY
+        replace(skill.transfer, description=guide.strip()),
+        f"{TRANSFER_CAPABILITY} {inputs}",
     )
