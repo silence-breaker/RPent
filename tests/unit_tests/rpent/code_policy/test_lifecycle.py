@@ -87,7 +87,10 @@ def _run(provider, code):
     return provider.execute_tool("python", {"code": code}).data
 
 
-def test_default_code_prompt_and_dispatch_without_model(tmp_path, monkeypatch):
+@pytest.mark.parametrize("no_images", [False, True])
+def test_default_code_prompt_and_dispatch_without_model(
+    tmp_path, monkeypatch, no_images
+):
     monkeypatch.setattr(logging_module, "_output_dir", tmp_path)
     robot = Toolkit(
         dashboard_events=NullDashboardEventSink(),
@@ -104,9 +107,13 @@ def test_default_code_prompt_and_dispatch_without_model(tmp_path, monkeypatch):
     def use_model() -> ToolResult:
         pytest.fail("A disabled model tool was executed")
 
+    def initial_observation(*, requested: bool) -> ToolResult | None:
+        return ToolResult(images=[b"observation"]) if requested else None
+
+    monkeypatch.setattr(robot, "initial_planner_observation", initial_observation)
     robot.add_tools((native_status, use_model))
     args = Namespace(
-        policy_mode="code", code_timeout_s=10, code_max_calls=4, no_images=False
+        policy_mode="code", code_timeout_s=10, code_max_calls=4, no_images=no_images
     )
     bundle = PromptBundle(
         system=lambda _: "Use direct tools.", user=lambda _: "Observe."
@@ -116,6 +123,11 @@ def test_default_code_prompt_and_dispatch_without_model(tmp_path, monkeypatch):
         variables,
     ):
         prompt = bundle.render("system", variables=variables)
+        observation = policy.initial_planner_observation()
+        assert (observation.images if observation else []) == (
+            [] if no_images else [b"observation"]
+        )
+        assert ("robo.request_image" in prompt) is (not no_images)
         assert "persistent Python session" in prompt
         assert "robo.native_status" in prompt
         assert "Use direct tools." not in prompt and "robo.use_model" not in prompt
@@ -179,9 +191,9 @@ def test_cell_captures_each_primitive_once_and_returns_latest_feedback(policy):
         )
     assert result.data["exception"] is None
     assert result.data["primitive_call_count"] == 2
-    assert result.data["last_tool_result"] == {"distance": 2}
+    assert result.data["last_tool_result"] == {"tool": "move"}
     assert "'distance': 2" in result.data["stdout"]
-    assert result.images == [b"observation"]
+    assert not result.images
     assert robot.observations == [
         {"action": "move", "distance": 1},
         {"action": "move", "distance": 2},
@@ -220,7 +232,7 @@ def test_nested_call_cancelled_before_admission_has_no_execution_times(policy):
     assert robot.observations == []
 
 
-def test_compact_cell_keeps_raw_results_and_attaches_only_selected_snapshots(
+def test_cell_keeps_raw_results_and_attaches_only_selected_snapshots(
     tmp_path, monkeypatch
 ):
     monkeypatch.setattr(logging_module, "_output_dir", tmp_path)
@@ -231,7 +243,6 @@ def test_compact_cell_keeps_raw_results_and_attaches_only_selected_snapshots(
             robot.state.save("agentview.png", np.zeros((3, 5, 3), dtype=np.uint8))
     args = Namespace(
         policy_mode="code",
-        code_feedback="compact",
         code_timeout_s=10,
         code_max_calls=10,
         no_images=False,
@@ -278,7 +289,7 @@ def test_compact_cell_keeps_raw_results_and_attaches_only_selected_snapshots(
     assert cell_log["last_tool_result"] == {"distance": 42}
 
 
-def test_stream_finishes_only_after_a_new_native_success(tmp_path, monkeypatch):
+def test_cell_finishes_only_after_a_new_native_success(tmp_path, monkeypatch):
     monkeypatch.setattr(logging_module, "_output_dir", tmp_path)
 
     class Robot(_BlockingToolkit):
@@ -304,7 +315,7 @@ def test_stream_finishes_only_after_a_new_native_success(tmp_path, monkeypatch):
     robot = Robot(tmp_path / "robot")
     with robot.state.record_step(state={}, terminated=True):
         pass
-    provider = CodePolicyTools(robot, output_dir=tmp_path, stream_feedback=True)
+    provider = CodePolicyTools(robot, output_dir=tmp_path)
     try:
         assert "_finish" not in _run(provider, "print('initial observation')")
         assert "_finish" not in _run(provider, "robo.move(distance=1)")
@@ -441,15 +452,13 @@ def test_timeout_discards_already_queued_cells(policy):
     assert _run(provider, "print('stale' in globals())")["stdout"] == "False\n"
 
 
-@pytest.mark.parametrize("include_images", [False, True])
-def test_python_returns_finish_without_closing_borrowed_robot(policy, include_images):
+def test_python_returns_finish_without_closing_borrowed_robot(policy):
     provider, robot = policy
-    provider._include_images = include_images
     assert _run(provider, "x = 1")["exception"] is None
     code = "try:\n    robo.finish()\nexcept Exception:\n    pass\nrobo.move(distance=1)"
     result = provider.execute_tool("python", {"code": code})
     assert result.data == {"_finish": True}
-    assert result.images == ([b"observation"] if include_images else [])
+    assert not result.images
     assert robot.observations == [{"action": "finish"}]
     assert _run(provider, "x = 2")["code"] == "tool_cancelled"
     provider.close()

@@ -45,7 +45,6 @@ def code_system_prompt(variables: Mapping[str, object] | None = None) -> PromptN
     variables = variables or {}
     return code_parts.system_prompt(
         policy_kind=variables.get("policy_kind", "vla"),
-        stream_feedback=bool(variables.get("stream_code_feedback")),
         depth_probe=bool(variables.get("libero_depth_probe")),
         pull_skill=bool(variables.get("libero_pull_skill")),
         semantic_transfer=bool(variables.get("libero_semantic_transfer")),
@@ -53,9 +52,8 @@ def code_system_prompt(variables: Mapping[str, object] | None = None) -> PromptN
             variables.get("libero_transfer_skill")
             and not (variables.get("generic_tools") or variables.get("geometry"))
         ),
-        compact_images=bool(
-            variables.get("compact_code_feedback")
-            and variables.get("code_feedback_images")
+        overview_images=bool(
+            variables.get("code_policy_images", True)
             and not (variables.get("generic_tools") or variables.get("geometry"))
         ),
     )

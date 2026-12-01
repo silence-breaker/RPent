@@ -476,7 +476,6 @@ def _run_dashboard_task(
             "policy_mode": getattr(task_args, "policy_mode", "tools"),
             "code_timeout_s": getattr(task_args, "code_timeout_s", None),
             "code_max_calls": getattr(task_args, "code_max_calls", None),
-            "code_feedback": getattr(task_args, "code_feedback", "legacy"),
             "elapsed_s": round(time.time() - started, 1),
             "finish": finish_result,
             "environment_success": environment_success,

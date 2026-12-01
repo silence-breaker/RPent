@@ -50,16 +50,6 @@ fine approaches. Change the approach or use `move_pose` when `move_to` stalls
 near a cabinet or shelf. Recover in place from fresh observations.
 """
 
-SCRIPTED_GRASP = """
-Localize the object and destination, choose a grasp height below the object's
-top surface, and check the numeric outcome after each motion. Move above
-the target with the gripper open, descend, close with `set_gripper` and
-lift vertically. Check finger separation. Under --no-am, action calls return
-state without images. Use `robo.view_env_state(step=-1)` to check the latest
-images when the grasp is uncertain. Move above the destination, descend, release and
-check native termination.
-"""
-
 VLA_SKILLS = """
 Pre-position 15–20 cm above the object for `pi0_pick` (try the home pose if
 needed). Start with the object name, then the live instruction or a spatial
@@ -72,35 +62,11 @@ above. Use bounded `pi0_doubled` calls for contact-rich motion with scripted
 alignment between calls.
 """
 
-COMPACT_NO_AM = """
-For a pick-and-place task, use cells for localization, grasp and lift, and
-transport and release. Combine phases when their prerequisites are confirmed.
-In the initial cell, read `robo.view_env_state(step=-1, include_images=False)`,
-print `task_language`, and attach only `agentview_high.png` at that step
-(or `agentview.png` when the high-resolution view is absent).
-
-Localize both the source and destination against that same step in one cell.
-Describe discriminative appearance or position in each SAM3 query. The score
-measures mask confidence; confirm the task identity from the selected view.
-If two queries select the same region or a mask disagrees with the view, use a
-positive point or one back-projection window on the visible object or container.
-For `back_project`, row is y down from the top, column is x from the left.
-Use the step, camera and resolution of the supplied PNG. A mask's world_xyz is
-a visible surface sample and can be biased toward the camera; use confirmed
-geometry to choose the grasp and release points.
-
-Put the approach, descent, close and lift in one bounded cell. Check the motion
-error and episode flags after each move. If the aperture or pose leaves the
-grasp uncertain, attach the wrist at the lift step before attempting transport.
-Put the clearance move, transfer, descent and release in one bounded cell.
-Stop as soon as native termination is reported and call finish in that cell.
-"""
-
-STREAM_NO_AM = """
-Use the task and overview supplied in the first message. Request the calibrated
-overview when it is absent. Group robot calls in a cell until progress depends on
-new visual evidence or a different plan. After each action, check the error,
-episode flags and any applicable numeric feedback before continuing. When the
+NO_AM = """
+Use the task and calibrated observation when supplied. Group robot calls in a
+cell until progress depends on new visual evidence or a different plan.
+After each action, check the error, episode flags and applicable numeric
+feedback before continuing. When the
 next action is uncertain, report the blocking result and request a current image
 only when it helps resolve the decision.
 """
@@ -117,8 +83,7 @@ seek a new calibrated view or evidence about the specific ambiguity.
 def system_prompt(
     *,
     policy_kind: str | None = "vla",
-    compact_images: bool = False,
-    stream_feedback: bool = False,
+    overview_images: bool = True,
     transfer_skill: bool = False,
     semantic_transfer: bool = False,
     depth_probe: bool = False,
@@ -130,17 +95,11 @@ def system_prompt(
         "Linear pull skill": LINEAR_PULL if pull_skill else None,
         "Observation, perception and motion": CONTROL,
         "Grasp strategy": {
-            None: STREAM_NO_AM
-            if stream_feedback
-            else COMPACT_NO_AM
-            if compact_images
-            else SCRIPTED_GRASP,
+            None: NO_AM,
             "wam": "Use bounded `robo.wam_act` chunks and check native termination.",
             "vla": VLA_SKILLS,
         }[policy_kind],
         "Tabletop transfer skill": TRANSFER_SKILL if transfer_skill else None,
         "Semantic transfer": SEMANTIC_TRANSFER if semantic_transfer else None,
-        "Depth measurements": DEPTH_PROBE
-        if depth_probe and stream_feedback and compact_images
-        else None,
+        "Depth measurements": DEPTH_PROBE if depth_probe and overview_images else None,
     }

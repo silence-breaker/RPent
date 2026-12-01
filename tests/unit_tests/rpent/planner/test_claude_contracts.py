@@ -224,8 +224,7 @@ def test_options_construct_with_the_installed_claude_sdk(tmp_path: Path) -> None
     ]
 
 
-@pytest.mark.parametrize("feedback", ["legacy", "compact", "stream"])
-def test_code_policy_disables_claude_host_tools(tmp_path, feedback):
+def test_code_policy_disables_claude_host_tools(tmp_path):
     sink = RecordingSink()
     robot = Toolkit(
         state=EnvState(tmp_path / "state"), dashboard_events=sink, memory=None
@@ -233,7 +232,6 @@ def test_code_policy_disables_claude_host_tools(tmp_path, feedback):
     planner = make_planner(tmp_path, sink)
     args = Namespace(
         policy_mode="code",
-        code_feedback=feedback,
         code_timeout_s=10,
         code_max_calls=4,
         no_images=False,

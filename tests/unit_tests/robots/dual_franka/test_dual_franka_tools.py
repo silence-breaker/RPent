@@ -967,7 +967,14 @@ def test_code_policy_preserves_dual_franka_operator_gates(
             assert not reset.is_error
             observed = provider.execute_tool("python", {"code": "robo.observe()"})
             assert observed.data["exception"] is None
-            assert observed.images
+            assert not observed.images
+            step = observed.data["step"]
+            selected = provider.execute_tool(
+                "python",
+                {"code": f"robo.request_image(step={step}, artifact='d455.png')"},
+            )
+            assert selected.data["exception"] is None
+            assert selected.images == [toolkit.state.load_bytes("d455.png", step=step)]
             assert not env.moves
             moved = provider.execute_tool("python", {"code": code})
             assert moved.data["exception"] is None

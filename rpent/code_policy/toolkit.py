@@ -37,11 +37,9 @@ from rpent.tools.toolkit import Toolkit
 MEMORY_TOOLS = frozenset({"read_text_file", "write_text_file", "list_dir"})
 # Operator requests wait for a person, which can outlast a cell's time limit.
 OPERATOR_TOOLS = frozenset({"request_scene_reset", "request_operator_verdict"})
-MAX_IMAGES = 8
-MAX_IMAGE_BYTES = 16 * 1024 * 1024
 MAX_REQUESTED_IMAGES = 2
 MAX_REQUESTED_IMAGE_BYTES = 2 * 1024 * 1024
-MAX_COMPACT_OUTPUT_CHARS = 4096
+MAX_CELL_OUTPUT_CHARS = 4096
 
 
 class CodePolicyTools(Toolkit):
@@ -62,8 +60,6 @@ class CodePolicyTools(Toolkit):
         timeout_s: float = 120.0,
         max_calls: int = 100,
         include_images: bool = True,
-        compact_feedback: bool = False,
-        stream_feedback: bool = False,
     ) -> None:
         if not math.isfinite(timeout_s) or timeout_s <= 0:
             raise ValueError("code timeout must be finite and positive")
@@ -76,10 +72,8 @@ class CodePolicyTools(Toolkit):
             if item.name not in MEMORY_TOOLS
         }
         self._include_images = include_images
-        self._compact_feedback = compact_feedback or stream_feedback
-        self._stream_feedback = stream_feedback
         self._cell_tools: dict[str, Tool] = {}
-        if self._compact_feedback and include_images:
+        if include_images:
             self._cell_tools["request_image"] = self._request_image
         if ({"python"} | self._cell_tools.keys()) & self._declarations.keys():
             raise ValueError("Robot tools conflict with the code-policy API")
@@ -137,8 +131,8 @@ class CodePolicyTools(Toolkit):
     def initial_planner_observation(
         self, *, requested: bool = False
     ) -> ToolResult | None:
-        """Expose the recorded bootstrap observation in stream mode."""
-        if not self._stream_feedback or not self._include_images:
+        """Expose the recorded bootstrap observation when images are enabled."""
+        if not self._include_images:
             return None
         return self._toolkit.initial_planner_observation(requested=True)
 
@@ -197,8 +191,7 @@ class CodePolicyTools(Toolkit):
         starting_record = self.state.latest_record()
         result = self._session.execute(code, timeout_s=self._timeout_s)
         if (
-            self._stream_feedback
-            and self._finish_result is None
+            self._finish_result is None
             and not result["interrupted"]
             and self._calls < self._max_calls
             and (record := self.state.latest_record()) is not None
@@ -225,44 +218,40 @@ class CodePolicyTools(Toolkit):
         if self._finish_result is not None:
             # Planners end on the finish payload; later cells are rejected.
             self._scheduler.cancel(close=True)
-            return ToolResult(
-                data=self._finish_result,
-                images=[] if self._compact_feedback else self._images,
-            )
-        if self._compact_feedback:
-            for channel in ("stdout", "stderr"):
-                if len(result[channel]) > MAX_COMPACT_OUTPUT_CHARS:
-                    result[channel] = (
-                        result[channel][:MAX_COMPACT_OUTPUT_CHARS]
-                        + "\n[truncated; full output in the cell log]"
-                    )
-            record = self.state.latest_record()
-            if record is not None:
-                result.update(
-                    step=record.step_idx,
-                    terminated=record.terminated,
-                    truncated=record.truncated,
+            return ToolResult(data=self._finish_result)
+        for channel in ("stdout", "stderr"):
+            if len(result[channel]) > MAX_CELL_OUTPUT_CHARS:
+                result[channel] = (
+                    result[channel][:MAX_CELL_OUTPUT_CHARS]
+                    + "\n[truncated; full output in the cell log]"
                 )
-            if self._last_result is not None:
-                result["last_tool_result"] = {
-                    "tool": self._last_tool,
-                    **{
-                        key: self._last_result[key]
-                        for key in (
-                            "error",
-                            "code",
-                            "success",
-                            "interrupted",
-                            "next_action",
-                            "found",
-                            "world_error",
-                            "step",
-                        )
-                        if key in self._last_result
-                    },
-                }
-            if self._requested_images:
-                result["images"] = list(self._requested_images.values())
+        record = self.state.latest_record()
+        if record is not None:
+            result.update(
+                step=record.step_idx,
+                terminated=record.terminated,
+                truncated=record.truncated,
+            )
+        if self._last_result is not None:
+            result["last_tool_result"] = {
+                "tool": self._last_tool,
+                **{
+                    key: self._last_result[key]
+                    for key in (
+                        "error",
+                        "code",
+                        "success",
+                        "interrupted",
+                        "next_action",
+                        "found",
+                        "world_error",
+                        "step",
+                    )
+                    if key in self._last_result
+                },
+            }
+        if self._requested_images:
+            result["images"] = list(self._requested_images.values())
         return ToolResult(data=result, images=self._images)
 
     def execute_tool(self, name: str, input_dict: dict[str, Any]) -> ToolResult:
@@ -293,12 +282,6 @@ class CodePolicyTools(Toolkit):
                 raise RuntimeError("Code-policy execution was cancelled")
         if self._finish_result is not None:
             raise RuntimeError("The task has finished; no further robot calls")
-        if (
-            not self._compact_feedback
-            and name not in self._cell_tools
-            and not self._declarations[name].readonly
-        ):
-            self._images = []
         if self._calls >= self._max_calls:
             raise RuntimeError("Primitive call budget exhausted for this cell")
         self._calls += 1
@@ -326,15 +309,6 @@ class CodePolicyTools(Toolkit):
             if verdict := finish_payload(name, result.data, is_error=result.is_error):
                 self._finish_result = verdict
             entry["result"] = self._last_result
-            if self._include_images and not self._compact_feedback and result.images:
-                images = []
-                size = 0
-                for image in result.images[:MAX_IMAGES]:
-                    if size + len(image) > MAX_IMAGE_BYTES:
-                        break
-                    images.append(image)
-                    size += len(image)
-                self._images = images
             if result.data.get("interrupted"):
                 with self._scheduler.condition:
                     # A robot-side stop is external unless this toolkit paused.

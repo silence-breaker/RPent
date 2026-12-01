@@ -48,9 +48,7 @@ class PromptBundle:
         if variant == "system" and (variables or {}).get("policy_mode") == "code":
             prompt = {
                 **code_policy_system_prompt(
-                    compact_feedback=bool(variables.get("compact_code_feedback")),
-                    include_images=bool(variables.get("code_feedback_images", True)),
-                    stream_feedback=bool(variables.get("stream_code_feedback")),
+                    include_images=bool(variables.get("code_policy_images", True)),
                 ),
                 "Robot operating knowledge": self.code_system(variables)
                 if self.code_system

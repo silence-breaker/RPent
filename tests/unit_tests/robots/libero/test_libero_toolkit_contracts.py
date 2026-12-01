@@ -474,7 +474,7 @@ def test_rgbd_menu_preserves_the_planners_task_and_memory_instructions(settings)
 )
 @pytest.mark.parametrize("enable_probe", [False, True])
 @pytest.mark.parametrize("enable_pull", [False, True])
-def test_optional_code_tools_registration_is_independent_of_feedback(
+def test_optional_code_tools_match_their_prompt_guidance(
     tmp_path,
     monkeypatch,
     fake_single_arm_primitives,
@@ -513,36 +513,23 @@ def test_optional_code_tools_registration_is_independent_of_feedback(
     runtime_kwargs = {"env": object(), "sam3_client": object()}
     if enable_semantic:
         runtime_kwargs.update(robot_spec._molmo_clients(args, object()))
-    tools_by_feedback = []
-    for feedback in ("legacy", "stream"):
-        args.code_feedback = feedback
-        config = configure_policy(spec.parse_config(args), args)
-        robot = robot_spec.get_toolkit(
-            config=config,
-            runtime_kwargs=runtime_kwargs,
-            dashboard_events=NullDashboardEventSink(),
-            state_output_dir=tmp_path / feedback,
-        )
-        tools_by_feedback.append(_tool_names(robot))
-        guidance = prompt_bundle.code_system_prompt(
-            {
-                **config.prompt_vars,
-                "stream_code_feedback": feedback == "stream",
-                "compact_code_feedback": feedback == "stream",
-                "code_feedback_images": True,
-            }
-        )
-        assert bool(guidance["Tabletop transfer skill"]) is enable_skill
-        assert ("transfer_from_image" in tools_by_feedback[-1]) is enable_skill
-        assert bool(guidance["Semantic transfer"]) is enable_semantic
-        assert ("transfer" in tools_by_feedback[-1]) is enable_semantic
-        assert bool(guidance["Depth measurements"]) is (
-            enable_probe and feedback == "stream"
-        )
-        assert ("probe_depth" in tools_by_feedback[-1]) is enable_probe
-        assert bool(guidance["Linear pull skill"]) is enable_pull
-        assert ("pull_from_image" in tools_by_feedback[-1]) is enable_pull
-    assert tools_by_feedback[0] == tools_by_feedback[1]
+    config = configure_policy(spec.parse_config(args), args)
+    robot = robot_spec.get_toolkit(
+        config=config,
+        runtime_kwargs=runtime_kwargs,
+        dashboard_events=NullDashboardEventSink(),
+        state_output_dir=tmp_path,
+    )
+    tools = _tool_names(robot)
+    guidance = prompt_bundle.code_system_prompt(config.prompt_vars)
+    assert bool(guidance["Tabletop transfer skill"]) is enable_skill
+    assert ("transfer_from_image" in tools) is enable_skill
+    assert bool(guidance["Semantic transfer"]) is enable_semantic
+    assert ("transfer" in tools) is enable_semantic
+    assert bool(guidance["Depth measurements"]) is enable_probe
+    assert ("probe_depth" in tools) is enable_probe
+    assert bool(guidance["Linear pull skill"]) is enable_pull
+    assert ("pull_from_image" in tools) is enable_pull
 
 
 def test_toolkit_modes_construct_with_fake_primitives(
