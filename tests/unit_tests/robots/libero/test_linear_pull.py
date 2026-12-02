@@ -439,3 +439,72 @@ def test_close_panel_uses_horizontal_wrist_when_overhead_is_blocked(tmp_path) ->
     tool_z = Rotation.from_quat(pose_quats[0]).as_matrix()[:, 2]
     # Tilted wrist pitches tool Z toward -y (into panel) while still angled downward.
     assert float(tool_z[1]) < -0.4 and float(tool_z[2]) < -0.5
+
+
+def test_pull_snaps_shallow_edge_click_to_bar_center(tmp_path) -> None:
+    row, col = np.mgrid[:100, :100]
+    world = np.stack((col * 0.004, np.zeros_like(row), 0.90 + row * 0.004), axis=-1)
+    # Shallow root at [50, 50] (+0.012 m), deeper bar center at [50, 52..66] (+0.028 m).
+    world[45:56, 40:51, 1] = 0.012
+    world[45:56, 51:66, 1] = 0.028
+    state = EnvState(tmp_path)
+    with state.record_step(state={}, extras={"episode_id": "snap"}):
+        state.save("agentview_high.png", np.zeros((100, 100, 3), dtype=np.uint8))
+        state.save("agentview_world_high.npz", world)
+
+    class SnapPrimitives:
+        def __init__(self) -> None:
+            self.quat = [1.0, 0.0, 0.0, 0.0]
+            self.pos = [0.10, 0.05, 1.12]
+            self.env = SimpleNamespace(
+                terminated=False,
+                truncated=False,
+                raw_obs=lambda: {
+                    "robot0_eef_quat": list(self.quat),
+                    "robot0_eef_pos": list(self.pos),
+                    "robot0_gripper_qpos": [0.02, -0.02],
+                },
+            )
+
+        @staticmethod
+        def set_gripper(**kwargs):
+            return ToolResult(data={})
+
+        @staticmethod
+        def release(**kwargs):
+            return ToolResult(data={})
+
+        def move_pose(self, *, xyz, target_quat, **kwargs):
+            self.pos = list(xyz)
+            self.quat = list(target_quat)
+            return ToolResult(
+                data={
+                    "final_dist_m": 0.0,
+                    "final_rotation_error_rad": 0.0,
+                    "final_eef_pos": xyz,
+                }
+            )
+
+        def move_to(self, *, xyz, **kwargs):
+            self.pos = list(xyz)
+            return ToolResult(
+                data={"final_dist_m": 0.0, "final_eef_pos": xyz, "stalled": False}
+            )
+
+        @staticmethod
+        def camera_world_map(*_):
+            moved = world.copy()
+            moved[..., 1] += 0.045
+            moved[45:56, 42:62] = np.nan
+            return moved, {}
+
+    skill = LinearPullSkill(state, SnapPrimitives())
+    res = skill.pull(
+        observation=RGBDFrameRef(
+            episode="snap", step=0, camera="agentview", resolution="high"
+        ),
+        handle_point=[50, 50],
+        face_point=[50, 75],
+    ).data
+    assert res.get("refined_handle_point") is not None
+    assert float(res["handle_xyz"][1]) > 0.020

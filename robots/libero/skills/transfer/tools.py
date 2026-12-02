@@ -285,7 +285,7 @@ class TransferSkill:
         moves: list[dict[str, Any]] = []
         high = max(clearance_z, float(env.raw_obs()["robot0_eef_pos"][2]))
         above_pick = [pick[0], pick[1], high]
-        min_ap = 0.004 if target_yaw is not None else 0.006
+        min_ap = 0.0022 if target_yaw is not None else 0.006
 
         def move_checked(
             phase: str, xyz: list[float], gripper: float, step_clip: float, tol: float
@@ -478,9 +478,9 @@ class TransferSkill:
             place_xyz=place,
             clearance_z=clearance_z,
             **(
-                {"target_yaw": target_yaw, "min_aperture_m": 0.004}
+                {"target_yaw": target_yaw, "min_aperture_m": 0.0022}
                 if target_yaw is not None
-                else ({"min_aperture_m": 0.004} if narrow_source else {})
+                else ({"min_aperture_m": 0.0022} if narrow_source else {})
             ),
         )
         transfer.data["poses"] = poses

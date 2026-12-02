@@ -386,6 +386,43 @@ class LinearPullSkill:
         refined_point = None
         try:
             geometry = measure_pull_geometry(world, handle_point, face_point)
+            # Snap shallow edge/root clicks to a higher-protrusion bar point on the same panel.
+            if geometry.protrusion < 0.018:
+                h, w = world.shape[:2]
+                stride = max(1, min(h, w) // 64)
+                hr, hc = handle_point
+                best_center: tuple[list[int], PullGeometry] | None = None
+                for dr in (-stride, 0, stride):
+                    for dc in (-stride, 0, stride):
+                        if dr == dc == 0:
+                            continue
+                        cand = [hr + dr, hc + dc]
+                        if not (0 <= cand[0] < h and 0 <= cand[1] < w):
+                            continue
+                        try:
+                            other = measure_pull_geometry(world, cand, face_point)
+                        except ValueError:
+                            continue
+                        if (
+                            float(other.axis @ geometry.axis) > 0.985
+                            and abs(
+                                float(
+                                    (other.surface - geometry.surface) @ geometry.axis
+                                )
+                            )
+                            < 0.008
+                            and abs(float(other.handle[2] - geometry.handle[2])) < 0.012
+                        ):
+                            if (
+                                best_center is None
+                                or other.protrusion > best_center[1].protrusion
+                            ):
+                                best_center = (cand, other)
+                if (
+                    best_center is not None
+                    and best_center[1].protrusion > geometry.protrusion + 0.004
+                ):
+                    refined_point, geometry = best_center
         except ValueError as exc:
             nearby = _nearby_handle(world, handle_point) if face_point is None else None
             if nearby is None and face_point is not None:
@@ -626,6 +663,7 @@ class LinearPullSkill:
             )
         else:
             stops = (0.045, travel_m) if travel_m > 0.06 else (travel_m,)
+        recovered_stall = False
         for step_idx, travel in enumerate(stops):
             target = grasp + travel * axis
             move = primitives.move_to(
@@ -647,9 +685,53 @@ class LinearPullSkill:
                     and aperture >= 0.006
                 ):
                     break
-                return outcome(
-                    "Pull stalled or the fingers lost the handle", aperture_m=aperture
-                )
+                if (
+                    step_idx == 0
+                    and not recovered_stall
+                    and move["final_dist_m"] > 0.012
+                    and aperture >= 0.006
+                ):
+                    recovered_stall = True
+                    primitives.release(max_steps=10)
+                    if env.terminated or env.truncated:
+                        return outcome()
+                    grasp = grasp + 0.008 * axis
+                    backoff = primitives.move_to(
+                        xyz=grasp.tolist(),
+                        gripper=-1,
+                        tol=PANDA_SPEC.pos_tol_fine_m,
+                        step_clip=PANDA_SPEC.step_clip_fine_m,
+                        max_steps=50,
+                    ).data
+                    moves.append({"stage": "recenter", **backoff})
+                    if env.terminated or env.truncated:
+                        return outcome()
+                    primitives.set_gripper(gripper=1, steps=15)
+                    if env.terminated or env.truncated:
+                        return outcome()
+                    grasp_obs = env.raw_obs()
+                    aperture = float(np.abs(grasp_obs["robot0_gripper_qpos"]).sum())
+                    if aperture >= 0.006:
+                        target = grasp + travel * axis
+                        move = primitives.move_to(
+                            xyz=target.tolist(),
+                            gripper=1,
+                            tol=PANDA_SPEC.pos_tol_fine_m + 0.002,
+                            step_clip=PANDA_SPEC.step_clip_fine_m,
+                            max_steps=90,
+                        ).data
+                        moves.append({"stage": stage, **move})
+                        if env.terminated or env.truncated:
+                            return outcome()
+                        aperture = float(
+                            np.abs(env.raw_obs()["robot0_gripper_qpos"]).sum()
+                        )
+                if move["final_dist_m"] > 0.012 or aperture < 0.006:
+                    primitives.release(max_steps=10)
+                    return outcome(
+                        "Pull stalled or the fingers lost the handle",
+                        aperture_m=aperture,
+                    )
             achieved = float(
                 (np.asarray(move["final_eef_pos"]) - grasp_obs["robot0_eef_pos"]) @ axis
             )
