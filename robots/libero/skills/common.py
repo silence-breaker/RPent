@@ -262,6 +262,8 @@ def overhead_obstacle_cells(
     radius_m: float,
     *,
     cell_m: float = 0.01,
+    exclude_xy: Sequence[float] | None = None,
+    exclude_radius_m: float = 0.10,
 ) -> int:
     """Count unique occupied XY cells above ``xy`` within ``(z_low, z_high)``."""
     pts = world.reshape(-1, 3)
@@ -277,9 +279,116 @@ def overhead_obstacle_cells(
         & (pts[:, 2] > z_low)
         & (pts[:, 2] < z_high)
     )
+    if exclude_xy is not None:
+        in_cyl &= (
+            np.linalg.norm(
+                pts[:, :2] - np.asarray(exclude_xy[:2], dtype=np.float64), axis=1
+            )
+            >= exclude_radius_m
+        )
     if not in_cyl.any():
         return 0
     return int(len(np.unique(np.floor(pts[in_cyl, :2] / cell_m).astype(int), axis=0)))
+
+
+def is_top_down(quat: Sequence[float] | None, *, max_tilt_rad: float = 0.25) -> bool:
+    """Return True if ``quat`` keeps tool Z pointing downward within ``max_tilt_rad``."""
+    if quat is None:
+        return True
+    tool_z = Rotation.from_quat(quat).as_matrix()[:, 2]
+    return bool(float(tool_z[2]) < -float(np.cos(max_tilt_rad)))
+
+
+def fit_vertical_plane(
+    world: np.ndarray,
+    anchors: Sequence[Sequence[int]],
+    cam_pos: Sequence[float],
+    *,
+    max_z_diff: float = 0.11,
+    max_xy_dist: float = 0.30,
+    ref_xyz: Sequence[float] | None = None,
+    require_protrusion: bool = False,
+) -> tuple[np.ndarray, np.ndarray] | None:
+    """Fit a camera-facing vertical surface plane around ``anchors`` via SVD consensus."""
+    h, w = world.shape[:2]
+    cam_xy = np.asarray(cam_pos[:2], dtype=np.float64)
+    ref = np.asarray(ref_xyz, dtype=np.float64) if ref_xyz is not None else None
+    half = max(4, h // 128)
+    step_r = max(8, h // 48)
+    step_c = max(8, w // 56)
+
+    def _plane_at(pt: Sequence[int]) -> tuple[np.ndarray, np.ndarray] | None:
+        r0, c0 = int(pt[0]), int(pt[1])
+        raw = (
+            world[max(0, r0 - half) : r0 + half + 1, max(0, c0 - half) : c0 + half + 1]
+            .reshape(-1, 3)
+            .astype(np.float64)
+        )
+        pts = raw[np.isfinite(raw).all(axis=1) & (np.abs(raw).sum(axis=1) > 0)]
+        if len(pts) < 16:
+            return None
+        med = np.median(pts, axis=0)
+        pts = pts[np.linalg.norm(pts - med, axis=1) < 0.08]
+        if len(pts) < 16:
+            return None
+        _, scale, basis = np.linalg.svd(pts - pts.mean(axis=0), full_matrices=False)
+        cand = basis[-1].astype(float)
+        if abs(cand[2]) > 0.20 or scale[1] < 0.020 or scale[1] < 3.0 * scale[2]:
+            return None
+        cand[2] = 0.0
+        cand /= np.linalg.norm(cand)
+        if float((cam_xy - med[:2]) @ cand[:2]) < 0:
+            cand = -cand
+        return med, cand
+
+    cands: list[tuple[np.ndarray, np.ndarray]] = []
+    for base in anchors:
+        br, bc = int(base[0]), int(base[1])
+        for dr in (0, -step_r, step_r, -2 * step_r, 2 * step_r):
+            for dc in (
+                0,
+                -step_c,
+                step_c,
+                -2 * step_c,
+                2 * step_c,
+                -3 * step_c,
+                3 * step_c,
+            ):
+                rr, cc = br + dr, bc + dc
+                if not (0 <= rr < h and 0 <= cc < w):
+                    continue
+                fit = _plane_at((rr, cc))
+                if fit is None:
+                    continue
+                med, ax = fit
+                if ref is not None:
+                    if (
+                        abs(float(med[2] - ref[2])) > max_z_diff
+                        or float(np.linalg.norm(med[:2] - ref[:2])) > max_xy_dist
+                    ):
+                        continue
+                    if (
+                        require_protrusion
+                        and float((ref[:2] - med[:2]) @ ax[:2]) < 0.012
+                    ):
+                        continue
+                cands.append((med, ax))
+    if not cands:
+        return None
+    axes = np.stack([c[1] for c in cands])
+    agree = (axes @ axes.T) > 0.96
+    best_idx = int(agree.sum(axis=1).argmax())
+    keep = agree[best_idx]
+    normal = np.median(axes[keep], axis=0)
+    normal[2] = 0.0
+    norm = float(np.linalg.norm(normal))
+    if norm < 1e-4:
+        return None
+    normal /= norm
+    surf = np.median([c[0] for c, k in zip(cands, keep) if k], axis=0)
+    if float((cam_xy - surf[:2]) @ normal[:2]) < 0:
+        normal = -normal
+    return surf, normal
 
 
 def choose_clear_yaw(

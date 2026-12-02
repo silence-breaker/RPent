@@ -19,11 +19,12 @@ from rpent.prompt.utils import PromptNode
 SKILL_SELECTION = (
     "Match the task instruction to an available skill first. When the initial "
     "overview image shows the target, call the matching skill directly in the "
-    "first cell with its observation field — do NOT run exploratory "
-    "back_project, probe_depth, or segment calls beforehand. Skills handle "
-    "their own geometry, clearance, and closed-loop servoing. Use primitives or "
-    "probe_depth only for steps without a matching skill or when recovering "
-    "after needs_continuation."
+    "first cell with its observation field and pixel coordinates — do NOT run "
+    "exploratory probe_depth, back_project, or segment calls beforehand. For "
+    "multi-step tasks (e.g. open/close then place, turn knob then place), chain "
+    "skills directly: execute skill 1, request the latest frame, then execute "
+    "skill 2. Use primitives or probe_depth only when no skill matches or when "
+    "recovering after needs_continuation."
 )
 
 CONTROL = """
@@ -75,7 +76,7 @@ only when it helps resolve the decision.
 """
 
 DEPTH_PROBE = """
-Batch the named points or windows needed for the next action with
+When falling back to raw primitives (no matching skill), batch the named points or windows needed for the next action with
 `robo.probe_depth`, up to 32 entries. Use the frame reference from the
 overview or `robo.view_env_state` and keep the measurements in Python.
 When the measurements give a clear route, start the next action in the same

@@ -383,3 +383,59 @@ def test_close_panel_and_pull_closed_loop_exit_on_stall(tmp_path) -> None:
     assert "error" not in pull_res
     assert pull_res["observed_travel_m"] == pytest.approx(0.045)
     assert pull_res["phase"] == "release"
+
+
+def test_close_panel_uses_horizontal_wrist_when_overhead_is_blocked(tmp_path) -> None:
+    row, col = np.mgrid[:100, :100]
+    world = np.stack((col * 0.002, np.zeros_like(row), 0.90 + row * 0.0015), axis=-1)
+    # Overhanging upper drawer/cabinet above the recessed push corridor (y = -0.06..-0.18, z = 1.05).
+    world[80:95, 30:70, 1] = -0.10
+    world[80:95, 30:70, 2] = 1.05
+    state = EnvState(tmp_path)
+    with state.record_step(state={}, extras={"episode_id": "bot"}):
+        state.save("agentview_high.png", np.zeros((100, 100, 3), dtype=np.uint8))
+        state.save("agentview_world_high.npz", world)
+
+    pose_quats = []
+
+    class BotPrimitives:
+        env = SimpleNamespace(
+            terminated=False,
+            truncated=False,
+            raw_obs=lambda: {
+                "robot0_eef_quat": [1.0, 0.0, 0.0, 0.0],
+                "robot0_eef_pos": [0.10, 0.25, 1.10],
+            },
+        )
+
+        @staticmethod
+        def set_gripper(**kwargs):
+            return ToolResult(data={})
+
+        @staticmethod
+        def move_pose(*, xyz, target_quat, **kwargs):
+            pose_quats.append(list(target_quat))
+            return ToolResult(data={"final_dist_m": 0.0, "final_eef_pos": xyz})
+
+        @staticmethod
+        def move_to(*, xyz, **kwargs):
+            return ToolResult(
+                data={"final_dist_m": 0.0, "final_eef_pos": xyz, "stalled": False}
+            )
+
+        @staticmethod
+        def camera_world_map(*_):
+            return world.copy(), {}
+
+    skill = LinearPullSkill(state, BotPrimitives())
+    res = skill.close_panel(
+        observation=RGBDFrameRef(
+            episode="bot", step=0, camera="agentview", resolution="high"
+        ),
+        panel_point=[40, 50],
+    ).data
+    assert res["phase"] == "close"
+    assert pose_quats
+    tool_z = Rotation.from_quat(pose_quats[0]).as_matrix()[:, 2]
+    # Tilted wrist pitches tool Z toward -y (into panel) while still angled downward.
+    assert float(tool_z[1]) < -0.4 and float(tool_z[2]) < -0.5

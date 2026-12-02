@@ -30,7 +30,12 @@ from pydantic import Field
 
 from components.tools.rgbd.observation import RGBDFrameRef
 from robots.libero import tools as libero_tools
-from robots.libero.skills.common import PANDA_SPEC, overhead_obstacle_cells
+from robots.libero.skills.common import (
+    PANDA_SPEC,
+    is_top_down,
+    move_pose_clear,
+    overhead_obstacle_cells,
+)
 from robots.libero.skills.registry import SkillBinding, SkillContext
 from robots.libero.skills.transfer.prompts import (
     PIXEL_TRANSFER_INPUT,
@@ -158,6 +163,8 @@ class TransferSkill:
             place[2] += pick[2] - source_height + 0.012
         span = measurements[destination_role].get("span_xy_m")
         opening_radius = 0.5 * float(min(span)) if span else 0.0
+        src_span = grasp.get("span_xy_m")
+        narrow_source = bool(src_span and min(src_span) < 0.020)
         return self._execute_transfer(
             step,
             {"top_grasp": pick.tolist(), destination_role: place.tolist()},
@@ -165,6 +172,7 @@ class TransferSkill:
             target_yaw=grasp.get("yaw"),
             observation=observation,
             opening_radius_m=opening_radius,
+            narrow_source=narrow_source,
         )
 
     def _transfer_frame_error(self, observation: RGBDFrameRef) -> ToolResult | None:
@@ -223,7 +231,19 @@ class TransferSkill:
         z_low = place[2] + PANDA_SPEC.finger_length_m
         z_high = z_low + PANDA_SPEC.wrist_clearance_height_m
         radius = max(PANDA_SPEC.palm_half_width_m, opening_radius_m)
-        if overhead_obstacle_cells(world, place[:2], z_low, z_high, radius) < 4:
+        eef_xy = None
+        try:
+            eef = self._primitives.env.raw_obs()["robot0_eef_pos"]
+            if float(eef[2]) > z_low - 0.05:
+                eef_xy = eef[:2]
+        except Exception:
+            pass
+        if (
+            overhead_obstacle_cells(
+                world, place[:2], z_low, z_high, radius, exclude_xy=eef_xy
+            )
+            < 4
+        ):
             return None
         entry_dir = np.array([1.0, 0.0], dtype=float)
         try:
@@ -304,11 +324,38 @@ class TransferSkill:
                 )
             return None
 
-        if stop := move_checked("approach", above_pick, -1.0, 0.025, 0.009):
+        if not is_top_down(env.raw_obs().get("robot0_eef_quat")):
+            pose_res = move_pose_clear(
+                self._primitives,
+                above_pick,
+                float(target_yaw or 0.0),
+                gripper=-1.0,
+                tol=0.012,
+                ori_tol=PANDA_SPEC.ori_tol_rad,
+                step_clip=PANDA_SPEC.step_clip_fast_m,
+            )
+            moves.append({"phase": "approach", **pose_res})
+            if env.terminated or env.truncated:
+                return ToolResult(
+                    data={
+                        "poses": poses,
+                        "horizontal_entry": True,
+                        "phase": "approach",
+                        "moves": moves,
+                        "terminated": env.terminated,
+                        "truncated": env.truncated,
+                    }
+                )
+        elif stop := move_checked("approach", above_pick, -1.0, 0.025, 0.009):
             return stop
-        if stop := move_checked(
-            "descend", pick, -1.0, 0.012, 0.005 if target_yaw is not None else 0.009
-        ):
+        desc_tol = 0.005 if target_yaw is not None else 0.009
+        if abs(high - float(pick[2])) > PANDA_SPEC.carry_hop_m:
+            mid_pick = [pick[0], pick[1], float(pick[2]) + PANDA_SPEC.carry_lift_m]
+            if stop := move_checked(
+                "descend", mid_pick, -1.0, PANDA_SPEC.step_clip_fast_m, 0.015
+            ):
+                return stop
+        if stop := move_checked("descend", pick, -1.0, 0.012, desc_tol):
             return stop
         open_ap = float(np.abs(env.raw_obs()["robot0_gripper_qpos"]).sum())
         self._primitives.set_gripper(
@@ -395,6 +442,7 @@ class TransferSkill:
         target_yaw: float | None = None,
         observation: RGBDFrameRef | None = None,
         opening_radius_m: float = 0.0,
+        narrow_source: bool = False,
     ) -> ToolResult:
         pick = poses["top_grasp"]
         place = (
@@ -432,7 +480,7 @@ class TransferSkill:
             **(
                 {"target_yaw": target_yaw, "min_aperture_m": 0.004}
                 if target_yaw is not None
-                else {}
+                else ({"min_aperture_m": 0.004} if narrow_source else {})
             ),
         )
         transfer.data["poses"] = poses

@@ -27,6 +27,7 @@ from components.tools.rgbd.observation import RGBDFrameRef
 from robots.libero.skills.common import (
     PANDA_SPEC,
     carry_hops,
+    fit_vertical_plane,
     move_pose_clear,
     validate_active_frame,
 )
@@ -70,8 +71,7 @@ def _fit_door_plane(
     r = max(3, h // 80)
     anchors = [handle_point] + ([door_point] if door_point is not None else [])
     for pt in anchors:
-        rr, cc = pt
-        if not (0 <= rr < h and 0 <= cc < w):
+        if not (0 <= pt[0] < h and 0 <= pt[1] < w):
             return None
 
     h_patch = world[
@@ -97,73 +97,33 @@ def _fit_door_plane(
         if len(d_valid):
             door_xyz = np.median(d_valid.astype(np.float64), axis=0)
 
-    def _plane_at(pt: list[int], half: int) -> tuple[np.ndarray, np.ndarray] | None:
-        raw_pts = (
-            world[
-                max(0, pt[0] - half) : pt[0] + half + 1,
-                max(0, pt[1] - half) : pt[1] + half + 1,
-            ]
-            .reshape(-1, 3)
-            .astype(np.float64)
-        )
-        pts = raw_pts[
-            np.isfinite(raw_pts).all(axis=1) & (np.abs(raw_pts).sum(axis=1) > 0)
-        ]
-        if len(pts) < 16:
-            return None
-        med = np.median(pts, axis=0)
-        pts = pts[np.linalg.norm(pts - med, axis=1) < 0.08]
-        if len(pts) < 16:
-            return None
-        _, scale, basis = np.linalg.svd(pts - pts.mean(axis=0), full_matrices=False)
-        cand = basis[-1].astype(float)
-        if abs(cand[2]) > 0.20 or scale[1] < 0.020 or scale[1] < 3.0 * scale[2]:
-            return None
-        cand[2] = 0.0
-        cand /= np.linalg.norm(cand)
-        if float((cam_pos[:2] - med[:2]) @ cand[:2]) < 0:
-            cand = -cand
-        return med, cand
-
-    normal: np.ndarray | None = None
-    step_r = max(8, h // 48)
-    step_c = max(8, w // 56)
-    grid_pts: list[list[int]] = []
     bases = list(anchors) if require_protrusion else list(reversed(anchors))
-    for base in bases:
-        for dr in (0, -step_r, step_r, -2 * step_r, 2 * step_r):
-            for dc in (
-                0,
-                -step_c,
-                step_c,
-                -2 * step_c,
-                2 * step_c,
-                -3 * step_c,
-                3 * step_c,
-            ):
-                rr, cc = base[0] + dr, base[1] + dc
-                if 0 <= rr < h and 0 <= cc < w:
-                    grid_pts.append([rr, cc])
-    plane_cands = []
-    half = max(4, h // 128)
-    for gp in grid_pts:
-        fit = _plane_at(gp, half)
-        if fit is None:
-            continue
-        med, ax = fit
-        if (
-            abs(float(med[2] - handle_xyz[2])) > 0.11
-            or float(np.linalg.norm(med[:2] - handle_xyz[:2])) > 0.30
-        ):
-            continue
-        if require_protrusion and float((handle_xyz[:2] - med[:2]) @ ax[:2]) < 0.012:
-            continue
-        plane_cands.append((med, ax))
-    if plane_cands:
-        axes = np.stack([c[1] for c in plane_cands])
-        agree = (axes @ axes.T) > 0.96
-        best_idx = int(agree.sum(axis=1).argmax())
-        normal = np.median(axes[agree[best_idx]], axis=0)
+    fit = fit_vertical_plane(
+        world,
+        bases,
+        cam_pos,
+        ref_xyz=handle_xyz,
+        require_protrusion=require_protrusion,
+    )
+    normal: np.ndarray | None = fit[1] if fit is not None else None
+    # When user clicked near the handle edge on the flat door, recover the protruding handle bar.
+    if normal is None and require_protrusion:
+        fallback_fit = fit_vertical_plane(
+            world, bases, cam_pos, ref_xyz=handle_xyz, require_protrusion=False
+        )
+        if fallback_fit is not None:
+            plane_med, cand_normal = fallback_fit
+            stride = max(1, min(h, w) // 512)
+            sub = world[::stride, ::stride, :3].reshape(-1, 3).astype(np.float64)
+            valid = sub[np.isfinite(sub).all(axis=1) & (np.abs(sub).sum(axis=1) > 0)]
+            near = valid[
+                (np.linalg.norm(valid[:, :2] - handle_xyz[:2], axis=1) < 0.14)
+                & (np.abs(valid[:, 2] - handle_xyz[2]) < 0.12)
+            ]
+            prot = near[(near - plane_med) @ cand_normal >= 0.012]
+            if len(prot) >= 12:
+                handle_xyz = np.median(prot, axis=0)
+                normal = cand_normal
     if normal is None:
         try:
             normal = measure_pull_geometry(world, handle_point, door_point).axis
@@ -244,7 +204,7 @@ def _measure_door_geometry(
     action: str,
     hinge_side: str | None,
 ) -> dict[str, Any]:
-    """Infer door plane offset, hinge direction, door radius, and sweep sign from RGB-D."""
+    """Infer door plane offset, hinge direction, radius, height, and sweep sign from RGB-D."""
     up = np.array([0.0, 0.0, 1.0])
     tangent = np.array([-cam_normal[1], cam_normal[0], 0.0], dtype=float)
     tangent /= np.linalg.norm(tangent)
@@ -253,15 +213,31 @@ def _measure_door_geometry(
     sub = world[::stride, ::stride, :3].reshape(-1, 3).astype(np.float64)
     sub = sub[np.isfinite(sub).all(axis=1) & (np.abs(sub).sum(axis=1) > 0)]
 
+    local = sub[np.linalg.norm(sub[:, :2] - handle_xyz[:2], axis=1) < 0.35]
+    table_z = (
+        float(np.percentile(local[:, 2], 5))
+        if len(local) >= 20
+        else float(handle_xyz[2] - 0.15)
+    )
+    above_table = sub[:, 2] > table_z + 0.025
+
     rel = sub - handle_xyz
     dz = rel[:, 2]
     dt = rel @ tangent
     dn = rel @ cam_normal
-    slab = (np.abs(dz) < 0.08) & (np.abs(dt) < 0.60) & (dn > -0.10) & (dn < 0.05)
+    slab = (
+        above_table
+        & (np.abs(dz) < 0.08)
+        & (np.abs(dt) < 0.60)
+        & (dn > -0.10)
+        & (dn < 0.05)
+    )
 
     plane_dn = -0.025 if action == "open" else 0.0
     pos_ext, pos_n = 0.0, 0
     neg_ext, neg_n = 0.0, 0
+    door_top_z = float(handle_xyz[2] + 0.06)
+    door_mid_z = float(handle_xyz[2])
     if slab.any():
         bins = np.linspace(-0.08, 0.04, 25)
         hist, edges = np.histogram(dn[slab], bins=bins)
@@ -272,11 +248,20 @@ def _measure_door_geometry(
         min_pts = max(2, world.shape[0] // 256)
         pos_ext, pos_n = _connected_extent(plane_t, 1.0, min_bin_pts=min_pts)
         neg_ext, neg_n = _connected_extent(plane_t, -1.0, min_bin_pts=min_pts)
+        door_z_pts = sub[
+            above_table
+            & (np.abs(dn - plane_dn) < 0.020)
+            & (np.abs(dt) < 0.45)
+            & (np.abs(dz) < 0.25)
+        ]
+        if len(door_z_pts) >= 12:
+            z_lo, z_hi = np.percentile(door_z_pts[:, 2], [2, 98])
+            door_top_z = float(z_hi)
+            door_mid_z = float(0.5 * (z_lo + z_hi))
 
     left_hinge = np.cross(cam_normal, up)
     preferred_dir = -left_hinge if hinge_side == "right" else left_hinge
     pos_side = float(tangent[:2] @ preferred_dir[:2]) >= 0
-
     close_dir = (
         _body_side_normal(world, handle_xyz, cam_normal)
         if action == "close"
@@ -284,8 +269,21 @@ def _measure_door_geometry(
     )
 
     if action == "close":
+        dn_c = rel @ close_dir
+        body_mask = (
+            (sub[:, 2] > table_z + 0.035)
+            & (dn_c > 0.06)
+            & (dn_c < 0.35)
+            & (np.abs(dt) < 0.50)
+        )
+        pos_body = int(np.count_nonzero(dt[body_mask] > 0.03))
+        neg_body = int(np.count_nonzero(dt[body_mask] < -0.03))
         high_ext, low_ext = max(pos_ext, neg_ext), min(pos_ext, neg_ext)
-        if high_ext >= 0.10 and high_ext >= 1.8 * max(low_ext, 1e-4):
+        if max(pos_body, neg_body) >= 15 and max(pos_body, neg_body) >= 2 * max(
+            min(pos_body, neg_body), 1
+        ):
+            choose_pos = pos_body >= neg_body
+        elif high_ext >= 0.10 and high_ext >= 1.8 * max(low_ext, 1e-4):
             choose_pos = pos_ext >= neg_ext
         elif (
             door_xyz is not None
@@ -326,7 +324,8 @@ def _measure_door_geometry(
         dn_c = rel @ close_dir
         t_hinge = rel @ hinge_dir
         body_junc = t_hinge[
-            (np.abs(dz) < 0.08)
+            (sub[:, 2] > table_z + 0.035)
+            & (np.abs(dz) < 0.12)
             & (dn_c > 0.06)
             & (dn_c < 0.30)
             & (t_hinge > 0.04)
@@ -349,6 +348,8 @@ def _measure_door_geometry(
         "close_dir": close_dir,
         "swing_sign": swing_sign,
         "pivot_depth": pivot_depth,
+        "door_top_z": door_top_z,
+        "door_mid_z": door_mid_z,
     }
 
 
@@ -617,9 +618,13 @@ def hinged_door(
     else:
         close_dir = geom["close_dir"]
         pivot_xy = handle_xyz[:2] + radius_m * hinge_dir[:2]
-        outer_xy = handle_xyz[:2] - (0.8 * PANDA_SPEC.palm_half_width_m) * close_dir[:2]
+        outer_xy = (
+            handle_xyz[:2] - (PANDA_SPEC.palm_half_width_m + 0.015) * close_dir[:2]
+        )
+        push_z = float(geom["door_mid_z"])
         ready_z = max(
-            float(cur_eef[2]), float(handle_xyz[2]) + PANDA_SPEC.carry_lift_m + 0.03
+            float(cur_eef[2]),
+            float(geom["door_top_z"]) + PANDA_SPEC.carry_lift_m,
         )
 
         phase = "approach"
@@ -641,11 +646,7 @@ def hinged_door(
                 "stage": "ready",
                 **move_pose_clear(
                     primitives,
-                    [
-                        float(outer_xy[0]),
-                        float(outer_xy[1]),
-                        float(handle_xyz[2]) + PANDA_SPEC.carry_lift_m,
-                    ],
+                    [float(outer_xy[0]), float(outer_xy[1]), ready_z],
                     yaw,
                     gripper=1.0,
                     tol=0.015,
@@ -659,11 +660,7 @@ def hinged_door(
                 {
                     "stage": "lower",
                     **primitives.move_to(
-                        xyz=[
-                            float(outer_xy[0]),
-                            float(outer_xy[1]),
-                            float(handle_xyz[2]),
-                        ],
+                        xyz=[float(outer_xy[0]), float(outer_xy[1]), push_z],
                         gripper=1.0,
                         tol=0.012,
                         step_clip=0.020,
@@ -682,7 +679,7 @@ def hinged_door(
             theta = (idx / n_steps) * close_rad
             wp_xy = _rotate_xy_about(outer_xy, pivot_xy, theta)
             res = primitives.move_to(
-                xyz=[float(wp_xy[0]), float(wp_xy[1]), float(handle_xyz[2])],
+                xyz=[float(wp_xy[0]), float(wp_xy[1]), push_z],
                 gripper=1.0,
                 tol=PANDA_SPEC.pos_tol_coarse_m,
                 step_clip=0.022,

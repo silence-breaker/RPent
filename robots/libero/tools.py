@@ -955,17 +955,67 @@ class LiberoPrimitives:
                 return outcome(f"Motion did not converge during {phase}")
             return None
 
+        from robots.libero.skills.common import (
+            PANDA_SPEC,
+            is_top_down,
+            move_pose_clear,
+        )
+
         high = max(clearance_z, float(self._last_obs_eef_pos[2]))
         above_pick = np.array([pick[0], pick[1], high])
         above_place = np.array([place[0], place[1], high])
+        cur_quat = (
+            self._last_obs.get("robot0_eef_quat")
+            if isinstance(self._last_obs, dict)
+            else None
+        )
+        if not is_top_down(cur_quat):
+            if np.linalg.norm((above_pick - self._last_obs_eef_pos)[:2]) > 0.05:
+                if stop := move(
+                    np.array([above_pick[0], above_pick[1], high]), -1.0, 0.025
+                ):
+                    return stop
+            pose_res = move_pose_clear(
+                self,
+                above_pick.tolist(),
+                float(target_yaw or 0.0),
+                gripper=-1.0,
+                tol=0.012,
+                ori_tol=PANDA_SPEC.ori_tol_rad,
+                step_clip=PANDA_SPEC.step_clip_fast_m,
+            )
+            moves.append({"phase": phase, **pose_res})
+            if self.env.terminated or self.env.truncated:
+                return outcome()
+        mid_pick = np.array(
+            [pick[0], pick[1], min(high, float(pick[2]) + PANDA_SPEC.carry_lift_m)]
+        )
+        descend_segments = (
+            (
+                ("descend", above_pick, mid_pick, -1.0, PANDA_SPEC.step_clip_fast_m),
+                ("descend", mid_pick, pick, -1.0, 0.012),
+            )
+            if abs(high - float(pick[2])) > PANDA_SPEC.carry_hop_m
+            else (("descend", above_pick, pick, -1.0, 0.012),)
+        )
+        lift_segments = (
+            (
+                ("lift", pick, mid_pick, 1.0, 0.012),
+                ("lift", mid_pick, above_pick, 1.0, PANDA_SPEC.step_clip_fast_m),
+            )
+            if abs(high - float(pick[2])) > PANDA_SPEC.carry_hop_m
+            else (("lift", pick, above_pick, 1.0, 0.012),)
+        )
+        lifted = False
         for phase, start, end, grip, clip in (
             ("approach", self._last_obs_eef_pos.copy(), above_pick, -1.0, 0.025),
-            ("descend", above_pick, pick, -1.0, 0.012),
-            ("lift", pick, above_pick, 1.0, 0.012),
+            *descend_segments,
+            *lift_segments,
             ("transfer", above_pick, above_place, 1.0, 0.018),
             ("lower", above_place, place, 1.0, 0.012),
         ):
-            if phase == "lift":
+            if phase == "lift" and not lifted:
+                lifted = True
                 open_aperture = self._last_obs_gripper
                 self.set_gripper(
                     gripper=1.0, steps=16 if target_yaw is not None else 10
@@ -1865,7 +1915,7 @@ def _measure_transfer_pose(
         return {"error": "Too few valid surface pixels"}
     xy_bounds = np.percentile(surface[:, :2], [5, 95], axis=0)
     spans = xy_bounds[1] - xy_bounds[0]
-    min_span, max_span = (0.015, 0.10) if measure == "top_grasp" else (0.04, 0.50)
+    min_span, max_span = (0.008, 0.10) if measure == "top_grasp" else (0.04, 0.50)
     if np.any(spans < min_span) or np.any(spans > max_span):
         return {
             "error": "Surface dimensions are outside the expected range",

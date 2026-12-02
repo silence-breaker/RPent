@@ -24,7 +24,15 @@ from pydantic import Field
 from scipy.spatial.transform import Rotation
 
 from components.tools.rgbd.observation import RGBDFrameRef
-from robots.libero.skills.common import PANDA_SPEC, carry_hops, move_pose_clear
+from robots.libero.skills.common import (
+    PANDA_SPEC,
+    carry_hops,
+    fit_vertical_plane,
+    is_top_down,
+    move_pose_clear,
+    overhead_obstacle_cells,
+    top_down_quat,
+)
 from robots.libero.skills.linear_pull.prompts import (
     CLOSE_PANEL_CAPABILITY,
     LINEAR_CLOSE,
@@ -380,6 +388,27 @@ class LinearPullSkill:
             geometry = measure_pull_geometry(world, handle_point, face_point)
         except ValueError as exc:
             nearby = _nearby_handle(world, handle_point) if face_point is None else None
+            if nearby is None and face_point is not None:
+                h, w = world.shape[:2]
+                stride = max(1, min(h, w) // 64)
+                hr, hc = handle_point
+                for dr in (-stride, 0, stride):
+                    for dc in (-stride, 0, stride):
+                        if dr == dc == 0:
+                            continue
+                        cand = [hr + dr, hc + dc]
+                        if not (0 <= cand[0] < h and 0 <= cand[1] < w):
+                            continue
+                        try:
+                            nearby = (
+                                cand,
+                                measure_pull_geometry(world, cand, face_point),
+                            )
+                            break
+                        except ValueError:
+                            continue
+                    if nearby is not None:
+                        break
             if nearby is None:
                 return self._localization_error(str(exc))
             refined_point, geometry = nearby
@@ -643,6 +672,35 @@ class LinearPullSkill:
         phase = "release"
         stage = "open"
         primitives.release(max_steps=15)
+        if (
+            not (env.terminated or env.truncated)
+            and hasattr(primitives, "move_pose")
+            and not is_top_down(env.raw_obs().get("robot0_eef_quat"))
+        ):
+            cur_eef = np.asarray(env.raw_obs()["robot0_eef_pos"], dtype=float)
+            clear_xyz = (
+                cur_eef
+                + PANDA_SPEC.palm_half_width_m * axis
+                + PANDA_SPEC.carry_lift_m * up
+            )
+            primitives.move_to(
+                xyz=clear_xyz.tolist(),
+                gripper=-1,
+                tol=PANDA_SPEC.pos_tol_coarse_m,
+                step_clip=PANDA_SPEC.step_clip_fast_m,
+                max_steps=45,
+            )
+            if not (env.terminated or env.truncated):
+                move_pose_clear(
+                    primitives,
+                    clear_xyz.tolist(),
+                    float(np.arctan2(axis[1], axis[0])),
+                    gripper=-1,
+                    tol=PANDA_SPEC.pos_tol_coarse_m,
+                    ori_tol=PANDA_SPEC.ori_tol_rad,
+                    step_clip=PANDA_SPEC.step_clip_fast_m,
+                    max_steps=80,
+                )
         return outcome(travel_m=travel_m, observed_travel_m=travel_confirmed)
 
     def _front_displacement(
@@ -774,42 +832,17 @@ class LinearPullSkill:
                 if nearby is not None:
                     _, geometry = nearby
         if geometry is None:
-            r = max(3, world.shape[0] // 80)
-            h, w = world.shape[:2]
             anchors = [panel_point] + ([face_point] if face_point is not None else [])
-            candidates = []
-            for pr, pc in anchors:
-                for dr in (-2 * r, 0, 2 * r):
-                    for dc in (-2 * r, 0, 2 * r):
-                        rr, cc = pr + dr, pc + dc
-                        if not (0 <= rr < h and 0 <= cc < w):
-                            continue
-                        patch = _finite(_patch(world, [rr, cc], r))
-                        if len(patch) < 12:
-                            continue
-                        surf = np.median(patch, axis=0)
-                        patch = patch[np.linalg.norm(patch - surf, axis=1) < 0.06]
-                        if len(patch) < 12:
-                            continue
-                        _, scale, basis = np.linalg.svd(
-                            patch - patch.mean(axis=0), full_matrices=False
-                        )
-                        ax = basis[-1].astype(float)
-                        if abs(ax[2]) <= 0.20 and scale[1] >= 2.5 * scale[2]:
-                            ax[2] = 0.0
-                            ax /= np.linalg.norm(ax)
-                            if float((cam_pos[:2] - surf[:2]) @ ax[:2]) < 0:
-                                ax = -ax
-                            candidates.append((surf, ax))
-            if candidates:
-                axes = np.stack([c[1] for c in candidates])
-                agree = (axes @ axes.T) > 0.97
-                best = int(agree.sum(axis=1).argmax())
-                keep = agree[best]
-                ax = np.median(axes[keep], axis=0)
-                ax /= np.linalg.norm(ax)
-                surf = np.median([c[0] for c, k in zip(candidates, keep) if k], axis=0)
-                geometry = PullGeometry(surf, surf, ax, 0.0)
+            ref_pts = _finite(_patch(world, panel_point, max(3, world.shape[0] // 80)))
+            ref_xyz = np.median(ref_pts, axis=0) if len(ref_pts) else None
+            fit = fit_vertical_plane(world, anchors, cam_pos, ref_xyz=ref_xyz)
+            if fit is None and ref_xyz is not None:
+                fit = fit_vertical_plane(world, anchors, cam_pos, max_xy_dist=0.35)
+            if fit is not None:
+                surf, ax = fit
+                geometry = PullGeometry(
+                    surf, ref_xyz if ref_xyz is not None else surf, ax, 0.0
+                )
         if geometry is None:
             return self._localization_error(
                 "Could not fit vertical front plane; pick a clear flat panel_point"
@@ -823,12 +856,41 @@ class LinearPullSkill:
 
         anchor = geometry.surface.copy()
         anchor[2] = float(geometry.handle[2])
-        ready = (
-            anchor
-            + (PANDA_SPEC.palm_half_width_m + 0.02) * axis
-            + PANDA_SPEC.carry_lift_m * up
+        z_low = float(anchor[2]) + PANDA_SPEC.finger_length_m
+        z_high = z_low + PANDA_SPEC.wrist_clearance_height_m
+        overhead_blocked = (
+            max(
+                overhead_obstacle_cells(
+                    world,
+                    (anchor[:2] - d * axis[:2]).tolist(),
+                    z_low,
+                    z_high,
+                    PANDA_SPEC.palm_half_width_m,
+                )
+                for d in (0.06, 0.12, 0.18)
+            )
+            >= 4
         )
-        pre_contact = anchor + PANDA_SPEC.finger_length_m * axis
+        if overhead_blocked:
+            # Pitch the wrist backward from top-down by 38 deg so fingertips angle into -axis
+            # while the wrist stays ~6 cm further outside upper overhang without shoulder limits.
+            base_quat = top_down_quat(yaw, env.raw_obs()["robot0_eef_quat"])
+            tilt_rot = Rotation.from_rotvec(np.deg2rad(38.0) * np.cross(up, axis))
+            tilt_quat = (tilt_rot * Rotation.from_quat(base_quat)).as_quat().tolist()
+            ready = (
+                anchor
+                + (PANDA_SPEC.palm_half_width_m + 0.03) * axis
+                + PANDA_SPEC.carry_lift_m * up
+            )
+            pre_contact = anchor + PANDA_SPEC.finger_length_m * axis
+        else:
+            tilt_quat = None
+            ready = (
+                anchor
+                + (PANDA_SPEC.palm_half_width_m + 0.02) * axis
+                + PANDA_SPEC.carry_lift_m * up
+            )
+            pre_contact = anchor + PANDA_SPEC.finger_length_m * axis
         front_bands = _front_band_shifts(world, geometry, 0.0)
 
         moves = []
@@ -853,16 +915,27 @@ class LinearPullSkill:
                     "truncated": env.truncated,
                 }
             )
-        move = move_pose_clear(
-            self._primitives,
-            ready,
-            yaw,
-            gripper=1.0,
-            tol=0.012,
-            ori_tol=0.10,
-            step_clip=0.025,
-            max_steps=100,
-        )
+        if tilt_quat is not None:
+            move = self._primitives.move_pose(
+                xyz=ready.tolist(),
+                target_quat=tilt_quat,
+                gripper=1.0,
+                tol=0.012,
+                ori_tol=PANDA_SPEC.ori_tol_rad,
+                step_clip=PANDA_SPEC.step_clip_fast_m,
+                max_steps=100,
+            ).data
+        else:
+            move = move_pose_clear(
+                self._primitives,
+                ready,
+                yaw,
+                gripper=1.0,
+                tol=0.012,
+                ori_tol=0.10,
+                step_clip=0.025,
+                max_steps=100,
+            )
         moves.append({"stage": "ready", **move})
         if env.terminated or env.truncated or move["final_dist_m"] > 0.025:
             return ToolResult(
@@ -960,6 +1033,17 @@ class LinearPullSkill:
                 step_clip=PANDA_SPEC.step_clip_fast_m,
                 max_steps=50,
             )
+            if tilt_quat is not None and not (env.terminated or env.truncated):
+                move_pose_clear(
+                    self._primitives,
+                    retreat,
+                    yaw,
+                    gripper=1.0,
+                    tol=PANDA_SPEC.pos_tol_coarse_m,
+                    ori_tol=PANDA_SPEC.ori_tol_rad,
+                    step_clip=PANDA_SPEC.step_clip_fast_m,
+                    max_steps=60,
+                )
         return ToolResult(
             data={
                 "status": "succeeded" if env.terminated else "needs_continuation",

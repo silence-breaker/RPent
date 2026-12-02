@@ -29,6 +29,8 @@ from robots.libero.skills.common import (
     choose_clear_yaw,
     corridor_obstacle_cells,
     corridor_palm_overlap,
+    fit_vertical_plane,
+    is_top_down,
     overhead_obstacle_cells,
     segment_body,
 )
@@ -142,3 +144,27 @@ def test_carry_hops_lifts_and_splits_long_xy_moves():
     assert calls[0] == [0.0, 0.0, 0.95]
     assert len(calls) == 3  # 1 lift + 2 intermediate hops for 0.45m (< 0.20m each)
     assert [m["stage"] for m in moves] == ["lift", "carry", "carry"]
+
+
+def test_fit_vertical_plane_is_top_down_and_overhead_exclude_xy():
+    assert is_top_down([1.0, 0.0, 0.0, 0.0]) is True
+    assert is_top_down([0.5, 0.5, 0.5, 0.5]) is False
+
+    rows, cols = np.mgrid[-32:32, -32:32]
+    world = np.stack(
+        (np.full_like(rows, 0.10, dtype=float), cols * 0.005, 1.1 - rows * 0.005),
+        axis=-1,
+    )
+    fit = fit_vertical_plane(world, [[32, 32]], [0.6, 0.0, 1.3])
+    assert fit is not None
+    surf, normal = fit
+    np.testing.assert_allclose(normal, [1.0, 0.0, 0.0], atol=1e-4)
+
+    occ_world = np.array([[[0.0, 0.0, 1.0], [0.02, 0.02, 1.0]]])
+    assert overhead_obstacle_cells(occ_world, [0.0, 0.0], 0.9, 1.2, 0.06) >= 2
+    assert (
+        overhead_obstacle_cells(
+            occ_world, [0.0, 0.0], 0.9, 1.2, 0.06, exclude_xy=[0.0, 0.0]
+        )
+        == 0
+    )

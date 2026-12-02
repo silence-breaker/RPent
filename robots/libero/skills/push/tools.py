@@ -164,7 +164,9 @@ def _plan_stroke(
     remaining = goal_xyz[:2] - body_xyz[:2]
     dist = float(np.linalg.norm(remaining))
     u = remaining / max(dist, 1e-6)
-    push_z = float(np.clip(rim_z - 0.002, table_z + 0.014, rim_z + 0.002))
+    push_z = float(
+        np.clip(rim_z - 0.002, table_z + PANDA_SPEC.pos_tol_fine_m, rim_z + 0.002)
+    )
     above_z = max(
         table_z + PANDA_SPEC.carry_lift_m + 0.05, rim_z + PANDA_SPEC.carry_lift_m
     )
@@ -392,7 +394,7 @@ def push(
         goal_point: Visible [row, col] of the target support location.
         body: Description of the moving object (used with Molmo).
         goal: Description of the destination region (used with Molmo).
-        max_strokes: Maximum push-and-recenter cycles (default 3).
+        max_strokes: Maximum push-and-recenter cycles (default 4).
     """
     state, primitives = context.state, context.primitives
     env = primitives.env
@@ -480,7 +482,7 @@ def push(
         )
 
     for stroke_idx in range(max_strokes):
-        if stroke_idx > 0 and monotonic() - started > 145.0:
+        if stroke_idx > 0 and monotonic() - started > 165.0:
             break
         body_info["table_z"] = initial_table_z
         body_xyz = body_info["body_xyz"]
@@ -528,7 +530,7 @@ def push(
             break
 
         pre_res = primitives.move_to(
-            xyz=pre.tolist(), gripper=1.0, tol=0.012, step_clip=0.020, max_steps=60
+            xyz=pre.tolist(), gripper=1.0, tol=0.012, step_clip=0.024, max_steps=60
         ).data
         stroke_log["pre_dist_m"] = pre_res["final_dist_m"]
         if env.terminated or env.truncated:
@@ -555,7 +557,7 @@ def push(
             [dir_xy[0] * push_dist, dir_xy[1] * push_dist, 0.0]
         )
         push_res = primitives.move_to(
-            xyz=push_end.tolist(), gripper=1.0, tol=0.010, step_clip=0.018, max_steps=70
+            xyz=push_end.tolist(), gripper=1.0, tol=0.010, step_clip=0.022, max_steps=70
         ).data
         stroke_log["push_dist_m"] = push_res["final_dist_m"]
         stroke_log["stalled"] = push_res.get("stalled", False)

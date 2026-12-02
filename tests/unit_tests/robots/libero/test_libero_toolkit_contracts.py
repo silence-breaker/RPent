@@ -1667,3 +1667,13 @@ def test_push_forward_obstacles_scales_with_body_width():
     )
     assert narrow == 0
     assert wide == 1
+
+
+def test_measure_transfer_pose_allows_narrow_bottle_neck():
+    from robots.libero.tools import _measure_transfer_pose
+
+    gx, gy = np.meshgrid(np.linspace(-0.006, 0.006, 8), np.linspace(-0.006, 0.006, 8))
+    pts = np.stack((gx.ravel(), gy.ravel(), np.full(64, 1.35)), axis=-1)
+    measured = _measure_transfer_pose(pts, "top_grasp", support_z=0.90)
+    assert "xyz" in measured
+    assert measured["span_xy_m"][0] >= 0.008

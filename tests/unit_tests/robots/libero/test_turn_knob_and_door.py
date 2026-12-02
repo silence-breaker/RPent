@@ -336,3 +336,22 @@ def test_hinged_door_close_auto_corrects_hinge_and_exits_on_stall(tmp_path):
     )
     stall_arcs = [m for m in res_stall.data["moves"] if m["stage"] == "arc_push"]
     assert len(stall_arcs) == 2
+
+
+def test_hinged_door_open_snaps_off_handle_click_to_protruding_handle(tmp_path):
+    rows, cols = np.indices((64, 64))
+    world = np.stack(
+        (np.zeros((64, 64)), (cols - 32) * 0.005, 1.15 - (rows - 16) * 0.005),
+        axis=-1,
+    )
+    handle = (abs(cols - 18) <= 2) & (abs(rows - 32) <= 6)
+    world[handle, 0] = 0.025
+    robot, obs, _ = _setup_robot(tmp_path, world, [0.20, 0.0, 1.15])
+
+    # Click slightly off the protruding handle onto flat door panel [32, 23]; snaps back to x=0.025.
+    res = robot.execute_tool(
+        "hinged_door",
+        {"observation": obs, "action": "open", "handle_point": [32, 23]},
+    )
+    assert res.data["action"] == "open"
+    assert res.data["handle_xyz"][0] == pytest.approx(0.025, abs=0.005)
