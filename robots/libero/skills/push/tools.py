@@ -44,8 +44,10 @@ PUSH_CAPABILITY = (
 PIXEL_PUSH_INPUT = "Pass body_point=[row, col] and goal_point=[row, col]."
 SEMANTIC_PUSH_INPUT = "Pass body and goal descriptions (or pixel points to override)."
 
-_REAR_ANGLES_DEG = (0, 15, -15, 30, -30)
+_REAR_ANGLES_DEG = (0, -15, 15, -30, 30, -45, 45)
 _ESCAPE_ANGLES_DEG = (-60, 60, -90, 90)
+# corridor_palm_overlap sums across 5 corridor samples (~8 px/waypoint = 40 total).
+_CORRIDOR_BLOCKED = 40
 
 
 def _error_result(
@@ -192,9 +194,12 @@ def _plan_stroke(
                     z_ceil=z_ceil,
                 )
                 score = (
-                    (overlap > 0, fwd_obs > 15, overlap, fwd_obs, abs(deg), -standoff)
-                    if is_escape
-                    else (overlap, fwd_obs > 15, abs(deg), -standoff)
+                    overlap >= _CORRIDOR_BLOCKED,
+                    fwd_obs > 15,
+                    abs(deg),
+                    overlap,
+                    fwd_obs,
+                    -standoff,
                 )
                 if best is None or score < best[0]:
                     best = (
@@ -212,13 +217,23 @@ def _plan_stroke(
 
     rear_best = evaluate(_REAR_ANGLES_DEG, False)
     assert rear_best is not None
-    if rear_best[6] > 0 or rear_best[8] > 15:
+    if rear_best[6] >= _CORRIDOR_BLOCKED or rear_best[8] > 15:
         escape_best = evaluate(_ESCAPE_ANGLES_DEG, True)
-        if escape_best is not None and (escape_best[6], escape_best[8]) < (
-            rear_best[6],
-            rear_best[8],
-        ):
-            return escape_best[1:8]
+        if escape_best is not None:
+            esc_key = (
+                escape_best[6] >= _CORRIDOR_BLOCKED,
+                escape_best[8] > 15,
+                escape_best[6],
+                escape_best[8],
+            )
+            rear_key = (
+                rear_best[6] >= _CORRIDOR_BLOCKED,
+                rear_best[8] > 15,
+                rear_best[6],
+                rear_best[8],
+            )
+            if esc_key < rear_key:
+                return escape_best[1:8]
     return rear_best[1:8]
 
 
@@ -317,7 +332,7 @@ def push(
     | None = None,
     goal: Annotated[str, Field(min_length=1, max_length=256, pattern=r"\S")]
     | None = None,
-    max_strokes: Annotated[int, Field(ge=1, le=5)] = 3,
+    max_strokes: Annotated[int, Field(ge=1, le=5)] = 4,
     context: SkillContext,
 ) -> ToolResult:
     """Push a visible tabletop object to a target region in a closed loop.
@@ -416,7 +431,7 @@ def push(
         )
 
     for stroke_idx in range(max_strokes):
-        if stroke_idx > 0 and monotonic() - started > 150.0:
+        if stroke_idx > 0 and monotonic() - started > 145.0:
             break
         body_info["table_z"] = initial_table_z
         body_xyz = body_info["body_xyz"]
@@ -471,6 +486,10 @@ def push(
             ori_tol=0.12,
             step_clip=0.025,
         )
+        if not (env.terminated or env.truncated) and above_res["final_dist_m"] > 0.025:
+            above_res = primitives.move_to(
+                xyz=above_high, gripper=1.0, tol=0.015, step_clip=0.025, max_steps=35
+            ).data
         stroke_log: dict[str, Any] = {
             "stroke": stroke_idx,
             "escape": is_escape,

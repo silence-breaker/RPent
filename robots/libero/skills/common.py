@@ -165,8 +165,10 @@ def _overlap_for_yaw(
     for wp in expanded:
         rel = scene_pts - wp
         near = np.abs(rel[:, :2]).max(axis=1) < 0.13
-        if z_floor is None:
-            near &= scene_pts[:, 2] > float(wp[2]) + 0.030
+        wp_floor = float(wp[2]) + 0.030
+        if z_floor is not None:
+            wp_floor = max(z_floor, wp_floor)
+        near &= scene_pts[:, 2] > wp_floor
         raised = rel[near, :2]
         if raised.size:
             total += top_down_palm_overlap(raised, yaw)

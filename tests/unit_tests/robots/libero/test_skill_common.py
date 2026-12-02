@@ -72,3 +72,19 @@ def test_corridor_palm_overlap_catches_obstacle_along_descent_path():
     assert min_overlap == 0
     assert min_overlap < blocked
     assert isinstance(best_yaw, float)
+
+
+def test_corridor_palm_overlap_respects_per_waypoint_floor():
+    rows, cols = np.mgrid[-80:81, -80:81] * 0.003
+    world = np.stack((cols, rows, np.full_like(rows, 0.90)), axis=-1)
+    low_obstacle = (np.abs(cols) < 0.03) & (rows > 0.05) & (rows < 0.11)
+    world[low_obstacle, 2] = 0.96
+
+    assert (
+        corridor_palm_overlap(world, [[0.0, 0.0, 1.00]], 0.0, z_floor=0.92, z_ceil=1.40)
+        == 0
+    )
+    assert (
+        corridor_palm_overlap(world, [[0.0, 0.0, 0.91]], 0.0, z_floor=0.92, z_ceil=1.40)
+        > 0
+    )

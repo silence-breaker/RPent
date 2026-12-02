@@ -984,6 +984,35 @@ def test_push_picks_tangential_escape_when_rear_corridor_is_blocked(tmp_path):
     assert abs(dir_xy[1]) > 0.8
 
 
+def test_push_prefers_clear_forward_rear_over_blocked_escape():
+    from robots.libero.skills.push.tools import _plan_stroke
+
+    rows, cols = np.mgrid[-80:81, -80:81] * 0.003
+    world = np.stack((cols, rows, np.full_like(rows, 0.80)), axis=-1)
+    body_mask = (cols**2 + rows**2) <= 0.03**2
+    world[body_mask, 2] = 0.82
+    # Small raised bump grazing the rear (-x) palm lightly (< 40 corridor points),
+    # while forward tangential sides (+y / -y) are heavily blocked.
+    rear_bump = (cols >= -0.051) & (cols <= -0.048) & (abs(rows) <= 0.003)
+    world[rear_bump, 2] = 0.90
+    side_walls = (abs(rows) > 0.05) & (abs(cols) < 0.08)
+    world[side_walls, 2] = 0.95
+
+    body_info = {
+        "mask": body_mask,
+        "samples": world[body_mask],
+        "body_xyz": np.array([0.0, 0.0, 0.82]),
+        "rim_z": 0.82,
+        "table_z": 0.80,
+    }
+    _, _, _, dir_xy, _, overlap, is_escape = _plan_stroke(
+        world, body_mask, body_info, np.array([0.15, 0.0, 0.80]), [1.0, 0.0, 0.0, 0.0]
+    )
+    assert is_escape is False
+    assert overlap < 40
+    assert dir_xy[0] > 0.8
+
+
 def test_push_refresh_rejects_elevated_arm_mask(tmp_path):
     from robots.libero.skills.push.tools import _refresh_body
     from robots.libero.skills.registry import SkillContext
