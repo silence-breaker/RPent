@@ -1880,3 +1880,31 @@ def test_pick_place_slides_out_from_under_overhang_before_lifting():
         abs(p[2] - slide_z) < 0.015 and p[1] > 0.05 + 0.08 for p in lift_targets
     ), lift_targets
     assert lift_targets[-1][2] == pytest.approx(1.24)
+
+
+def test_measure_transfer_pose_grasps_elongated_handle_perpendicularly():
+    from robots.libero.tools import _measure_transfer_pose
+
+    bx, by = np.meshgrid(np.linspace(-0.15, 0.01, 40), np.linspace(-0.31, -0.15, 40))
+    inside_body = ((bx + 0.07) ** 2 + (by + 0.23) ** 2) <= 0.08**2
+    body = np.stack(
+        (bx[inside_body], by[inside_body], np.full(int(inside_body.sum()), 0.915)),
+        axis=-1,
+    )
+    hx, hy = np.meshgrid(np.linspace(-0.069, -0.045, 8), np.linspace(-0.08, 0.01, 20))
+    handle = np.stack(
+        (hx.ravel(), hy.ravel(), np.full(hx.size, 0.952)),
+        axis=-1,
+    )
+    pts = np.concatenate((body, handle), axis=0)
+    res = _measure_transfer_pose(
+        pts,
+        "adaptive_grasp",
+        support_z=0.90,
+        approach_xyz=[-0.13, 0.05, 1.04],
+    )
+    assert "xyz" in res, res
+    # Handle runs along Y -> jaws must close across X (yaw close to ±pi/2).
+    assert abs(abs(res["yaw"]) - np.pi / 2) < 0.15
+    assert abs(res["xyz"][0] - (-0.057)) < 0.008
+    assert res["center_xy"][1] < -0.18

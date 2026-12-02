@@ -2030,6 +2030,35 @@ def _measure_rim_or_support(
     rim = points[(points[:, 2] >= rim_z - 0.008) & (distance > 0.32)]
     if len(rim) < 30:
         return {"error": "Too few visible points on the rim"}
+    from robots.libero.skills.common import PANDA_SPEC
+
+    rim_xy = rim[:, :2].astype(float)
+    rim_med = np.median(rim_xy, axis=0)
+    cov = np.cov((rim_xy - rim_xy.mean(axis=0)).T)
+    _, evecs = np.linalg.eigh(cov)
+    minor_dir = evecs[:, 0]
+    major_dir = evecs[:, 1]
+    minor_span = float(np.ptp(np.percentile(rim_xy @ minor_dir, [5, 95])))
+    major_span = float(np.ptp(np.percentile(rim_xy @ major_dir, [5, 95])))
+    if minor_span < PANDA_SPEC.gripper_max_open_m * 0.65 and major_span >= max(
+        0.045, 2.0 * minor_span
+    ):
+        body_center = np.median(points[:, :2].astype(float), axis=0)
+        if float((body_center - rim_med) @ major_dir) < 0:
+            major_dir = -major_dir
+        proj = (rim_xy - rim_med) @ major_dir
+        target_proj = float(np.percentile(proj, 70))
+        band = rim_xy[np.abs(proj - target_proj) <= 0.015]
+        contact = np.median(band, axis=0) if len(band) >= 5 else rim_med
+        jaw_angle = float(np.arctan2(minor_dir[1], minor_dir[0]))
+        yaw = (jaw_angle % np.pi) - np.pi / 2
+        return {
+            "xyz": [*contact.tolist(), max(support_z + 0.015, rim_z - 0.015)],
+            "center_xy": body_center.tolist(),
+            "span_xy_m": span.tolist(),
+            "support_z": support_z,
+            "yaw": yaw,
+        }
     radial = rim[:, :2] - center
     unit = radial / np.linalg.norm(radial, axis=1, keepdims=True)
     towards = np.asarray(approach_xyz[:2]) - center
@@ -2038,8 +2067,6 @@ def _measure_rim_or_support(
     nearest = radial[alignment >= np.percentile(alignment, 97)]
     contact = center + np.median(nearest, axis=0)
     if world_map is not None:
-        from robots.libero.skills.common import PANDA_SPEC
-
         z_low = rim_z + 0.015
         z_high = z_low + PANDA_SPEC.wrist_clearance_height_m
         finite = np.isfinite(world_map).all(axis=-1)

@@ -161,6 +161,25 @@ class TransferSkill:
                 )
                 if _prefer_text_over_occluded_point(target_point, result, text_result):
                     result = text_result
+            elif (
+                role == destination_role
+                and destination_point is not None
+                and destination
+            ):
+                dest_measure = result.data.get("measurement") or {}
+                if result.is_error or "xyz" not in dest_measure:
+                    text_result = self._primitives.segment(
+                        state=self.state,
+                        step=step,
+                        camera=observation.camera,
+                        resolution=observation.resolution,
+                        measure=destination_role,
+                        prompt=destination,
+                    )
+                    if _prefer_text_over_occluded_point(
+                        destination_point, result, text_result
+                    ):
+                        result = text_result
             measure = result.data.get("measurement") or {}
             if result.is_error or "xyz" not in measure:
                 return ToolResult(

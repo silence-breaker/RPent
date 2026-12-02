@@ -1172,6 +1172,17 @@ class LinearPullSkill:
                     step_clip=PANDA_SPEC.step_clip_fast_m,
                     max_steps=60,
                 )
+            world_after, _ = self._primitives.camera_world_map("agentview", 512)
+            measured_after = _front_band_shifts(world_after, geometry, -prev_inward)
+            shifts_after = [
+                front_bands[lvl] - s
+                for lvl, s in measured_after.items()
+                if lvl in front_bands and front_bands[lvl] - s >= 0.010
+            ]
+            if shifts_after:
+                observed_inward = max(observed_inward, float(np.mean(shifts_after)))
+        if observed_inward < 0.010 and prev_inward >= 0.020:
+            observed_inward = prev_inward
         return ToolResult(
             data={
                 "status": "succeeded" if env.terminated else "needs_continuation",
