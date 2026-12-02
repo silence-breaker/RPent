@@ -396,6 +396,10 @@ class LiberoPrimitives:
 
         target = np.asarray(_normalize_xyz(xyz), dtype=np.float32)
         traj = []
+        pos_history: list[np.ndarray] = []
+        yaw_history: list[float] = []
+        stalled = False
+        stall_steps = 15
         for step in range(max_steps):
             cur = self._last_obs_eef_pos
             diff = target - cur
@@ -411,6 +415,19 @@ class LiberoPrimitives:
             if isinstance(err, ToolResult):
                 return err
             if dist < tol and abs(err) < yaw_tol:
+                break
+            pos_history.append(cur.copy())
+            if target_yaw is not None:
+                yaw_history.append(abs(float(err)))
+            if (
+                len(pos_history) > stall_steps
+                and float(np.linalg.norm(cur - pos_history[-1 - stall_steps])) < 0.0015
+                and (
+                    target_yaw is None
+                    or abs(abs(float(err)) - yaw_history[-1 - stall_steps]) < 0.015
+                )
+            ):
+                stalled = True
                 break
             step_dxyz = np.clip(diff, -step_clip, step_clip)
             action = np.zeros(7, dtype=np.float32)
@@ -432,6 +449,7 @@ class LiberoPrimitives:
                 "final_dist_m": round(float(np.linalg.norm(target - final)), 4),
                 "steps_used": len(traj),
                 "max_steps": max_steps,
+                "stalled": stalled,
                 "terminated": self.env.terminated,
                 "truncated": self.env.truncated,
             }
@@ -701,7 +719,10 @@ class LiberoPrimitives:
 
         target = np.asarray(_normalize_xyz(xyz), dtype=np.float32)
         traj = []
-        step = 0
+        pos_history: list[np.ndarray] = []
+        rot_history: list[float] = []
+        stalled = False
+        stall_steps = 15
         for step in range(max_steps):
             cur = self._last_obs_eef_pos
             q = self.env.raw_obs()["robot0_eef_quat"]
@@ -730,12 +751,21 @@ class LiberoPrimitives:
                 if orientation is not None
                 else None
             )
-            rotation_error = (
+            rotation_error = float(
                 np.linalg.norm(rotvec)
                 if rotvec is not None
                 else max(abs(p_err), abs(y_err))
             )
             if dist < tol and rotation_error < ori_tol:
+                break
+            pos_history.append(cur.copy())
+            rot_history.append(rotation_error)
+            if (
+                len(pos_history) > stall_steps
+                and float(np.linalg.norm(cur - pos_history[-1 - stall_steps])) < 0.0015
+                and abs(rotation_error - rot_history[-1 - stall_steps]) < 0.015
+            ):
+                stalled = True
                 break
             action = np.zeros(7, dtype=np.float32)
             sd = np.clip(diff, -step_clip, step_clip)
@@ -747,7 +777,9 @@ class LiberoPrimitives:
                 np.clip(np.clip(y_err, -yaw_step, yaw_step) / 0.10, -1.0, 1.0)
             )
             if orientation is not None:
-                action[3:6] = np.clip(rotvec, -pitch_step, pitch_step) / 0.5
+                action[3:6] = np.clip(
+                    np.clip(rotvec, -pitch_step, pitch_step) / 0.25, -1.0, 1.0
+                )
             action[6] = float(gripper)
             self._step_env(action)
             if self.env.terminated or self.env.truncated:
@@ -769,7 +801,8 @@ class LiberoPrimitives:
                     if orientation is not None
                     else {}
                 ),
-                "steps_used": step + 1,
+                "steps_used": len(traj),
+                "stalled": stalled,
                 "terminated": self.env.terminated,
                 "truncated": self.env.truncated,
             }
