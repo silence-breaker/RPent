@@ -71,6 +71,8 @@ EVALUATION_TOOLS = COMMON_TOOLS | {
     "pull",
     "close_panel",
     "push",
+    "turn_knob",
+    "hinged_door",
 }
 
 
@@ -546,7 +548,7 @@ def test_libero_skill_entry_points_match_planner_guidance(
         dashboard_events=NullDashboardEventSink(),
         state_output_dir=tmp_path,
     )
-    expected = {"transfer", "pull", "close_panel", "push"}
+    expected = {"transfer", "pull", "close_panel", "push", "turn_knob", "hinged_door"}
     skill_names = expected | {"transfer_from_image", "pull_from_image"}
     tools = _tool_names(robot)
     assert tools & skill_names == expected
@@ -586,6 +588,12 @@ def test_libero_skill_entry_points_match_planner_guidance(
     assert ("handle_point=[row, col]" in summaries["robo.pull"]) is not enable_semantic
     assert (
         "target_point=[row, col]" in summaries["robo.transfer"]
+    ) is not enable_semantic
+    assert (
+        "knob_point=[row, col]" in summaries["robo.turn_knob"]
+    ) is not enable_semantic
+    assert (
+        "handle_point=[row, col]" in summaries["robo.hinged_door"]
     ) is not enable_semantic
 
 

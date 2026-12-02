@@ -1,0 +1,217 @@
+# Copyright 2026 The RPent Authors.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Offline unit tests for Stage 4 LIBERO turn_knob and hinged_door skills."""
+
+from __future__ import annotations
+
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+
+from robots.libero import toolkit
+from robots.libero.skills.hinged_door.tools import bind_hinged_door
+from robots.libero.skills.registry import SkillContext
+from robots.libero.skills.turn_knob.tools import bind_turn_knob
+from rpent.dashboard.events import NullDashboardEventSink
+from rpent.session import EnvState
+from rpent.tools import Toolkit, ToolResult
+
+
+def _setup_robot(tmp_path, world: np.ndarray, eef_pos: list[float]):
+    state = EnvState(tmp_path)
+    with state.record_step(state={}, extras={"episode_id": "ep-stage4"}):
+        state.save("agentview_high.png", np.zeros((64, 64, 3), dtype=np.uint8))
+        state.save("agentview_world_high.npz", world)
+        state.save(
+            "agentview_metadata.json",
+            {
+                "extrinsic_cam2world": [
+                    [1.0, 0.0, 0.0, 0.65],
+                    [0.0, 1.0, 0.0, 0.0],
+                    [0.0, 0.0, 1.0, 1.35],
+                    [0.0, 0.0, 0.0, 1.0],
+                ]
+            },
+        )
+    robot = object.__new__(toolkit.LiberoToolkit)
+    Toolkit.__init__(
+        robot, state=state, memory=None, dashboard_events=NullDashboardEventSink()
+    )
+    calls = []
+    pos = list(eef_pos)
+    env = SimpleNamespace(
+        terminated=False,
+        truncated=False,
+        raw_obs=lambda: {
+            "robot0_eef_pos": list(pos),
+            "robot0_eef_quat": [1.0, 0.0, 0.0, 0.0],
+            "robot0_gripper_qpos": [0.04, -0.04],
+        },
+    )
+
+    def move_to(*, xyz, **_kwargs):
+        pos[:] = xyz
+        calls.append(("move_to", list(xyz)))
+        return ToolResult(
+            data={
+                "final_eef_pos": list(xyz),
+                "final_dist_m": 0.002,
+                "terminated": False,
+            }
+        )
+
+    def move_pose(*, xyz, target_quat, **_kwargs):
+        pos[:] = xyz
+        calls.append(("move_pose", list(xyz), list(target_quat)))
+        return ToolResult(
+            data={
+                "final_eef_pos": list(xyz),
+                "final_dist_m": 0.002,
+                "final_rotation_error_rad": 0.01,
+                "terminated": False,
+            }
+        )
+
+    def rotate_wrist(*, delta_yaw=0.0, **_kwargs):
+        calls.append(("rotate_wrist", float(delta_yaw)))
+        return ToolResult(
+            data={
+                "final_eef_pos": list(pos),
+                "final_yaw_error_rad": 0.01,
+                "terminated": False,
+            }
+        )
+
+    primitives = toolkit.libero_tools.LiberoPrimitives(
+        env=env, model=None, sam3_client=None, check_cancelled=robot.raise_if_cancelled
+    )
+    primitives.move_to = move_to
+    primitives.move_pose = move_pose
+    primitives.rotate_wrist = rotate_wrist
+    primitives.set_gripper = lambda **kw: (
+        calls.append(("set_gripper", kw)),
+        ToolResult(data={}),
+    )[1]
+    primitives.release = lambda **kw: (
+        calls.append(("release", kw)),
+        ToolResult(data={}),
+    )[1]
+    robot._primitives = primitives
+    ctx = SkillContext(
+        state=state,
+        primitives=primitives,
+        sam3_client=None,
+        grounder=None,
+        check_cancelled=robot.raise_if_cancelled,
+    )
+    robot.add_tool(bind_turn_knob(ctx).tool)
+    robot.add_tool(bind_hinged_door(ctx).tool)
+    robot.get_env_state = lambda **kwargs: ToolResult(data=dict(kwargs["result"]))
+    obs = {
+        "episode": "ep-stage4",
+        "step": 0,
+        "camera": "agentview",
+        "resolution": "high",
+    }
+    return robot, obs, calls
+
+
+@pytest.mark.parametrize(("direction", "sign"), [("on", 1.0), ("off", -1.0)])
+def test_turn_knob_rotates_with_expected_sign_and_rejects_stale_frame(
+    tmp_path, direction, sign
+):
+    rows, cols = np.indices((64, 64))
+    world = np.stack((cols * 0.005, rows * 0.005, np.full((64, 64), 0.90)), axis=-1)
+    knob = (abs(rows - 32) <= 3) & (abs(cols - 32) <= 3)
+    world[knob, 2] = 0.935
+    robot, obs, calls = _setup_robot(tmp_path, world, [0.16, 0.16, 1.15])
+
+    stale = robot.execute_tool(
+        "turn_knob",
+        {"observation": {**obs, "episode": "wrong"}, "knob_point": [32, 32]},
+    )
+    assert "error" in stale.data
+
+    res = robot.execute_tool(
+        "turn_knob",
+        {
+            "observation": obs,
+            "knob_point": [32, 32],
+            "direction": direction,
+            "angle_deg": 90.0,
+        },
+    )
+    assert res.data["phase"] in {"turn", "release"}
+    rot_angles = [c[1] for c in calls if c[0] == "rotate_wrist"]
+    assert rot_angles
+    assert all(angle * sign > 0 for angle in rot_angles)
+    assert sum(rot_angles) == pytest.approx(sign * np.deg2rad(90.0), abs=1e-4)
+
+
+def test_hinged_door_open_uses_arc_waypoints_and_vertical_bar_orientation(tmp_path):
+    rows, cols = np.indices((64, 64))
+    # Vertical front door plane at y = 0.15 facing +y toward cam at (0.65, 0.0)? No, put normal along +x.
+    # Plane perpendicular to x (x = 0.0, spanning y in [-0.15, 0.15], z in [0.95, 1.15]):
+    world = np.stack(
+        (np.zeros((64, 64)), (cols - 32) * 0.005, 1.15 - (rows - 16) * 0.005), axis=-1
+    )
+    handle = (abs(cols - 28) <= 1) & (abs(rows - 32) <= 4)
+    world[handle, 0] = 0.025
+    robot, obs, calls = _setup_robot(tmp_path, world, [0.20, 0.0, 1.15])
+
+    res = robot.execute_tool(
+        "hinged_door",
+        {
+            "observation": obs,
+            "action": "open",
+            "handle_point": [32, 28],
+            "door_point": [32, 42],
+            "sweep_deg": 80.0,
+        },
+    )
+    assert res.data["action"] == "open"
+    arc_moves = [m for m in res.data["moves"] if m["stage"] == "arc"]
+    assert len(arc_moves) == 4
+    # Handle must swing outward (+x) along the arc.
+    assert arc_moves[-1]["final_eef_pos"][0] > arc_moves[0]["final_eef_pos"][0]
+
+
+def test_hinged_door_close_pushes_from_outer_face_along_arc(tmp_path):
+    rows, cols = np.indices((64, 64))
+    # Open door plane at x = -0.18 spanning y in [0.0, 0.25], z in [0.92, 1.12]
+    world = np.stack(
+        (np.full((64, 64), -0.18), cols * 0.004, 1.12 - rows * 0.003), axis=-1
+    )
+    # Microwave body sits on the +x side of the open door (x in [-0.05, 0.10]).
+    body_patch = (rows >= 10) & (rows <= 30) & (cols >= 48)
+    world[body_patch, 0] = 0.05
+    world[body_patch, 1] = 0.30
+    world[body_patch, 2] = 1.02
+    robot, obs, _calls = _setup_robot(tmp_path, world, [-0.15, 0.0, 1.15])
+
+    res = robot.execute_tool(
+        "hinged_door",
+        {
+            "observation": obs,
+            "action": "close",
+            "handle_point": [32, 5],
+            "door_point": [32, 20],
+        },
+    )
+    assert res.data["action"] == "close"
+    arc_moves = [m for m in res.data["moves"] if m["stage"] == "arc_push"]
+    assert len(arc_moves) == 3
+    assert arc_moves[-1]["final_eef_pos"][0] > arc_moves[0]["final_eef_pos"][0]
