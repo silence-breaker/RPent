@@ -28,13 +28,17 @@ from scipy.spatial.transform import Rotation
 
 from components.tools.rgbd.observation import RGBDFrameRef
 from robots.libero.skills.registry import SkillBinding, SkillContext
-from robots.libero.tools import probe_depth, recorded_rgbd_frame
+from robots.libero.tools import (
+    probe_depth,
+    recorded_rgbd_frame,
+    top_down_palm_overlap,
+)
 from rpent.tools import ToolResult, tool
 from rpent.utils.rpc import RpcError
 
 PUSH_CAPABILITY = (
     "For a push, mark the contact and clear descent on the current image. "
-    "Near an obstacle, include two edge points for wrist orientation."
+    "Use the measured contact and any wrist orientation candidates."
 )
 PIXEL_CONTACT = "Pass contact_point=[row, col] on the side or edge to push."
 SEMANTIC_CONTACT = "Describe the side or edge to push with contact."
@@ -44,6 +48,29 @@ def _localization_error(error: str) -> ToolResult:
     return ToolResult(
         data={"phase": "localize", "error": error}, capture_observation=False
     )
+
+
+def _depth_wrist_yaw(
+    world: np.ndarray, contact_xyz: list[float], current_quat: list[float] | None
+) -> tuple[float, int] | None:
+    stride = max(1, min(world.shape[:2]) // 512)
+    relative = world[::stride, ::stride, :3].reshape(-1, 3) - contact_xyz
+    raised = relative[
+        (np.abs(relative[:, :2]).max(axis=1) < 0.13) & (relative[:, 2] > 0.030),
+        :2,
+    ]
+    if not raised.size:
+        return None
+
+    heading = 0.0
+    if current_quat is not None:
+        hand_x = Rotation.from_quat(current_quat).as_matrix()[:2, 0]
+        heading = np.arctan2(hand_x[1], hand_x[0])
+    offsets = (0, 15, -15, 30, -30, 45, -45, 60, -60, 75, -75, 90)
+    yaw_options = heading + np.deg2rad(offsets)
+    overlap = [top_down_palm_overlap(raised, yaw) for yaw in yaw_options]
+    best = int(np.argmin(overlap))
+    return float(yaw_options[best]), overlap[best]
 
 
 @tool(readonly=True, exclude=("context",))
@@ -77,10 +104,12 @@ def push(
     waypoint and descent. Keep the pushing finger above the support and
     align it with the side or rim. Close the empty gripper with set_gripper.
 
-    For a top-down approach near an obstacle, pass the names of two
-    separated points along its edge as obstacle_edge. Use a returned
-    wrist_quaternions_xyzw candidate as move_pose(target_quat=...) to
-    align the long palm axis along the obstacle and move into position.
+    For a top-down approach near an obstacle, use a returned
+    wrist_quaternions_xyzw candidate as move_pose(target_quat=...).
+    The wrist candidates minimize visible palm overlap at the contact.
+    When wrist_visible_overlap is nonzero, check the approach and select
+    a clearer contact or path if needed. To align to a chosen edge,
+    pass two separated measured point names as obstacle_edge.
     Choose the turning path with clearance from the current wrist pose.
     Compare final_dist_m and final_rotation_error_rad in log.result with
     the requested tolerances. If the approach stalls, change the wrist
@@ -88,9 +117,10 @@ def push(
     may require first moving the body into open space.
 
     Group the measured approach and its checks in one cell. After initial
-    contact, verify displacement in the latest frame. Aim the next push
-    from the updated contact through the body's center toward the goal.
-    Check native termination.
+    contact, verify displacement in the latest frame. If the wrist moved
+    and the body stopped following, locate its new edge and re-establish
+    contact before another push. Aim through the updated body's center
+    toward the goal. Check native termination.
 
     Args:
         observation: Current calibrated frame from the overview or last action.
@@ -152,11 +182,13 @@ def push(
         )
     if points is not None and "contact" in points:
         return _localization_error("Use contact_point for the push contact pixel")
+    arrays: dict[str, np.ndarray] = {}
     depth = probe_depth(
         observation,
         points={**(points or {}), "contact": contact_point},
         windows=windows,
         state=state,
+        arrays=arrays,
     )
     if depth.is_error:
         return _localization_error(depth.data["error"])
@@ -173,20 +205,29 @@ def push(
         result["points"] = measured
     if windows:
         result["windows"] = depth.data["windows"]
+    yaw = None
     if obstacle_edge is not None:
         start, end = (measured.get(name) for name in obstacle_edge)
         if isinstance(start, list) and isinstance(end, list):
             dx, dy = np.subtract(end[:2], start[:2])
             if dx != 0 or dy != 0:
                 yaw = np.arctan2(dx, -dy)
-                rotations = Rotation.from_euler(
-                    "xz", [[np.pi, yaw], [np.pi, yaw + np.pi]]
-                )
-                result["wrist_quaternions_xyzw"] = rotations.as_quat().tolist()
-        if "wrist_quaternions_xyzw" not in result:
+        if yaw is None:
             result["wrist_alignment_error"] = (
                 "Choose two measured edge points with distinct world XY positions"
             )
+    else:
+        suffix = "_high" if observation.resolution == "high" else ""
+        estimate = _depth_wrist_yaw(
+            arrays[f"{observation.camera}_world{suffix}.npz"],
+            contact_xyz,
+            record.state.get("robot0_eef_quat"),
+        )
+        if estimate is not None:
+            yaw, result["wrist_visible_overlap"] = estimate
+    if yaw is not None:
+        rotations = Rotation.from_euler("xz", [[np.pi, yaw], [np.pi, yaw + np.pi]])
+        result["wrist_quaternions_xyzw"] = rotations.as_quat().tolist()
     return ToolResult(
         data=result,
         capture_observation=False,

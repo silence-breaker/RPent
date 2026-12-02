@@ -1754,12 +1754,17 @@ def _clear_top_grasp_yaw(
 
 def top_down_palm_blocked(relative_xy: np.ndarray, yaw: float) -> bool:
     """Check raised scene samples against the Panda palm footprint."""
+    return top_down_palm_overlap(relative_xy, yaw) >= 8
+
+
+def top_down_palm_overlap(relative_xy: np.ndarray, yaw: float) -> int:
+    """Count raised scene samples inside the Panda palm footprint."""
     palm_x = np.array([np.cos(yaw), np.sin(yaw)])
     jaw_axis = np.array([-palm_x[1], palm_x[0]])
     inside = (np.abs(relative_xy @ palm_x) < 0.042) & (
         np.abs(relative_xy @ jaw_axis) < 0.113
     )
-    return bool(np.count_nonzero(inside) >= 8)
+    return int(np.count_nonzero(inside))
 
 
 def _grasp_support_height(
@@ -2161,7 +2166,7 @@ def back_project(
     return ToolResult(data=out)
 
 
-@tool(readonly=True, exclude=("state",))
+@tool(readonly=True, exclude=("state", "arrays"))
 def probe_depth(
     observation: RGBDFrameRef,
     points: dict[str, Annotated[list[int], Field(min_length=2, max_length=2)]]
@@ -2170,6 +2175,7 @@ def probe_depth(
     | None = None,
     *,
     state: EnvState,
+    arrays: dict[str, np.ndarray] | None = None,
 ) -> ToolResult:
     """Measure several visible surfaces on one recorded frame in a single read.
 
@@ -2194,7 +2200,8 @@ def probe_depth(
         current = None
     if current != observation:
         return ToolResult(data={"error": "Referenced RGB-D frame is unavailable"})
-    arrays: dict[str, np.ndarray] = {}
+    if arrays is None:
+        arrays = {}
     common = {
         "step": observation.step,
         "camera": observation.camera,

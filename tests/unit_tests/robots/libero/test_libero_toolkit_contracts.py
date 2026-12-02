@@ -967,6 +967,56 @@ def test_push_returns_wrist_orientations_aligned_with_measured_obstacle(tmp_path
         assert "wrist_quaternions_xyzw" not in invalid
 
 
+def test_push_uses_visible_depth_to_avoid_obstacle_without_edge_input(tmp_path):
+    from scipy.spatial.transform import Rotation
+
+    state = EnvState(tmp_path)
+    contact = np.array([0.3, 0.1, 0.8])
+    world = np.broadcast_to(contact, (32, 32, 3)).copy()
+    along = np.linspace(-0.1, 0.1, 32)
+    edge = np.array([np.sqrt(3) / 2, 0.5])
+    normal = np.array([-edge[1], edge[0]])
+    world[:16, :, :2] = contact[:2] + along[:, None] * edge + 0.08 * normal
+    world[:16, :, 2] += np.linspace(0.06, 0.11, 16)[:, None]
+    with state.record_step(
+        state={"robot0_eef_quat": [1.0, 0.0, 0.0, 0.0]},
+        extras={"episode_id": "push"},
+    ):
+        state.save("agentview_high.png", np.zeros((32, 32, 3), dtype=np.uint8))
+        state.save("agentview_world_high.npz", world)
+
+    robot = Toolkit(state=state, memory=None, dashboard_events=NullDashboardEventSink())
+    primitives = toolkit.libero_tools.LiberoPrimitives(
+        env=SimpleNamespace(terminated=False, truncated=False),
+        model=None,
+        sam3_client=None,
+        check_cancelled=robot.raise_if_cancelled,
+    )
+    robot.add_tool(
+        bind_push(
+            SkillContext(state, primitives, None, None, robot.raise_if_cancelled)
+        ).tool
+    )
+    result = robot.execute_tool(
+        "push",
+        {
+            "observation": {
+                "episode": "push",
+                "step": 0,
+                "camera": "agentview",
+                "resolution": "high",
+            },
+            "contact_point": [24, 16],
+        },
+    )
+
+    wrist = Rotation.from_quat(result.data["wrist_quaternions_xyzw"]).as_matrix()
+    assert result.data["wrist_visible_overlap"] == 0
+    assert np.abs(wrist[:, :2, 1] @ edge).min() > 0.95
+    assert result.data["contact_xyz"] == contact.tolist()
+    assert state.latest_step == 0
+
+
 @pytest.mark.parametrize("text_found", [False, True])
 def test_segment_falls_back_to_confirmed_pixel_on_same_frame(tmp_path, text_found):
     state = EnvState(tmp_path)
