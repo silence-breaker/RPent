@@ -1705,3 +1705,40 @@ def test_measure_transfer_pose_avoids_obstructed_rim_sector():
     assert "xyz" in measured
     # Despite approach_xyz on +x, chosen rim contact must stay away from the +x obstacle.
     assert measured["xyz"][0] < 0.01
+
+
+def test_measure_transfer_pose_emits_tilt_away_only_when_rim_has_overlap():
+    from robots.libero.tools import _measure_transfer_pose
+
+    angles = np.linspace(0, 2 * np.pi, 180, endpoint=False)
+    rim = np.stack(
+        (0.06 * np.cos(angles), 0.06 * np.sin(angles), np.full_like(angles, 0.95)),
+        axis=-1,
+    )
+    ri, rj = np.meshgrid(np.linspace(-0.01, 0.01, 6), np.linspace(-0.01, 0.01, 6))
+    interior = np.stack((ri.ravel(), rj.ravel(), np.full(36, 0.91)), axis=-1)
+    pts = np.concatenate((rim, interior), axis=0)
+
+    # Clear map -> no tilt_away_xy emitted.
+    clear_map = np.zeros((10, 10, 3), dtype=float)
+    clear_res = _measure_transfer_pose(
+        pts,
+        "adaptive_grasp",
+        support_z=0.90,
+        approach_xyz=[0.0, 0.20, 1.15],
+        world_map=clear_map,
+    )
+    assert "tilt_away_xy" not in clear_res
+
+    # Ring of raised obstacles at -y spanning all sectors' open-jaw envelope -> tilt_away_xy emitted (+y).
+    gx, gy = np.meshgrid(np.linspace(-0.15, 0.15, 30), np.linspace(-0.04, 0.01, 10))
+    obs_map = np.stack((gx, gy, np.full_like(gx, 1.08)), axis=-1)
+    obs_res = _measure_transfer_pose(
+        pts,
+        "adaptive_grasp",
+        support_z=0.90,
+        approach_xyz=[0.0, 0.20, 1.15],
+        world_map=obs_map,
+    )
+    assert "tilt_away_xy" in obs_res
+    assert obs_res["tilt_away_xy"][1] > 0.5

@@ -772,17 +772,57 @@ class LinearPullSkill:
                 step_clip=PANDA_SPEC.step_clip_fast_m,
                 max_steps=45,
             )
+            home_pos = None
+            home_quat = None
+            try:
+                step0_state = self._state.get(0).state
+                if isinstance(step0_state, dict):
+                    home_pos = step0_state.get("robot0_eef_pos")
+                    home_quat = step0_state.get("robot0_eef_quat")
+            except Exception:
+                pass
             if not (env.terminated or env.truncated):
-                move_pose_clear(
-                    primitives,
-                    clear_xyz.tolist(),
-                    float(np.arctan2(axis[1], axis[0])),
-                    gripper=-1,
-                    tol=PANDA_SPEC.pos_tol_coarse_m,
-                    ori_tol=PANDA_SPEC.ori_tol_rad,
-                    step_clip=PANDA_SPEC.step_clip_fast_m,
-                    max_steps=80,
+                if home_quat is not None and is_top_down(home_quat):
+                    primitives.move_pose(
+                        xyz=clear_xyz.tolist(),
+                        target_quat=list(home_quat),
+                        gripper=-1,
+                        tol=PANDA_SPEC.pos_tol_coarse_m,
+                        ori_tol=PANDA_SPEC.ori_tol_rad,
+                        step_clip=PANDA_SPEC.step_clip_fast_m,
+                        max_steps=100,
+                    )
+                else:
+                    move_pose_clear(
+                        primitives,
+                        clear_xyz.tolist(),
+                        0.0,
+                        gripper=-1,
+                        tol=PANDA_SPEC.pos_tol_coarse_m,
+                        ori_tol=PANDA_SPEC.ori_tol_rad,
+                        step_clip=PANDA_SPEC.step_clip_fast_m,
+                        max_steps=80,
+                    )
+            if home_pos is not None and not (env.terminated or env.truncated):
+                cur_after = np.asarray(
+                    env.raw_obs().get("robot0_eef_pos", clear_xyz), dtype=float
                 )
+                retreat_z = max(float(clear_xyz[2]), float(home_pos[2]))
+                if not carry_hops(
+                    primitives,
+                    cur_after,
+                    np.asarray(home_pos[:2], dtype=float),
+                    retreat_z,
+                    -1.0,
+                    None,
+                ) and not (env.terminated or env.truncated):
+                    primitives.move_to(
+                        xyz=[float(home_pos[0]), float(home_pos[1]), retreat_z],
+                        gripper=-1,
+                        tol=PANDA_SPEC.pos_tol_coarse_m,
+                        step_clip=PANDA_SPEC.step_clip_fast_m,
+                        max_steps=60,
+                    )
         return outcome(travel_m=travel_m, observed_travel_m=travel_confirmed)
 
     def _front_displacement(

@@ -170,6 +170,7 @@ class TransferSkill:
             {"top_grasp": pick.tolist(), destination_role: place.tolist()},
             clearance_z,
             target_yaw=grasp.get("yaw"),
+            tilt_away_xy=grasp.get("tilt_away_xy"),
             observation=observation,
             opening_radius_m=opening_radius,
             narrow_source=narrow_source,
@@ -440,6 +441,7 @@ class TransferSkill:
         clearance_z: float | None,
         *,
         target_yaw: float | None = None,
+        tilt_away_xy: list[float] | None = None,
         observation: RGBDFrameRef | None = None,
         opening_radius_m: float = 0.0,
         narrow_source: bool = False,
@@ -482,6 +484,7 @@ class TransferSkill:
                 if target_yaw is not None
                 else ({"min_aperture_m": 0.0022} if narrow_source else {})
             ),
+            **({"tilt_away_xy": tilt_away_xy} if tilt_away_xy is not None else {}),
         )
         transfer.data["poses"] = poses
         return transfer

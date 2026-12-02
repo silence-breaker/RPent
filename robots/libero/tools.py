@@ -871,7 +871,9 @@ class LiberoPrimitives:
         place_xyz: Annotated[list[float], Field(min_length=3, max_length=3)],
         clearance_z: float,
         target_yaw: float | None = None,
-        min_aperture_m: Annotated[float, Field(ge=0.003, le=0.02)] = 0.006,
+        min_aperture_m: Annotated[float, Field(ge=0.002, le=0.02)] = 0.006,
+        tilt_away_xy: Annotated[list[float], Field(min_length=2, max_length=2)]
+        | None = None,
     ) -> ToolResult:
         """Transfer a tabletop object at confirmed world coordinates with a top-down gripper.
 
@@ -955,10 +957,13 @@ class LiberoPrimitives:
                 return outcome(f"Motion did not converge during {phase}")
             return None
 
+        from scipy.spatial.transform import Rotation
+
         from robots.libero.skills.common import (
             PANDA_SPEC,
             is_top_down,
             move_pose_clear,
+            top_down_quat,
         )
 
         high = max(clearance_z, float(self._last_obs_eef_pos[2]))
@@ -969,7 +974,35 @@ class LiberoPrimitives:
             if isinstance(self._last_obs, dict)
             else None
         )
-        if not is_top_down(cur_quat):
+        tilted_approach = False
+        if tilt_away_xy is not None and target_yaw is not None:
+            away_xy = np.asarray(tilt_away_xy, dtype=float)
+            away_norm = float(np.linalg.norm(away_xy))
+            if away_norm > 1e-4:
+                away_3d = np.array(
+                    [away_xy[0] / away_norm, away_xy[1] / away_norm, 0.0]
+                )
+                base_q = top_down_quat(float(target_yaw), cur_quat)
+                tilt_rot = Rotation.from_rotvec(
+                    np.deg2rad(15.0) * np.cross(np.array([0.0, 0.0, 1.0]), away_3d)
+                )
+                tilt_quat = (tilt_rot * Rotation.from_quat(base_q)).as_quat().tolist()
+                pose_res = self.move_pose(
+                    xyz=above_pick.tolist(),
+                    target_quat=tilt_quat,
+                    gripper=-1.0,
+                    tol=0.012,
+                    ori_tol=PANDA_SPEC.ori_tol_rad,
+                    step_clip=PANDA_SPEC.step_clip_fast_m,
+                    max_steps=100,
+                ).data
+                moves.append({"phase": phase, **pose_res})
+                if self.env.terminated or self.env.truncated:
+                    return outcome()
+                if pose_res.get("final_dist_m", 1.0) > 0.025:
+                    return outcome("Motion did not converge during approach")
+                tilted_approach = True
+        if not tilted_approach and not is_top_down(cur_quat):
             if np.linalg.norm((above_pick - self._last_obs_eef_pos)[:2]) > 0.05:
                 if stop := move(
                     np.array([above_pick[0], above_pick[1], high]), -1.0, 0.025
@@ -1006,9 +1039,14 @@ class LiberoPrimitives:
             if abs(high - float(pick[2])) > PANDA_SPEC.carry_hop_m
             else (("lift", pick, above_pick, 1.0, 0.012),)
         )
+        approach_segments = (
+            ()
+            if tilted_approach
+            else (("approach", self._last_obs_eef_pos.copy(), above_pick, -1.0, 0.025),)
+        )
         lifted = False
         for phase, start, end, grip, clip in (
-            ("approach", self._last_obs_eef_pos.copy(), above_pick, -1.0, 0.025),
+            *approach_segments,
             *descend_segments,
             *lift_segments,
             ("transfer", above_pick, above_place, 1.0, 0.018),
@@ -2017,10 +2055,10 @@ def _measure_rim_or_support(
         if rim_palm_cells(contact) >= 2:
             angles = np.arctan2(unit[:, 1], unit[:, 0])
             sector_idx = np.floor(
-                ((angles + np.pi) % (2 * np.pi)) / (np.pi / 6)
+                ((angles + np.pi) % (2 * np.pi)) / (np.pi / 12)
             ).astype(int)
             best_choice: tuple[tuple[int, float], np.ndarray] | None = None
-            for sec in range(12):
+            for sec in range(24):
                 mask_sec = sector_idx == sec
                 if int(np.count_nonzero(mask_sec)) < 3:
                     continue
@@ -2042,12 +2080,24 @@ def _measure_rim_or_support(
     # In the top-down pose the jaw opening follows local Y.
     yaw = (radial_angle % np.pi) - np.pi / 2
     contact = center + (contact - center) * 0.82
+    tilt_away_xy = None
+    if world_map is not None and len(cells_xy):
+        rel = cells_xy - contact
+        palm_x = np.array([np.cos(yaw), np.sin(yaw)])
+        jaw_axis = np.array([-palm_x[1], palm_x[0]])
+        inside = (np.abs(rel @ palm_x) < 0.042) & (np.abs(rel @ jaw_axis) < 0.113)
+        if inside.any():
+            away = contact - np.median(cells_xy[inside], axis=0)
+            away_norm = float(np.linalg.norm(away))
+            if away_norm > 1e-4:
+                tilt_away_xy = (away / away_norm).round(4).tolist()
     return {
         "xyz": [*contact.tolist(), max(support_z + 0.018, rim_z - 0.015)],
         "center_xy": center.tolist(),
         "span_xy_m": span.tolist(),
         "support_z": support_z,
         "yaw": yaw,
+        **({"tilt_away_xy": tilt_away_xy} if tilt_away_xy is not None else {}),
     }
 
 
