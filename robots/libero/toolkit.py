@@ -320,19 +320,37 @@ class LiberoToolkit(Toolkit):
         elif not (record.terminated or record.truncated):
             if result.get("status") == "needs_continuation":
                 stage = result.get("stage", result["phase"])
-                details = [f"Stopped at {stage}."]
                 if error := result.get("error"):
-                    details.append(error + ".")
-                if moves := result.get("moves"):
-                    if (residual := moves[-1].get("final_dist_m")) is not None:
-                        details.append(f"Last move residual {residual:.3f} m.")
-                if (aperture := result.get("aperture_m")) is not None:
-                    details.append(f"Gripper aperture {aperture:.3f} m.")
-                details.append(
-                    "Use the returned state and log.result to choose a primitive. "
-                    "Inspect the returned step if the grip or target is uncertain."
-                )
-                out.data["next_action"] = " ".join(details)
+                    details = [f"Stopped at {stage}.", error + "."]
+                    if moves := result.get("moves"):
+                        if (residual := moves[-1].get("final_dist_m")) is not None:
+                            details.append(f"Last move residual {residual:.3f} m.")
+                    if (aperture := result.get("aperture_m")) is not None:
+                        details.append(f"Gripper aperture {aperture:.3f} m.")
+                    details.append(
+                        "Use the returned state and log.result to choose a primitive. "
+                        "Inspect the returned step if the grip or target is uncertain."
+                    )
+                    out.data["next_action"] = " ".join(details)
+                elif hint := result.get("next_hint"):
+                    out.data["next_action"] = (
+                        f"Action completed ({stage}) without termination. {hint}"
+                    )
+                else:
+                    metrics = []
+                    if (val := result.get("observed_travel_m")) is not None:
+                        metrics.append(f"observed_travel_m={val:.3f}")
+                    if (val := result.get("observed_inward_m")) is not None:
+                        metrics.append(f"observed_inward_m={val:.3f}")
+                    if (val := result.get("achieved_deg")) is not None:
+                        metrics.append(f"achieved_deg={val:.1f}")
+                    metric_note = f" ({', '.join(metrics)})" if metrics else ""
+                    out.data["next_action"] = (
+                        f"Subgoal completed at {stage}{metric_note} with no error; "
+                        "episode is still active. Use the returned latest agentview observation "
+                        "to call the next matching skill directly — do not run exploratory "
+                        "back_project, probe_depth, or wrist camera sweeps."
+                    )
             elif result.get("interrupted"):
                 out.data["next_action"] = (
                     "Motion may have advanced. Use view_env_state to inspect "

@@ -314,6 +314,31 @@ def test_generic_localization_is_registered_with_libero_observations(
     assert "0.029 m" in after_stall.data["next_action"]
     assert "log.result" in after_stall.data["next_action"]
 
+    clean_subgoal = tk.get_env_state(
+        command={"action": "pull"},
+        result={
+            "status": "needs_continuation",
+            "phase": "release",
+            "stage": "open",
+            "observed_travel_m": 0.148,
+        },
+        elapsed_s=0.5,
+    )
+    assert "Subgoal completed" in clean_subgoal.data["next_action"]
+    assert "0.148" in clean_subgoal.data["next_action"]
+    assert "choose a primitive" not in clean_subgoal.data["next_action"]
+
+    hinted_subgoal = tk.get_env_state(
+        command={"action": "push"},
+        result={
+            "status": "needs_continuation",
+            "phase": "push",
+            "next_hint": "Re-call push.",
+        },
+        elapsed_s=0.5,
+    )
+    assert "Re-call push." in hinted_subgoal.data["next_action"]
+
     selected = tk.execute_tool(
         "back_project",
         {

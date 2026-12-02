@@ -27,13 +27,15 @@ SEMANTIC_HANDLE_INPUT = (
 
 PULL_RECOVERY = """
 If localization asks for a face_point, retry with a flat patch beside the
-handle on the same moving panel. If log.result reports needs_continuation,
-inspect the current pose, aperture, stage and verified travel. During approach,
-keep the gripper open and use move_to or move_pose to reach a clear contact
-pose before closing. Continue a held pull with gripper=1 and check front
-motion. If the grip was lost, re-localize on the current frame before regrasping.
-After release, check native termination and inspect the panel if still active.
-Confirm the same panel and its remaining travel before pulling again.
+handle on the same moving panel. If log.result reports phase == "release" with
+no error and substantial observed_travel_m on a multi-step task, the drawer is
+already open — proceed directly to the next skill (e.g. robo.transfer) using
+the latest agentview frame without running back_project, probe_depth, or wrist
+sweeps. Only inspect or recover with primitives when log.result contains an
+error or near-zero travel: check pose, aperture, stage and verified travel;
+during approach keep the gripper open and use move_to or move_pose to reach a
+clear contact pose before closing, continue a held pull with gripper=1, or
+re-localize on the current frame before regrasping if the grip was lost.
 """
 
 PULL_TRAVEL = "Use the default travel unless the task calls for a partial pull."

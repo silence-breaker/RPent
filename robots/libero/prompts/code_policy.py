@@ -18,9 +18,11 @@ from rpent.prompt.utils import PromptNode
 
 SKILL_SELECTION = (
     "Match the task instruction to an available skill first and call it in the "
-    "first cell using the overview observation and pixel coordinates — do NOT "
-    "run exploratory probe_depth, back_project, or segment calls beforehand, "
-    "and NEVER write manual probe_depth + move_to scripts when a skill matches:\n"
+    "first cell directly using the overview observation and pixel coordinates — when the "
+    "overview already shows the target/handle/destination, do NOT call "
+    "view_env_state(step=0), request_image(..., 'wrist_high.png'), back_project, "
+    "probe_depth, or segment beforehand, and NEVER write manual probe_depth + move_to "
+    "scripts when a skill matches:\n"
     "- pick and place (including tall bottles, bowls, plates, baskets, stoves, "
     "cabinet tops, and open drawers): robo.transfer(observation, target_point=..., "
     "destination=..., destination_point=..., relation='in'|'on')\n"
@@ -29,10 +31,12 @@ SKILL_SELECTION = (
     "- stove or appliance knobs: robo.turn_knob\n"
     "- slide or push a tabletop object without lifting: robo.push\n"
     "For multi-step tasks (e.g. open/close then place, turn knob then place), "
-    "chain skills directly: run skill 1, check the returned latest frame/state "
-    "(no error), then immediately call skill 2 (e.g. robo.transfer with the new "
-    "step observation). Fall back to raw primitives only if a skill errors twice "
-    "or returns needs_continuation."
+    "chain skills directly: run skill 1, inspect the returned latest step (requesting "
+    "agentview_high.png at most once if you need updated pixel coordinates), and if "
+    "there is no error immediately call skill 2 (e.g. robo.transfer on the new step "
+    "observation) with no back_project, probe_depth, or wrist_high.png sweeps. "
+    "A needs_continuation status with no error means the subgoal succeeded and the "
+    "episode continues — fall back to raw primitives ONLY if a skill returns an error twice."
 )
 
 CONTROL = """
@@ -43,14 +47,14 @@ Read `task_language` from the observation and `robot0_eef_pos`,
 
 World z is up, positions are in metres and angles in radians. Robot left
 is +y and appears on the right of agentview. Use agentview to select the
-target and destination by appearance and relation, then the wrist to refine
-the same candidate. `object_names` supplies no pose.
+target and destination by appearance and relation; only inspect the wrist
+camera when falling back to raw primitives after a skill fails. `object_names` supplies no pose.
 
 Use the current image to select visible surfaces. If segmentation helps,
 pass a short name and a visible `fallback_point` to `segment`. After a
 failed text search on a frame, use `segment(point=...)` on a clear candidate
 or measure it directly. When a crucial surface is hidden, use another view.
-Read table height from the scene. Re-localize after contact. Open with gripper=-1, close and
+When falling back to raw primitives, read table height from the scene. Re-localize after contact. Open with gripper=-1, close and
 carry with gripper=1 on every move, including `move_pose`. The sum of the
 absolute finger positions is about 0.08 open, 0 closed on air and 0.01–0.05
 when holding.
