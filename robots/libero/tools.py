@@ -981,6 +981,8 @@ class LiberoPrimitives:
         ]
         | None = None,
         *,
+        fallback_point: Annotated[list[int], Field(min_length=2, max_length=2)]
+        | None = None,
         state: EnvState,
         resolution: str | None = None,
     ) -> ToolResult:
@@ -991,6 +993,8 @@ class LiberoPrimitives:
             camera: Artifact camera to use (default agentview).
             step: Step to segment; -1 = latest.
             point: Optional single positive point as [row, col]. Mutually exclusive with prompt.
+            fallback_point: Positive [row, col] to try on the same image when
+                the text prompt does not yield an accepted mask.
             min_score: Minimum accepted mask score (default 0.2).
             measure: Estimate a top grasp, a grasp on a hollow rim, a receptacle
                 opening, or the height of a support surface.
@@ -1010,6 +1014,8 @@ class LiberoPrimitives:
             return ToolResult(
                 data={"error": "segment needs exactly one of prompt or point"}
             )
+        if fallback_point is not None and not has_prompt:
+            return ToolResult(data={"error": "fallback_point requires a text prompt"})
         try:
             image_name, world_name, artifact_pairs = _select_segment_artifacts(
                 state, record, camera, resolution=resolution
@@ -1031,13 +1037,21 @@ class LiberoPrimitives:
                 }
             )
 
+        rejected_text = None
         try:
+            image = state.load_bytes(image_name, step=nn)
             data = self._sam3_client.segment(
-                state.load_bytes(image_name, step=nn),
+                image,
                 text_prompt=prompt if has_prompt else None,
                 point=point,
                 min_score=min_score,
             )
+            if not data.found and fallback_point is not None:
+                rejected_text = {"prompt": prompt, "score": data.score}
+                point = fallback_point
+                data = self._sam3_client.segment(
+                    image, text_prompt=None, point=point, min_score=min_score
+                )
         except ValueError as e:
             return ToolResult(
                 data={
@@ -1105,7 +1119,7 @@ class LiberoPrimitives:
 
         segment_blob = {
             "found": data.found,
-            "mode": "text" if has_prompt else "point",
+            "mode": "text" if point is None else "point",
             "camera": camera,
             "source_step": nn,
             "segment_index": segment_index,
@@ -1115,10 +1129,12 @@ class LiberoPrimitives:
             "box": data.box,
             "mask_shape": list(data.mask_shape) if data.mask_shape else None,
         }
-        if has_prompt:
+        if point is None:
             segment_blob["prompt"] = prompt
         else:
             segment_blob["point"] = point
+        if rejected_text is not None:
+            segment_blob["rejected_text"] = rejected_text
         if not data.found:
             segment_blob["error"] = data.reason or "SAM3 found no mask"
         segment_blob.update(world_result)
@@ -1142,6 +1158,9 @@ class LiberoPrimitives:
         }
         if measure is not None:
             result["measurement"] = segment_blob.get("measurement")
+        if rejected_text is not None:
+            result["fallback_point"] = point
+            result["rejected_text"] = rejected_text
         if saved_segment is None:
             result["error"] = f"failed to persist segment artifact {segment_name}"
             result["code"] = "segment_artifact_save_failed"

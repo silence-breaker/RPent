@@ -898,7 +898,64 @@ def test_push_measures_contact_without_moving_and_rejects_stale_frames(
         "contact_point": [1, 2] if semantic else [2, 2],
         "contact_xyz": [0.2, 0.2, 0.2],
     }
+    batch = robot.execute_tool(
+        "push",
+        {
+            **args,
+            "points": {"edge": [0, 0], "goal": [3, 3], "outside": [4, 4]},
+            "windows": {"descent": [0, 4, 0, 4]},
+        },
+    )
+    assert not batch.is_error
+    assert batch.data["contact_point"] == located.data["contact_point"]
+    assert batch.data["points"]["edge"] == [0.2, 0.2, 0.2]
+    assert batch.data["points"]["goal"] == [0.2, 0.2, 0.2]
+    assert "error" in batch.data["points"]["outside"]
+    assert batch.data["windows"]["descent"]["median_xyz"] == [0.2, 0.2, 0.2]
     assert state.latest_step == 0
+
+
+@pytest.mark.parametrize("text_found", [False, True])
+def test_segment_falls_back_to_confirmed_pixel_on_same_frame(tmp_path, text_found):
+    state = EnvState(tmp_path)
+    with state.record_step(state={}, extras={"episode_id": "segment"}):
+        state.save("agentview.png", np.zeros((8, 8, 3), dtype=np.uint8))
+        state.save("agentview_world.npz", np.full((8, 8, 3), 0.2))
+    image = state.load_bytes("agentview.png", step=0)
+    calls = []
+
+    def segment(data, *, text_prompt, point, min_score):
+        assert data == image
+        assert min_score == 0.2
+        calls.append((text_prompt, point))
+        found = text_found or point is not None
+        return Sam3Result(
+            found=found, score=0.8 if found else 0.05, mask=np.ones((8, 8), bool)
+        )
+
+    primitives = toolkit.libero_tools.LiberoPrimitives(
+        env=SimpleNamespace(),
+        model=None,
+        sam3_client=SimpleNamespace(segment=segment),
+        check_cancelled=lambda: None,
+    )
+    result = primitives.segment(
+        prompt="reference", fallback_point=[2, 3], step=0, state=state
+    ).data
+    assert result["found"]
+    assert result["world_xyz"] == [0.2, 0.2, 0.2]
+    artifact = state.load(result["segment_artifact"], step=0)
+    if text_found:
+        assert calls == [("reference", None)]
+        assert "fallback_point" not in result
+        assert artifact["mode"] == "text"
+    else:
+        assert calls == [("reference", None), (None, [2, 3])]
+        assert result["fallback_point"] == [2, 3]
+        assert result["rejected_text"] == {"prompt": "reference", "score": 0.05}
+        assert artifact["mode"] == "point"
+        assert artifact["point"] == [2, 3]
+        assert "prompt" not in artifact
 
 
 @pytest.mark.parametrize(

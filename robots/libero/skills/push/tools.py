@@ -27,13 +27,13 @@ from pydantic import Field
 
 from components.tools.rgbd.observation import RGBDFrameRef
 from robots.libero.skills.registry import SkillBinding, SkillContext
-from robots.libero.tools import back_project, recorded_rgbd_frame
+from robots.libero.tools import probe_depth, recorded_rgbd_frame
 from rpent.tools import ToolResult, tool
 from rpent.utils.rpc import RpcError
 
 PUSH_CAPABILITY = (
-    "For sliding an object or closing a panel, measure a visible push contact "
-    "and use the motion primitives."
+    "For a push, mark the contact and clear descent on the current image. "
+    "Measure them together, then use the motion primitives."
 )
 PIXEL_CONTACT = "Pass contact_point=[row, col] on the side or edge to push."
 SEMANTIC_CONTACT = "Describe the side or edge to push with contact."
@@ -53,42 +53,42 @@ def push(
     *,
     contact: Annotated[str, Field(min_length=1, max_length=256, pattern=r"\S")]
     | None = None,
+    points: dict[str, Annotated[list[int], Field(min_length=2, max_length=2)]]
+    | None = None,
+    windows: dict[str, Annotated[list[int], Field(min_length=4, max_length=4)]]
+    | None = None,
     context: SkillContext,
 ) -> ToolResult:
     """Measure a visible contact for a push without moving the robot.
 
-    In the first cell, use the overview to identify the moving body and the
-    destination or slide axis. Use segment with a short object name if the
-    reference is ambiguous. For "in front of" a fixture, locate the free
-    support surface outside its front edge, using visible features to infer
-    the fixture's front. For a panel, infer its closing direction from the
-    opening and the fixed frame. Batch points for the moving body, destination,
-    and nearby obstacles with probe_depth. Use measured geometry to set the
-    direction and displacement.
+    In the first cell, mark the visible push edge and measure named pixels
+    or windows for the body, reference edge, destination and a separate clear
+    descent area. If the destination reference needs segmentation, call
+    segment with its name and a fallback_point on its visible surface, then
+    measure it in the same cell. For "in front of", mark free support surface
+    outside the fixture's front edge. For a sliding panel, measure the
+    opening and fixed frame to infer its closing direction.
 
-    Choose a visible push edge and a separate descent point on a broad patch
-    of unobstructed support surface. Use probe_depth on the descent point and
-    its surroundings to check clearance for the gripper and wrist. When the
-    direct line starts against a fixture, choose the edge accessible from
-    the open patch and move the body into free space before redirecting it.
-    Close an empty gripper with set_gripper. Move high above the measured
-    descent point, descend there, then move laterally to the contact. For a
-    thin object, align the pushing finger with the measured side or rim
-    and keep the finger above the support surface.
+    Choose a descent area with room for the wrist and gripper. Close the
+    empty gripper with set_gripper, move above that area, descend there and
+    approach the measured contact laterally with move_to or move_pose. If
+    the intended push edge is crowded, choose a reachable edge and first move
+    the body into free space. For a thin object, align the finger with the
+    side or rim, above the support surface.
 
-    Run the measured approach in the same cell. After each move_to or
-    move_pose, read final_dist_m from log.result when the response contains
-    an observation. On a stall, stop that route and choose a different
-    descent point or wrist pose. Make an initial contact move, then measure
-    the body's position in the latest RGB-D frame to verify it moved with
-    the gripper. Use the remaining object-to-goal displacement for further
-    pushes and check the native termination flag.
+    Group the measured approach in one cell. Stop the route when final_dist_m
+    in log.result exceeds the move tolerance. After initial contact, verify
+    displacement in the latest frame before continuing. Use the measured
+    remaining displacement and check native termination.
 
     Args:
         observation: Current calibrated frame from the overview or last action.
         contact_point: Visible [row, col] on the side or edge to push.
         contact: Describe the contact surface when Molmo is connected. Pass
             contact_point alone to retry with a confirmed pixel.
+        points: Named [row, col] pixels for task geometry on this frame.
+        windows: Named [row_start, row_end, col_start, col_end] regions with
+            exclusive ends. Points and windows share up to 31 extra samples.
     """
     state, primitives = context.state, context.primitives
     env = primitives.env
@@ -136,22 +136,31 @@ def push(
             if context.grounder is None
             else "Provide contact or contact_point=[row, col]"
         )
-    depth = back_project(
-        step=observation.step,
-        camera=observation.camera,
-        resolution=observation.resolution,
-        row=contact_point[0],
-        col=contact_point[1],
+    if points is not None and "contact" in points:
+        return _localization_error("Use contact_point for the push contact pixel")
+    depth = probe_depth(
+        observation,
+        points={**(points or {}), "contact": contact_point},
+        windows=windows,
         state=state,
     )
     if depth.is_error:
         return _localization_error(depth.data["error"])
+    measured = depth.data["points"]
+    contact_xyz = measured.pop("contact")
+    if isinstance(contact_xyz, dict):
+        return _localization_error(contact_xyz["error"])
+    result = {
+        "observation": depth.data["observation"],
+        "contact_xyz": contact_xyz,
+        "contact_point": contact_point,
+    }
+    if points:
+        result["points"] = measured
+    if windows:
+        result["windows"] = depth.data["windows"]
     return ToolResult(
-        data={
-            "observation": observation.model_dump(),
-            "contact_xyz": depth.data["world_xyz"],
-            "contact_point": contact_point,
-        },
+        data=result,
         capture_observation=False,
     )
 

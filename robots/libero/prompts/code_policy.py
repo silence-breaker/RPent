@@ -39,10 +39,11 @@ is +y and appears on the right of agentview. Use agentview to select the
 target and destination by appearance and relation, then the wrist to refine
 the same candidate. `object_names` supplies no pose.
 
-Use `segment` (SAM3) and inspect `found`, `score` and `world_xyz`. The point
-is a visible surface. Use `back_project` on several interior pixels or a
-window with `row_range` and `col_range` for a container. Read table height
-from the scene. Re-localize after contact. Open with gripper=-1, close and
+Use the current image to select visible surfaces. If segmentation helps,
+pass a short name and a visible `fallback_point` to `segment`. After a
+failed text search on a frame, use `segment(point=...)` on a clear candidate
+or measure it directly. When a crucial surface is hidden, use another view.
+Read table height from the scene. Re-localize after contact. Open with gripper=-1, close and
 carry with gripper=1 on every move, including `move_pose`. The sum of the
 absolute finger positions is about 0.08 open, 0 closed on air and 0.01–0.05
 when holding.
@@ -76,10 +77,11 @@ only when it helps resolve the decision.
 """
 
 DEPTH_PROBE = """
-When the next decision needs several depth measurements from one frame, batch
-the named points or windows with `robo.probe_depth`. Use the frame reference
-from the overview or `robo.view_env_state`. Keep the returned geometry in Python
-for subsequent checks in the cell.
+Batch the named points or windows needed for the next action with
+`robo.probe_depth`, up to 32 entries. Use the frame reference from the
+overview or `robo.view_env_state` and keep the measurements in Python.
+When the measurements give a clear route, start the next action in the same
+cell. Request another frame when visibility or contact changes.
 """
 
 
