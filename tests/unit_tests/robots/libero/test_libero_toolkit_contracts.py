@@ -864,8 +864,9 @@ def test_pick_place_reports_the_open_gripper_and_targets_after_a_stall():
 def test_push_executes_closed_loop_strokes_and_rejects_stale_frames(tmp_path, semantic):
     state = EnvState(tmp_path)
     rows, cols = np.indices((24, 24))
-    world = np.stack((0.2 + cols * 0.01, 0.1 + rows * 0.01, rows * 0 + 0.8), axis=2)
     mask = (cols >= 6) & (cols <= 12) & (rows >= 8) & (rows <= 14)
+    z_map = np.where(mask, 0.8, 0.78)
+    world = np.stack((0.2 + cols * 0.01, 0.1 + rows * 0.01, z_map), axis=2)
 
     def record_frame(step_mask):
         with state.record_step(
@@ -963,6 +964,55 @@ def test_push_executes_closed_loop_strokes_and_rejects_stale_frames(tmp_path, se
     assert moved_calls[-1][0] == "move_to"
     # Pushed in +x direction toward goal.
     assert moved_calls[-1][1][0] > 0.29
+
+    # Reject a body_point that segments only a flat tabletop without height relief.
+    flat_state = EnvState(tmp_path / "flat")
+    flat_world = np.stack(
+        (0.2 + cols * 0.01, 0.1 + rows * 0.01, np.full((24, 24), 0.78)), axis=2
+    )
+    with flat_state.record_step(
+        state={
+            "robot0_eef_quat": [1.0, 0.0, 0.0, 0.0],
+            "robot0_eef_pos": [0.2, 0.2, 1.0],
+        },
+        extras={"episode_id": "flat"},
+    ):
+        flat_state.save("agentview.png", np.zeros((24, 24, 3), dtype=np.uint8))
+        flat_state.save("agentview_world.npz", flat_world)
+    flat_robot = Toolkit(
+        state=flat_state, memory=None, dashboard_events=NullDashboardEventSink()
+    )
+    flat_moves = []
+    flat_prims = toolkit.libero_tools.LiberoPrimitives(
+        env=FakeEnv(),
+        model=None,
+        sam3_client=sam3,
+        check_cancelled=flat_robot.raise_if_cancelled,
+    )
+    flat_prims.move_to = lambda **kw: flat_moves.append(kw) or ToolResult(data={})
+    flat_robot.add_tool(
+        bind_push(
+            SkillContext(
+                flat_state, flat_prims, sam3, None, flat_robot.raise_if_cancelled
+            )
+        ).tool
+    )
+    flat_res = flat_robot.execute_tool(
+        "push",
+        {
+            "observation": {
+                "episode": "flat",
+                "step": 0,
+                "camera": "agentview",
+                "resolution": "low",
+            },
+            "body_point": [11, 9],
+            "goal_point": [11, 20],
+        },
+    )
+    assert flat_res.data["phase"] == "localize"
+    assert "flat support surface" in flat_res.data["error"]
+    assert flat_moves == []
 
 
 def test_push_picks_tangential_escape_when_rear_corridor_is_blocked(tmp_path):

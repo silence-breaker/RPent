@@ -420,6 +420,11 @@ def push(
         body_info = _patch_body(world, body_point)
     if isinstance(body_info, str):
         return _error_result("localize", body_info)
+    if float(body_info["rim_z"]) - float(body_info["table_z"]) < 0.004:
+        return _error_result(
+            "localize",
+            "Selected body_point is on the flat support surface; confirm [row, col] (row=y, col=x) on the object and retry",
+        )
 
     static_world = world
     static_exclude = body_info["mask"]
@@ -449,7 +454,7 @@ def push(
         body_xyz = body_info["body_xyz"]
         remaining = goal_xyz[:2] - body_xyz[:2]
         dist = float(np.linalg.norm(remaining))
-        if dist < 0.030:
+        if dist < PANDA_SPEC.pos_tol_coarse_m:
             break
         raw_now = env.raw_obs()
         cur_eef = np.asarray(raw_now["robot0_eef_pos"], dtype=float)
