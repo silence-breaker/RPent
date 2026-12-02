@@ -89,6 +89,8 @@ def _setup_robot(tmp_path, world: np.ndarray, eef_pos: list[float]):
         calls.append(("rotate_wrist", float(delta_yaw)))
         return ToolResult(
             data={
+                "start_yaw": 0.0,
+                "final_yaw": float(delta_yaw),
                 "final_eef_pos": list(pos),
                 "final_yaw_error_rad": 0.01,
                 "terminated": False,
@@ -129,7 +131,9 @@ def _setup_robot(tmp_path, world: np.ndarray, eef_pos: list[float]):
     return robot, obs, calls
 
 
-@pytest.mark.parametrize(("direction", "sign"), [("on", 1.0), ("off", -1.0)])
+@pytest.mark.parametrize(
+    ("direction", "sign"), [("ccw", 1.0), ("cw", -1.0), ("on", 1.0), ("off", -1.0)]
+)
 def test_turn_knob_rotates_with_expected_sign_and_rejects_stale_frame(
     tmp_path, direction, sign
 ):
@@ -159,6 +163,65 @@ def test_turn_knob_rotates_with_expected_sign_and_rejects_stale_frame(
     assert rot_angles
     assert all(angle * sign > 0 for angle in rot_angles)
     assert sum(rot_angles) == pytest.approx(sign * np.deg2rad(90.0), abs=1e-4)
+
+
+def test_turn_knob_adapts_grasp_depth_and_reverses_at_mechanical_stop(tmp_path):
+    rows, cols = np.indices((64, 64))
+    thin_world = np.stack(
+        (cols * 0.005, rows * 0.005, np.full((64, 64), 0.90)), axis=-1
+    )
+    knob = (abs(rows - 32) <= 3) & (abs(cols - 32) <= 3)
+    thin_world[knob, 2] = 0.912
+    robot_thin, obs, _ = _setup_robot(tmp_path / "thin", thin_world, [0.16, 0.16, 1.15])
+    res_thin = robot_thin.execute_tool(
+        "turn_knob", {"observation": obs, "knob_point": [32, 32], "angle_deg": 45.0}
+    )
+
+    tall_world = thin_world.copy()
+    tall_world[knob, 2] = 0.950
+    robot_tall, obs_tall, _ = _setup_robot(
+        tmp_path / "tall", tall_world, [0.16, 0.16, 1.15]
+    )
+    res_tall = robot_tall.execute_tool(
+        "turn_knob",
+        {"observation": obs_tall, "knob_point": [32, 32], "angle_deg": 45.0},
+    )
+    assert res_thin.data["knob_height_m"] < res_tall.data["knob_height_m"]
+    assert res_tall.data["grasp_z"] > res_thin.data["grasp_z"]
+    assert res_thin.data["grasp_z"] >= 0.908
+
+    # Mechanical stop on +yaw probe reverses to -yaw and stops cleanly at end stop.
+    robot_auto, obs_auto, calls_auto = _setup_robot(
+        tmp_path / "auto", tall_world, [0.16, 0.16, 1.15]
+    )
+    neg_count = 0
+
+    def blocked_pos_rotate(*, delta_yaw=0.0, **_kwargs):
+        nonlocal neg_count
+        calls_auto.append(("rotate_wrist", float(delta_yaw)))
+        if delta_yaw > 0:
+            achieved = 0.01  # Blocked against CCW stop.
+        else:
+            neg_count += 1
+            achieved = float(delta_yaw) if neg_count <= 2 else 0.02
+        return ToolResult(
+            data={
+                "start_yaw": 0.0,
+                "final_yaw": achieved,
+                "final_eef_pos": [0.16, 0.16, 0.94],
+                "terminated": False,
+            }
+        )
+
+    robot_auto._primitives.rotate_wrist = blocked_pos_rotate
+    res_auto = robot_auto.execute_tool(
+        "turn_knob",
+        {"observation": obs_auto, "knob_point": [32, 32], "direction": "auto"},
+    )
+    rot_angles = [c[1] for c in calls_auto if c[0] == "rotate_wrist"]
+    assert rot_angles[0] > 0
+    assert all(a < 0 for a in rot_angles[1:])
+    assert res_auto.data["achieved_deg"] > 30.0
 
 
 def test_hinged_door_open_uses_arc_waypoints_and_vertical_bar_orientation(tmp_path):
