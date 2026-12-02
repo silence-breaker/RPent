@@ -984,7 +984,8 @@ class LiberoPrimitives:
                 )
                 base_q = top_down_quat(float(target_yaw), cur_quat)
                 tilt_rot = Rotation.from_rotvec(
-                    np.deg2rad(15.0) * np.cross(np.array([0.0, 0.0, 1.0]), away_3d)
+                    np.deg2rad(_RIM_OBSTACLE_TILT_DEG)
+                    * np.cross(np.array([0.0, 0.0, 1.0]), away_3d)
                 )
                 tilt_quat = (tilt_rot * Rotation.from_quat(base_q)).as_quat().tolist()
                 pose_res = self.move_pose(
@@ -1031,14 +1032,32 @@ class LiberoPrimitives:
             if abs(high - float(pick[2])) > PANDA_SPEC.carry_hop_m
             else (("descend", above_pick, pick, -1.0, 0.012),)
         )
-        lift_segments = (
-            (
-                ("lift", pick, mid_pick, 1.0, 0.012),
-                ("lift", mid_pick, above_pick, 1.0, PANDA_SPEC.step_clip_fast_m),
-            )
-            if abs(high - float(pick[2])) > PANDA_SPEC.carry_hop_m
-            else (("lift", pick, above_pick, 1.0, 0.012),)
+        lift_clip = (
+            PANDA_SPEC.step_clip_fine_m
+            if target_yaw is not None
+            else PANDA_SPEC.step_clip_fast_m
         )
+        if tilted_approach:
+            slide_z = min(high, float(pick[2]) + PANDA_SPEC.palm_half_width_m)
+            slide_start = np.array([pick[0], pick[1], slide_z])
+            slide_end = slide_start + PANDA_SPEC.palm_half_y_m * away_3d
+            clear_high = np.array([slide_end[0], slide_end[1], high])
+            lift_segments = (
+                ("lift", pick, slide_start, 1.0, PANDA_SPEC.step_clip_fine_m),
+                ("lift", slide_start, slide_end, 1.0, PANDA_SPEC.step_clip_fine_m),
+                ("lift", slide_end, clear_high, 1.0, PANDA_SPEC.step_clip_fine_m),
+            )
+            transfer_start = clear_high
+        else:
+            lift_segments = (
+                (
+                    ("lift", pick, mid_pick, 1.0, 0.012),
+                    ("lift", mid_pick, above_pick, 1.0, lift_clip),
+                )
+                if abs(high - float(pick[2])) > PANDA_SPEC.carry_hop_m
+                else (("lift", pick, above_pick, 1.0, 0.012),)
+            )
+            transfer_start = above_pick
         approach_segments = (
             ()
             if tilted_approach
@@ -1049,7 +1068,7 @@ class LiberoPrimitives:
             *approach_segments,
             *descend_segments,
             *lift_segments,
-            ("transfer", above_pick, above_place, 1.0, 0.018),
+            ("transfer", transfer_start, above_place, 1.0, 0.018),
             ("lower", above_place, place, 1.0, 0.012),
         ):
             if phase == "lift" and not lifted:
@@ -1929,6 +1948,9 @@ def _grasp_support_height(
     return None
 
 
+_RIM_OBSTACLE_TILT_DEG = 15.0
+
+
 def _measure_transfer_pose(
     points: np.ndarray,
     measure: Literal[
@@ -2081,6 +2103,7 @@ def _measure_rim_or_support(
     yaw = (radial_angle % np.pi) - np.pi / 2
     contact = center + (contact - center) * 0.82
     tilt_away_xy = None
+    grasp_z = max(support_z + 0.018, rim_z - 0.015)
     if world_map is not None and len(cells_xy):
         rel = cells_xy - contact
         palm_x = np.array([np.cos(yaw), np.sin(yaw)])
@@ -2090,9 +2113,20 @@ def _measure_rim_or_support(
             away = contact - np.median(cells_xy[inside], axis=0)
             away_norm = float(np.linalg.norm(away))
             if away_norm > 1e-4:
-                tilt_away_xy = (away / away_norm).round(4).tolist()
+                away_unit = away / away_norm
+                tilt_away_xy = away_unit.round(4).tolist()
+                jaw_z_lift = (
+                    0.5
+                    * PANDA_SPEC.gripper_max_open_m
+                    * float(np.sin(np.deg2rad(_RIM_OBSTACLE_TILT_DEG)))
+                    * abs(float(jaw_axis @ away_unit))
+                )
+                grasp_z = max(
+                    support_z + 0.006 + jaw_z_lift,
+                    rim_z - 0.015 - jaw_z_lift,
+                )
     return {
-        "xyz": [*contact.tolist(), max(support_z + 0.018, rim_z - 0.015)],
+        "xyz": [*contact.tolist(), grasp_z],
         "center_xy": center.tolist(),
         "span_xy_m": span.tolist(),
         "support_z": support_z,

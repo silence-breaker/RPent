@@ -1767,6 +1767,8 @@ def test_measure_transfer_pose_emits_tilt_away_only_when_rim_has_overlap():
     )
     assert "tilt_away_xy" in obs_res
     assert obs_res["tilt_away_xy"][1] > 0.5
+    assert obs_res["xyz"][2] < clear_res["xyz"][2]
+    assert obs_res["xyz"][2] > 0.90 + 0.006
 
 
 def test_prefer_text_over_occluded_point_disambiguates_foreground_occluder():
@@ -1806,3 +1808,75 @@ def test_prefer_text_over_occluded_point_disambiguates_foreground_occluder():
     # 4. Failed point mask rescued when text mask is valid and contains target_point.
     failed_pt = ToolResult(data={"error": "No mask"})
     assert _prefer_text_over_occluded_point([575, 550], failed_pt, text_ok) is True
+
+
+def test_pick_place_slides_out_from_under_overhang_before_lifting():
+    from robots.libero.skills.common import PANDA_SPEC
+
+    eef = np.array([-0.15, 0.0, 1.24], dtype=float)
+    quat = np.array([1.0, 0.0, 0.0, 0.0], dtype=float)
+    grip = {"val": 0.08}
+
+    def pose():
+        return {
+            "states": [*eef.tolist(), 0.0, 0.0, 0.0, grip["val"] / 2, -grip["val"] / 2],
+            "robot0_eef_pos": eef.tolist(),
+            "robot0_eef_quat": quat.tolist(),
+            "robot0_gripper_qpos": [grip["val"] / 2, -grip["val"] / 2],
+        }
+
+    env = SimpleNamespace(terminated=False, truncated=False, raw_obs=pose)
+    primitives = toolkit.libero_tools.LiberoPrimitives(
+        env=env, model=None, sam3_client=None, check_cancelled=lambda: None
+    )
+    primitives.set_obs(pose())
+
+    moved: list[tuple[list[float], float]] = []
+
+    def fake_move_pose(*, xyz, target_quat, gripper=-1.0, **_kw):
+        eef[:] = xyz
+        quat[:] = target_quat
+        primitives.set_obs(pose())
+        moved.append((list(xyz), gripper))
+        return ToolResult(data={"final_eef_pos": list(xyz), "final_dist_m": 0.001})
+
+    def fake_move_to(xyz, *, gripper=-1.0, **_kw):
+        eef[:] = xyz
+        primitives.set_obs(pose())
+        moved.append((list(xyz), gripper))
+        return ToolResult(
+            data={
+                "final_eef_pos": list(xyz),
+                "final_dist_m": 0.001,
+                "final_yaw_error_rad": 0.0,
+            }
+        )
+
+    def fake_set_gripper(*, gripper=-1.0, **_kw):
+        grip["val"] = 0.008 if gripper > 0 else 0.08
+        primitives.set_obs(pose())
+        return ToolResult(data={})
+
+    primitives.move_pose = fake_move_pose
+    primitives.move_to = fake_move_to
+    primitives.set_gripper = fake_set_gripper
+    primitives.release = lambda **_kw: fake_set_gripper(gripper=-1.0)
+
+    res = primitives.pick_place(
+        step=0,
+        pick_xyz=[-0.05, 0.05, 0.93],
+        place_xyz=[0.05, -0.07, 1.16],
+        clearance_z=1.24,
+        target_yaw=-0.9,
+        min_aperture_m=0.0022,
+        tilt_away_xy=[0.0, 1.0],
+    )
+    assert "error" not in res.data, res.data
+    lift_targets = [
+        m["final_eef_pos"] for m in res.data["moves"] if m.get("phase") == "lift"
+    ]
+    slide_z = 0.93 + PANDA_SPEC.palm_half_width_m
+    assert any(
+        abs(p[2] - slide_z) < 0.015 and p[1] > 0.05 + 0.08 for p in lift_targets
+    ), lift_targets
+    assert lift_targets[-1][2] == pytest.approx(1.24)
