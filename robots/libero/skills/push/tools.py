@@ -24,6 +24,7 @@ from typing import Annotated
 import numpy as np
 from PIL import Image
 from pydantic import Field
+from scipy.spatial.transform import Rotation
 
 from components.tools.rgbd.observation import RGBDFrameRef
 from robots.libero.skills.registry import SkillBinding, SkillContext
@@ -33,7 +34,7 @@ from rpent.utils.rpc import RpcError
 
 PUSH_CAPABILITY = (
     "For a push, mark the contact and clear descent on the current image. "
-    "Measure them together, then use the motion primitives."
+    "Near an obstacle, include two edge points for wrist orientation."
 )
 PIXEL_CONTACT = "Pass contact_point=[row, col] on the side or edge to push."
 SEMANTIC_CONTACT = "Describe the side or edge to push with contact."
@@ -57,6 +58,8 @@ def push(
     | None = None,
     windows: dict[str, Annotated[list[int], Field(min_length=4, max_length=4)]]
     | None = None,
+    obstacle_edge: Annotated[list[str], Field(min_length=2, max_length=2)]
+    | None = None,
     context: SkillContext,
 ) -> ToolResult:
     """Measure a visible contact for a push without moving the robot.
@@ -74,10 +77,11 @@ def push(
     waypoint and descent. Keep the pushing finger above the support and
     align it with the side or rim. Close the empty gripper with set_gripper.
 
-    Near an obstacle edge, measure two points along the edge in the same
-    batch. For a top-down wrist, align the long palm axis (tool local Y)
-    with the edge and the short axis (local X) across it. Use move_pose
-    with an XYZW quaternion to change orientation and position together.
+    For a top-down approach near an obstacle, pass the names of two
+    separated points along its edge as obstacle_edge. Use a returned
+    wrist_quaternions_xyzw candidate as move_pose(target_quat=...) to
+    align the long palm axis along the obstacle and move into position.
+    Choose the turning path with clearance from the current wrist pose.
     Compare final_dist_m and final_rotation_error_rad in log.result with
     the requested tolerances. If the approach stalls, change the wrist
     orientation or contact edge before repeating. A crowded contact edge
@@ -96,6 +100,9 @@ def push(
         points: Named [row, col] pixels for task geometry on this frame.
         windows: Named [row_start, row_end, col_start, col_end] regions with
             exclusive ends. Points and windows share up to 31 extra samples.
+        obstacle_edge: Names of two points on a horizontal obstacle edge in
+            points. Returns two top-down XYZW wrist quaternion candidates
+            with the palm's long axis parallel to the measured edge.
     """
     state, primitives = context.state, context.primitives
     env = primitives.env
@@ -166,6 +173,20 @@ def push(
         result["points"] = measured
     if windows:
         result["windows"] = depth.data["windows"]
+    if obstacle_edge is not None:
+        start, end = (measured.get(name) for name in obstacle_edge)
+        if isinstance(start, list) and isinstance(end, list):
+            dx, dy = np.subtract(end[:2], start[:2])
+            if dx != 0 or dy != 0:
+                yaw = np.arctan2(dx, -dy)
+                rotations = Rotation.from_euler(
+                    "xz", [[np.pi, yaw], [np.pi, yaw + np.pi]]
+                )
+                result["wrist_quaternions_xyzw"] = rotations.as_quat().tolist()
+        if "wrist_quaternions_xyzw" not in result:
+            result["wrist_alignment_error"] = (
+                "Choose two measured edge points with distinct world XY positions"
+            )
     return ToolResult(
         data=result,
         capture_observation=False,

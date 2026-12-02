@@ -915,6 +915,58 @@ def test_push_measures_contact_without_moving_and_rejects_stale_frames(
     assert state.latest_step == 0
 
 
+def test_push_returns_wrist_orientations_aligned_with_measured_obstacle(tmp_path):
+    from scipy.spatial.transform import Rotation
+
+    state = EnvState(tmp_path)
+    world = np.full((4, 4, 3), 0.2)
+    world[3, 3] = [0.26, 0.28, 0.2]
+    with state.record_step(state={}, extras={"episode_id": "push"}):
+        state.save("agentview.png", np.zeros((4, 4, 3), dtype=np.uint8))
+        state.save("agentview_world.npz", world)
+        state.save("agentview_depth.npz", np.ones((4, 4)))
+    robot = Toolkit(state=state, memory=None, dashboard_events=NullDashboardEventSink())
+    primitives = toolkit.libero_tools.LiberoPrimitives(
+        env=SimpleNamespace(terminated=False, truncated=False),
+        model=None,
+        sam3_client=None,
+        check_cancelled=robot.raise_if_cancelled,
+    )
+    robot.add_tool(
+        bind_push(
+            SkillContext(state, primitives, None, None, robot.raise_if_cancelled)
+        ).tool
+    )
+    args = {
+        "observation": {
+            "episode": "push",
+            "step": 0,
+            "camera": "agentview",
+            "resolution": "low",
+        },
+        "contact_point": [2, 2],
+        "points": {"edge_start": [0, 0], "edge_end": [3, 3]},
+    }
+
+    data = robot.execute_tool(
+        "push", {**args, "obstacle_edge": ["edge_start", "edge_end"]}
+    ).data
+    wrist = Rotation.from_quat(data["wrist_quaternions_xyzw"]).as_matrix()
+    np.testing.assert_allclose(
+        wrist[:, :, 1], [[0.6, 0.8, 0], [-0.6, -0.8, 0]], atol=1e-8
+    )
+    np.testing.assert_allclose(wrist[:, :, 2], [[0, 0, -1]] * 2, atol=1e-8)
+    assert data["contact_xyz"] == [0.2, 0.2, 0.2]
+
+    for other in ("edge_start", "missing"):
+        invalid = robot.execute_tool(
+            "push", {**args, "obstacle_edge": ["edge_start", other]}
+        ).data
+        assert invalid["wrist_alignment_error"]
+        assert invalid["contact_xyz"] == data["contact_xyz"]
+        assert "wrist_quaternions_xyzw" not in invalid
+
+
 @pytest.mark.parametrize("text_found", [False, True])
 def test_segment_falls_back_to_confirmed_pixel_on_same_frame(tmp_path, text_found):
     state = EnvState(tmp_path)
