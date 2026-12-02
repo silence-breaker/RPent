@@ -28,6 +28,8 @@ from pydantic import Field
 
 from components.tools.rgbd.observation import RGBDFrameRef
 from robots.libero.skills.common import (
+    PANDA_SPEC,
+    carry_hops,
     choose_clear_yaw,
     move_pose_clear,
     segment_body,
@@ -46,8 +48,10 @@ SEMANTIC_PUSH_INPUT = "Pass body and goal descriptions (or pixel points to overr
 
 _REAR_ANGLES_DEG = (0, -15, 15, -30, 30, -45, 45)
 _ESCAPE_ANGLES_DEG = (-60, 60, -90, 90)
-# corridor_palm_overlap sums across 5 corridor samples (~8 px/waypoint = 40 total).
-_CORRIDOR_BLOCKED = 40
+# Resolution-independent 1cm^2 cell thresholds across corridor samples and forward lane.
+_CORRIDOR_CELL_M = 0.01
+_CORRIDOR_BLOCKED_CELLS = 18
+_FWD_BLOCKED_CELLS = 4
 
 
 def _error_result(
@@ -127,7 +131,12 @@ def _forward_obstacles(
     rel = raised - body_xy
     along = rel @ dir_xy
     perp = np.abs(rel[:, 0] * (-dir_xy[1]) + rel[:, 1] * dir_xy[0])
-    return int(np.count_nonzero((along > 0.04) & (along < 0.14) & (perp < 0.038)))
+    blocked = (along > 0.04) & (along < 0.14) & (perp < 0.038)
+    if not blocked.any():
+        return 0
+    return int(
+        len(np.unique(np.floor(raised[blocked] / _CORRIDOR_CELL_M).astype(int), axis=0))
+    )
 
 
 def _plan_stroke(
@@ -146,10 +155,12 @@ def _plan_stroke(
     dist = float(np.linalg.norm(remaining))
     u = remaining / max(dist, 1e-6)
     push_z = float(np.clip(rim_z - 0.002, table_z + 0.014, rim_z + 0.002))
-    above_z = max(table_z + 0.13, rim_z + 0.09)
-    # Panda palm sits ~32 mm above push_z; pushed body hits any object >=25 mm above table.
+    above_z = max(
+        table_z + PANDA_SPEC.carry_lift_m + 0.05, rim_z + PANDA_SPEC.carry_lift_m
+    )
+    # Panda palm sits above push_z; pushed body hits any object >=25 mm above table.
     fwd_floor = table_z + 0.025
-    z_floor = max(table_z + 0.048, push_z + 0.032)
+    z_floor = max(table_z + 0.048, push_z + PANDA_SPEC.palm_clearance_z_m + 0.002)
     z_ceil = table_z + 0.55
 
     stride = max(1, min(static_world.shape[:2]) // 256)
@@ -192,10 +203,11 @@ def _plan_stroke(
                     exclude_mask=static_exclude,
                     z_floor=z_floor,
                     z_ceil=z_ceil,
+                    cell_m=_CORRIDOR_CELL_M,
                 )
                 score = (
-                    overlap >= _CORRIDOR_BLOCKED,
-                    fwd_obs > 15,
+                    overlap >= _CORRIDOR_BLOCKED_CELLS,
+                    fwd_obs > _FWD_BLOCKED_CELLS,
                     abs(deg),
                     overlap,
                     fwd_obs,
@@ -217,18 +229,18 @@ def _plan_stroke(
 
     rear_best = evaluate(_REAR_ANGLES_DEG, False)
     assert rear_best is not None
-    if rear_best[6] >= _CORRIDOR_BLOCKED or rear_best[8] > 15:
+    if rear_best[6] >= _CORRIDOR_BLOCKED_CELLS or rear_best[8] > _FWD_BLOCKED_CELLS:
         escape_best = evaluate(_ESCAPE_ANGLES_DEG, True)
         if escape_best is not None:
             esc_key = (
-                escape_best[6] >= _CORRIDOR_BLOCKED,
-                escape_best[8] > 15,
+                escape_best[6] >= _CORRIDOR_BLOCKED_CELLS,
+                escape_best[8] > _FWD_BLOCKED_CELLS,
                 escape_best[6],
                 escape_best[8],
             )
             rear_key = (
-                rear_best[6] >= _CORRIDOR_BLOCKED,
-                rear_best[8] > 15,
+                rear_best[6] >= _CORRIDOR_BLOCKED_CELLS,
+                rear_best[8] > _FWD_BLOCKED_CELLS,
                 rear_best[6],
                 rear_best[8],
             )
@@ -448,34 +460,8 @@ def push(
         phase = "approach"
         # Translate in <=0.20 m hops at high carry height before descending or turning wrist.
         carry_z = max(float(cur_eef[2]), float(above[2]))
-        if cur_eef[2] < carry_z - 0.02:
-            primitives.move_to(
-                xyz=[float(cur_eef[0]), float(cur_eef[1]), carry_z],
-                gripper=1.0,
-                tol=0.018,
-                step_clip=0.025,
-                max_steps=40,
-            )
-            if env.terminated or env.truncated:
-                break
-        xy_delta = above[:2] - cur_eef[:2]
-        xy_dist = float(np.linalg.norm(xy_delta))
-        if xy_dist > 0.20:
-            hops = int(np.ceil(xy_dist / 0.20))
-            for i in range(1, hops):
-                frac = i / hops
-                wp = [
-                    float(cur_eef[0] + frac * xy_delta[0]),
-                    float(cur_eef[1] + frac * xy_delta[1]),
-                    carry_z,
-                ]
-                primitives.move_to(
-                    xyz=wp, gripper=1.0, tol=0.025, step_clip=0.030, max_steps=35
-                )
-                if env.terminated or env.truncated:
-                    break
-            if env.terminated or env.truncated:
-                break
+        if carry_hops(primitives, cur_eef, above[:2], carry_z, 1.0, None):
+            break
         above_high = [float(above[0]), float(above[1]), carry_z]
         above_res = move_pose_clear(
             primitives,

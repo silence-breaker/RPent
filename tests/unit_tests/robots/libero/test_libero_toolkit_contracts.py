@@ -1416,7 +1416,8 @@ def test_transfer_horizontal_entry_when_overhead_ceiling_present(tmp_path):
     )
     # Place oblique-view overhead shelf >= 20 points above receiver (0.278, 0.278, 0.225)
     shelf = (rows >= 40) & (rows < 48) & (cols >= 64) & (cols < 72)
-    world[shelf] = [0.278, 0.278, 0.35]
+    sx, sy = np.meshgrid(np.linspace(0.258, 0.298, 8), np.linspace(0.258, 0.298, 8))
+    world[shelf] = np.stack((sx, sy, np.full_like(sx, 0.35)), axis=-1).reshape(-1, 3)
     with state.record_step(
         state={"object_names": ["container_1"]}, extras={"episode_id": "ep-ceil"}
     ):

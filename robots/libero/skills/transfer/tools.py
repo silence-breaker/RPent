@@ -30,6 +30,7 @@ from pydantic import Field
 
 from components.tools.rgbd.observation import RGBDFrameRef
 from robots.libero import tools as libero_tools
+from robots.libero.skills.common import PANDA_SPEC, overhead_obstacle_cells
 from robots.libero.skills.registry import SkillBinding, SkillContext
 from robots.libero.skills.transfer.prompts import (
     PIXEL_TRANSFER_INPUT,
@@ -205,7 +206,7 @@ class TransferSkill:
 
     def _overhead_ceiling(
         self, observation: RGBDFrameRef, place: list[float]
-    ) -> np.ndarray | None:
+    ) -> tuple[np.ndarray, float] | None:
         suffix = "_high" if observation.resolution == "high" else ""
         try:
             world = self.state.load(
@@ -213,12 +214,10 @@ class TransferSkill:
             )
         except (FileNotFoundError, KeyError):
             return None
-        pts = world.reshape(-1, 3)
-        valid = np.isfinite(pts).all(axis=1) & (np.abs(pts).sum(axis=1) > 0)
-        pts = pts[valid]
-        rel_xy = np.linalg.norm(pts[:, :2] - np.asarray(place[:2]), axis=1) < 0.06
-        above = (pts[:, 2] > place[2] + 0.05) & (pts[:, 2] < place[2] + 0.25)
-        if int(np.count_nonzero(rel_xy & above)) < 20:
+        z_low = place[2] + PANDA_SPEC.finger_length_m
+        z_high = z_low + PANDA_SPEC.carry_lift_m + 0.12
+        radius = PANDA_SPEC.palm_half_width_m
+        if overhead_obstacle_cells(world, place[:2], z_low, z_high, radius) < 4:
             return None
         entry_dir = np.array([1.0, 0.0], dtype=float)
         try:
@@ -232,7 +231,18 @@ class TransferSkill:
                 entry_dir = delta / norm
         except Exception:
             pass
-        return entry_dir
+        # Probe outward along entry_dir to clear the actual overhang depth.
+        standoff = round(1.5 * radius, 3)
+        start = round(1.5 * radius, 3)
+        for dist in np.arange(start, 0.251, 0.02):
+            probe_xy = [
+                place[0] + float(dist * entry_dir[0]),
+                place[1] + float(dist * entry_dir[1]),
+            ]
+            standoff = float(dist) + 0.02
+            if overhead_obstacle_cells(world, probe_xy, z_low, z_high, radius) < 4:
+                break
+        return entry_dir, standoff
 
     def _horizontal_entry_place(
         self,
@@ -243,6 +253,7 @@ class TransferSkill:
         clearance_z: float,
         target_yaw: float | None,
         entry_dir: np.ndarray,
+        standoff_m: float = 0.14,
     ) -> ToolResult:
         env = self._primitives.env
         moves: list[dict[str, Any]] = []
@@ -325,8 +336,8 @@ class TransferSkill:
             return stop
 
         entry_xy = [
-            place[0] + 0.14 * float(entry_dir[0]),
-            place[1] + 0.14 * float(entry_dir[1]),
+            place[0] + standoff_m * float(entry_dir[0]),
+            place[1] + standoff_m * float(entry_dir[1]),
         ]
         delta_xy = np.subtract(entry_xy, above_pick[:2])
         hops = max(1, int(np.ceil(float(np.linalg.norm(delta_xy)) / 0.20)))
@@ -391,10 +402,18 @@ class TransferSkill:
             clearance_z = max(pick[2], place[2]) + 0.08
         self._check_cancelled()
         if "container_opening" in poses and observation is not None:
-            entry_dir = self._overhead_ceiling(observation, place)
-            if entry_dir is not None:
+            ceiling = self._overhead_ceiling(observation, place)
+            if ceiling is not None:
+                entry_dir, standoff_m = ceiling
                 return self._horizontal_entry_place(
-                    step, poses, pick, place, clearance_z, target_yaw, entry_dir
+                    step,
+                    poses,
+                    pick,
+                    place,
+                    clearance_z,
+                    target_yaw,
+                    entry_dir,
+                    standoff_m=standoff_m,
                 )
         transfer = self._primitives.pick_place(
             step=step,

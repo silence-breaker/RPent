@@ -24,8 +24,12 @@ from scipy.spatial.transform import Rotation
 from components.models.sam3.client import Sam3Result
 from components.tools.rgbd.observation import RGBDFrameRef
 from robots.libero.skills.common import (
+    PANDA_SPEC,
+    carry_hops,
     choose_clear_yaw,
+    corridor_obstacle_cells,
     corridor_palm_overlap,
+    overhead_obstacle_cells,
     segment_body,
 )
 from rpent.session import EnvState
@@ -88,3 +92,53 @@ def test_corridor_palm_overlap_respects_per_waypoint_floor():
         corridor_palm_overlap(world, [[0.0, 0.0, 0.91]], 0.0, z_floor=0.92, z_ceil=1.40)
         > 0
     )
+
+
+def test_corridor_obstacle_cells_and_overhead_cells_are_resolution_invariant():
+    def make_world(n: int) -> np.ndarray:
+        rows, cols = np.mgrid[-n // 2 : n // 2, -n // 2 : n // 2] * (0.48 / n)
+        world = np.stack((cols, rows, np.full_like(rows, 0.80)), axis=-1)
+        obstacle = (np.abs(cols) < 0.025) & (rows > 0.055) & (rows < 0.110)
+        world[obstacle, 2] = 0.96
+        return world
+
+    med_res = make_world(256)
+    high_res = make_world(512)
+    waypoints = [[0.0, 0.0, 0.90]]
+    cells_med = corridor_obstacle_cells(med_res, waypoints, 0.0, z_floor=0.83)
+    cells_high = corridor_obstacle_cells(high_res, waypoints, 0.0, z_floor=0.83)
+    assert cells_med > 0 and cells_high > 0
+    assert abs(cells_med - cells_high) <= 4
+
+    assert overhead_obstacle_cells(high_res, [0.0, 0.08], 0.85, 1.05, 0.05) >= 4
+    assert overhead_obstacle_cells(high_res, [0.18, 0.08], 0.85, 1.05, 0.05) == 0
+
+
+def test_carry_hops_lifts_and_splits_long_xy_moves():
+    calls = []
+
+    class FakeEnv:
+        terminated = False
+        truncated = False
+
+    class FakePrimitives:
+        env = FakeEnv()
+
+        def move_to(self, **kwargs):
+            calls.append(kwargs["xyz"])
+            return SimpleNamespace(data={"final_eef_pos": kwargs["xyz"]})
+
+    moves = []
+    ended = carry_hops(
+        FakePrimitives(),
+        [0.0, 0.0, 0.80],
+        [0.45, 0.0],
+        0.95,
+        -1.0,
+        moves,
+        hop_m=PANDA_SPEC.carry_hop_m,
+    )
+    assert ended is False
+    assert calls[0] == [0.0, 0.0, 0.95]
+    assert len(calls) == 3  # 1 lift + 2 intermediate hops for 0.45m (< 0.20m each)
+    assert [m["stage"] for m in moves] == ["lift", "carry", "carry"]
