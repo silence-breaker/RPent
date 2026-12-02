@@ -47,7 +47,8 @@ carry with gripper=1 on every move, including `move_pose`. The sum of the
 absolute finger positions is about 0.08 open, 0 closed on air and 0.01–0.05
 when holding.
 
-Use waypoints for x/y travel over 0.30 m and approach and retreat vertically.
+Use waypoints for x/y travel over 0.30 m. Approach and retreat vertically
+when the entire gripper and wrist have clearance along the path.
 Use `step_clip` of 0.025 empty, 0.015 for cans and 0.012 for tall bottles or
 fine approaches. Change the approach or use `move_pose` when `move_to` stalls
 near a cabinet or shelf. Recover in place from fresh observations.

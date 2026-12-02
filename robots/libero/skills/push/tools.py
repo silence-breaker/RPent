@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Compose LIBERO primitives for a push from a calibrated surface point."""
+"""Locate a push contact and guide the planner's primitive calls."""
 
 from __future__ import annotations
 
@@ -24,16 +24,16 @@ from typing import Annotated
 import numpy as np
 from PIL import Image
 from pydantic import Field
-from scipy.spatial.transform import Rotation
 
 from components.tools.rgbd.observation import RGBDFrameRef
 from robots.libero.skills.registry import SkillBinding, SkillContext
-from robots.libero.tools import back_project, recorded_rgbd_frame, top_down_palm_blocked
+from robots.libero.tools import back_project, recorded_rgbd_frame
 from rpent.tools import ToolResult, tool
 from rpent.utils.rpc import RpcError
 
 PUSH_CAPABILITY = (
-    "Push a visible contact surface along a horizontal line with an empty gripper."
+    "For sliding an object or closing a panel, measure a visible push contact "
+    "and use the motion primitives."
 )
 PIXEL_CONTACT = "Pass contact_point=[row, col] on the side or edge to push."
 SEMANTIC_CONTACT = "Describe the side or edge to push with contact."
@@ -45,54 +45,45 @@ def _localization_error(error: str) -> ToolResult:
     )
 
 
-def _descent_yaw(
-    world: np.ndarray, approach: np.ndarray, above_z: float, heading: float
-) -> float:
-    stride = max(1, min(world.shape[:2]) // 512)
-    nearby = world[::stride, ::stride].reshape(-1, 3) - approach
-    raised = (
-        (np.abs(nearby[:, :2]).max(axis=1) < 0.125)
-        & (nearby[:, 2] > 0.030)
-        & (nearby[:, 2] < above_z - approach[2] + 0.15)
-    )
-    obstacles = nearby[raised, :2]
-    for offset in (0, -30, 30, -60, 60, 90):
-        yaw = heading + np.deg2rad(offset)
-        if not top_down_palm_blocked(obstacles, yaw):
-            return float(yaw)
-    return heading
-
-
-@tool(exclude=("context",))
+@tool(readonly=True, exclude=("context",))
 def push(
     observation: RGBDFrameRef,
     contact_point: Annotated[list[int], Field(min_length=2, max_length=2)]
     | None = None,
     *,
-    direction_xy: Annotated[list[float], Field(min_length=2, max_length=2)],
     contact: Annotated[str, Field(min_length=1, max_length=256, pattern=r"\S")]
     | None = None,
-    travel_m: Annotated[float, Field(ge=0.015, le=0.22)] = 0.18,
-    approach_m: Annotated[float, Field(ge=0.035, le=0.12)] = 0.085,
     context: SkillContext,
 ) -> ToolResult:
-    """Push a visible surface with an empty gripper and a clear approach.
+    """Measure a visible contact for a push without moving the robot.
 
-    Choose a contact point on the side facing away from the destination.
-    For a sliding panel, push inward along its slide axis. For a tabletop
-    object, choose an exposed edge and a clear path to the target region.
-    For a crowded approach, use a shorter approach_m if the descent is clear.
-    Use the returned observation to check displacement and native termination.
-    The recovery payload describes the attempted waypoint and gripper command.
+    In the first cell, use the overview to identify the moving body and the
+    destination or slide axis. Use segment with a short object name if the
+    reference is ambiguous. For "in front of" a fixture, locate the free
+    support surface outside its front edge, using visible features to infer
+    the fixture's front. For a panel, infer its closing direction from the
+    opening and the fixed frame. Batch points for the moving body, destination,
+    and nearby obstacles with probe_depth. Use measured geometry to set the
+    direction and displacement.
+
+    Choose a visible edge facing away from the destination and an approach
+    with room for the entire gripper and wrist. If that edge is crowded, choose
+    a reachable edge and first move the body into free space before redirecting
+    it. Close an empty gripper with set_gripper and use move_to or move_pose.
+    Descend in free space beside an obstruction, then enter laterally at the
+    measured contact height. For a thin object, align the pushing finger with
+    its side or rim and leave clearance above the support surface.
+
+    Combine the measurements and clear approach in the same cell. Stop on a
+    pose stall and change the approach or wrist pose. After contact, compare
+    the body's position in the latest RGB-D frame with the earlier one before
+    extending the push. Check the episode's native termination flag.
 
     Args:
         observation: Current calibrated frame from the overview or last action.
         contact_point: Visible [row, col] on the side or edge to push.
-        direction_xy: Push direction in world XY coordinates. It is normalized.
         contact: Describe the contact surface when Molmo is connected. Pass
             contact_point alone to retry with a confirmed pixel.
-        travel_m: Maximum push travel in metres.
-        approach_m: Distance behind the surface at the descent waypoint, in metres.
     """
     state, primitives = context.state, context.primitives
     env = primitives.env
@@ -111,11 +102,6 @@ def push(
         return _localization_error(
             "Use a current calibrated frame in an active episode"
         )
-    direction = np.array([*direction_xy, 0.0], dtype=float)
-    norm = float(np.linalg.norm(direction))
-    if not np.isfinite(norm) or norm < 1e-6:
-        return _localization_error("Provide a finite nonzero XY direction")
-    direction /= norm
     if context.grounder is not None and contact is not None:
         suffix = "_high" if observation.resolution == "high" else ""
         image = state.load_bytes(
@@ -145,7 +131,6 @@ def push(
             if context.grounder is None
             else "Provide contact or contact_point=[row, col]"
         )
-    arrays: dict[str, np.ndarray] = {}
     depth = back_project(
         step=observation.step,
         camera=observation.camera,
@@ -153,99 +138,17 @@ def push(
         row=contact_point[0],
         col=contact_point[1],
         state=state,
-        arrays=arrays,
     )
     if depth.is_error:
         return _localization_error(depth.data["error"])
-    point = depth.data["world_xyz"]
-
-    raw = env.raw_obs()
-    current = np.asarray(raw["robot0_eef_pos"], dtype=float)
-    approach = np.asarray(point) - approach_m * direction
-    above = approach.copy()
-    above[2] = max(current[2], approach[2] + 0.14)
-    contact_pose = np.asarray(point) - 0.025 * direction
-    target = contact_pose + travel_m * direction
-    rotation = Rotation.from_quat(raw["robot0_eef_quat"]).as_matrix()
-    heading = float(np.arctan2(rotation[1, 0], rotation[0, 0]))
-    yaw = _descent_yaw(
-        arrays[depth.data["source_artifact"]], approach, above[2], heading
-    )
-    needs_orientation = rotation[2, 2] >= -0.98 or yaw != heading
-    moves = []
-    phase = "close_gripper"
-    waypoint = current
-
-    def outcome(error: str | None = None) -> ToolResult:
-        data = {
-            "phase": phase,
-            "moves": moves,
-            "contact_xyz": point,
+    return ToolResult(
+        data={
+            "observation": observation.model_dump(),
+            "contact_xyz": depth.data["world_xyz"],
             "contact_point": contact_point,
-            "push_direction": direction.tolist(),
-            "terminated": env.terminated,
-            "truncated": env.truncated,
-        }
-        if not (env.terminated or env.truncated):
-            data.update(
-                status="needs_continuation",
-                recovery={"target_xyz": waypoint.tolist(), "gripper_command": 1},
-            )
-            if error is not None:
-                data["error"] = error
-        return ToolResult(data=data)
-
-    primitives.set_gripper(gripper=1.0, steps=14)
-    if env.terminated or env.truncated:
-        return outcome()
-    aperture = float(np.abs(env.raw_obs()["robot0_gripper_qpos"]).sum())
-    if aperture > 0.008:
-        return outcome("Check the gripper is empty before pushing")
-
-    ready = current.copy()
-    ready[2] = above[2]
-    segments = max(1, int(np.ceil(np.linalg.norm(above[:2] - current[:2]) / 0.20)))
-    route = [
-        ("clearance", ready, 0.012, 0.025, 100),
-        *(
-            ("approach", ready + t * (above - ready), 0.012, 0.025, 100)
-            for t in np.linspace(1 / segments, 1, segments)
-        ),
-        ("descend", approach, 0.012, 0.014, 100),
-        ("contact", contact_pose, 0.010, 0.010, 85),
-        ("push", target, 0.012, 0.012, 120),
-    ]
-    for phase, waypoint, tolerance, clip, steps in route:
-        if phase == "descend" and needs_orientation:
-            phase, waypoint = "orient", above
-            oriented = primitives.move_pose(
-                xyz=above.tolist(),
-                target_quat=Rotation.from_euler("xz", [np.pi, yaw]).as_quat().tolist(),
-                gripper=1.0,
-            )
-            moves.append({"stage": "orient", **oriented.data})
-            if env.terminated or env.truncated:
-                return outcome()
-            if (
-                oriented.is_error
-                or oriented.data["final_dist_m"] > 0.012
-                or oriented.data["final_rotation_error_rad"] > 0.05
-            ):
-                return outcome("Top-down approach pose did not converge")
-            phase, waypoint = "descend", approach
-        motion = primitives.move_to(
-            xyz=waypoint.tolist(),
-            gripper=1.0,
-            tol=tolerance,
-            step_clip=clip,
-            max_steps=steps,
-        )
-        moves.append({"stage": phase, **motion.data})
-        if env.terminated or env.truncated:
-            return outcome()
-        if motion.is_error or motion.data["final_dist_m"] > tolerance:
-            return outcome(f"Motion did not converge during {phase}")
-    return outcome()
+        },
+        capture_observation=False,
+    )
 
 
 def bind_push(context: SkillContext) -> SkillBinding:

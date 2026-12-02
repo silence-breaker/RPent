@@ -691,6 +691,7 @@ def test_toolkit_modes_construct_with_fake_primitives(
     assert _tool_names(evaluation) == EVALUATION_TOOLS
     assert _tool_names(exploration) == EVALUATION_TOOLS | {"reset"}
     assert _readonly_names(evaluation) == COMMON_TOOLS | {
+        "push",
         "view_env_state",
         "view_camera_meta",
         "back_project",
@@ -849,28 +850,13 @@ def test_pick_place_reports_the_open_gripper_and_targets_after_a_stall():
 
 
 @pytest.mark.parametrize("semantic", [False, True])
-def test_push_stops_at_a_blocked_approach_and_rejects_stale_frames(tmp_path, semantic):
-    pose = {"states": [0.0, 0.0, 0.34, 0.0, 0.0, 0.0, 0.0, 0.0]}
-    actions = []
-
-    def step(action):
-        actions.append(action.copy())
-        return pose, 0.0, False, False, {}
-
-    env = SimpleNamespace(
-        terminated=False,
-        truncated=False,
-        step=step,
-        raw_obs=lambda: {
-            "robot0_eef_pos": pose["states"][:3],
-            "robot0_eef_quat": [1.0, 0.0, 0.0, 0.0],
-            "robot0_gripper_qpos": pose["states"][-2:],
-        },
-    )
+def test_push_measures_contact_without_moving_and_rejects_stale_frames(
+    tmp_path, semantic
+):
+    env = SimpleNamespace(terminated=False, truncated=False)
     primitives = toolkit.libero_tools.LiberoPrimitives(
         env=env, model=None, sam3_client=None, check_cancelled=lambda: None
     )
-    primitives.set_obs(pose)
     state = EnvState(tmp_path)
     with state.record_step(state={}, extras={"episode_id": "push"}):
         state.save("agentview.png", np.zeros((4, 4, 3), dtype=np.uint8))
@@ -884,12 +870,11 @@ def test_push_stops_at_a_blocked_approach_and_rejects_stale_frames(tmp_path, sem
         return MolmoResult(found=True, point_xy=(2, 1), image_size=(4, 4))
 
     grounder = SimpleNamespace(ground=ground) if semantic else None
-    robot.add_tool(
-        bind_push(
-            SkillContext(state, primitives, None, grounder, robot.raise_if_cancelled)
-        ).tool
+    binding = bind_push(
+        SkillContext(state, primitives, None, grounder, robot.raise_if_cancelled)
     )
-    robot.get_env_state = lambda *, command, result, elapsed_s: ToolResult(data=result)
+    assert binding.tool.readonly
+    robot.add_tool(binding.tool)
     args = {
         "observation": {
             "episode": "push",
@@ -898,7 +883,6 @@ def test_push_stops_at_a_blocked_approach_and_rejects_stale_frames(tmp_path, sem
             "resolution": "low",
         },
         "contact_point": [2, 2],
-        "direction_xy": [0.0, 2.0],
     }
     if semantic:
         args["contact"] = "side of the visible panel"
@@ -907,15 +891,14 @@ def test_push_stops_at_a_blocked_approach_and_rejects_stale_frames(tmp_path, sem
         "push", {**args, "observation": {**args["observation"], "step": 1}}
     )
     assert stale.is_error
-    assert not actions
-    stalled = robot.execute_tool("push", args).data
-    assert stalled["phase"] == "approach"
-    assert stalled["status"] == "needs_continuation"
-    assert stalled["contact_point"] == ([1, 2] if semantic else [2, 2])
-    assert stalled["push_direction"] == [0.0, 1.0, 0.0]
-    assert stalled["recovery"]["target_xyz"] == pytest.approx([0.1, 0.0575, 0.34])
-    assert [move["stage"] for move in stalled["moves"]] == ["clearance", "approach"]
-    assert all(action[6] == 1 for action in actions)
+    located = robot.execute_tool("push", args)
+    assert not located.is_error
+    assert located.data == {
+        "observation": args["observation"],
+        "contact_point": [1, 2] if semantic else [2, 2],
+        "contact_xyz": [0.2, 0.2, 0.2],
+    }
+    assert state.latest_step == 0
 
 
 @pytest.mark.parametrize(
