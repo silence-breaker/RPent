@@ -56,6 +56,8 @@ class RobotSpec:
     ori_tol_rad: float = 0.10
     step_clip_fine_m: float = 0.012
     step_clip_fast_m: float = 0.025
+    wrist_clearance_height_m: float = 0.20
+    max_linear_reach_m: float = 0.30
 
 
 PANDA_SPEC = RobotSpec()

@@ -1637,3 +1637,33 @@ def test_parallel_segments_preserve_artifacts_without_capturing_state(
     result = robot_toolkit.execute_tool("segment", {"prompt": "next"})
     assert result.data["segment_artifact"] == f"segment_{calls + 1:02d}.json"
     assert state.load(result.data["segment_artifact"], step=0)["prompt"] == "next"
+
+
+def test_push_forward_obstacles_scales_with_body_width():
+    from robots.libero.skills.push.tools import _forward_obstacles
+
+    scene = np.array([[0.12, 0.05, 0.90]], dtype=float)
+    narrow = _forward_obstacles(
+        scene,
+        np.array([0.0, 0.0]),
+        np.array([1.0, 0.0]),
+        np.array([0.30, 0.0]),
+        0.03,
+        0.03,
+        0.20,
+        0.82,
+        1.20,
+    )
+    wide = _forward_obstacles(
+        scene,
+        np.array([0.0, 0.0]),
+        np.array([1.0, 0.0]),
+        np.array([0.30, 0.0]),
+        0.03,
+        0.08,
+        0.20,
+        0.82,
+        1.20,
+    )
+    assert narrow == 0
+    assert wide == 1

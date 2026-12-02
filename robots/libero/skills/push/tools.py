@@ -120,10 +120,14 @@ def _forward_obstacles(
     scene_pts: np.ndarray,
     body_xy: np.ndarray,
     dir_xy: np.ndarray,
+    goal_xy: np.ndarray,
+    body_front_m: float,
+    body_half_perp_m: float,
+    lookahead_m: float,
     z_floor: float,
     z_ceil: float,
 ) -> int:
-    if not scene_pts.size:
+    if not scene_pts.size or lookahead_m <= 0.01:
         return 0
     raised = scene_pts[(scene_pts[:, 2] > z_floor) & (scene_pts[:, 2] < z_ceil), :2]
     if not raised.size:
@@ -131,7 +135,13 @@ def _forward_obstacles(
     rel = raised - body_xy
     along = rel @ dir_xy
     perp = np.abs(rel[:, 0] * (-dir_xy[1]) + rel[:, 1] * dir_xy[0])
-    blocked = (along > 0.04) & (along < 0.14) & (perp < 0.038)
+    before_goal = ((raised - goal_xy) @ dir_xy) < -0.02
+    blocked = (
+        (along > body_front_m)
+        & (along < body_front_m + lookahead_m)
+        & (perp < body_half_perp_m)
+        & before_goal
+    )
     if not blocked.any():
         return 0
     return int(
@@ -172,19 +182,39 @@ def _plan_stroke(
     )
     scene_pts = sub[valid]
 
+    lookahead = float(min(dist, PANDA_SPEC.carry_hop_m))
+
     def evaluate(angles: tuple[int, ...], is_escape: bool):
         best = None
-        standoffs = (0.012, 0.0)
+        standoffs = (PANDA_SPEC.finger_engage_m, 0.0)
         for deg in angles:
             dir_xy = _rotate_2d(u, deg)
-            rear_proj = float(
-                np.percentile((samples[:, :2] - body_xyz[:2]) @ dir_xy, 20)
+            perp_vec = np.array([-dir_xy[1], dir_xy[0]])
+            rel_s = samples[:, :2] - body_xyz[:2]
+            along_s = rel_s @ dir_xy
+            perp_s = rel_s @ perp_vec
+            rear_proj = float(np.percentile(along_s, 20))
+            front_proj = float(max(0.02, np.percentile(along_s, 90)))
+            half_perp = float(
+                np.clip(
+                    0.5 * (np.percentile(perp_s, 95) - np.percentile(perp_s, 5)),
+                    0.025,
+                    0.12,
+                )
             )
             edge_xy = body_xyz[:2] + rear_proj * dir_xy
             closest = int(np.square(samples[:, :2] - edge_xy).sum(axis=1).argmin())
             c_xy = samples[closest, :2]
             fwd_obs = _forward_obstacles(
-                scene_pts, body_xyz[:2], dir_xy, fwd_floor, z_ceil
+                scene_pts,
+                body_xyz[:2],
+                dir_xy,
+                goal_xyz[:2],
+                front_proj,
+                half_perp,
+                lookahead,
+                fwd_floor,
+                z_ceil,
             )
             for standoff in standoffs:
                 contact = np.array([c_xy[0], c_xy[1], push_z])
@@ -286,7 +316,7 @@ def _refresh_body(
     if sam3 is None:
         return None
     pts = []
-    for xyz in (predicted_xyz, 0.5 * (prev_xyz + predicted_xyz), prev_xyz):
+    for xyz in (0.5 * (prev_xyz + predicted_xyz), predicted_xyz, prev_xyz):
         px = _project_pixel(xyz, cal, (size, size))
         if px is not None and px not in pts:
             pts.append(px)
@@ -302,9 +332,11 @@ def _refresh_body(
     def _valid_object(res: dict[str, Any]) -> bool:
         area = int(res["mask"].sum())
         rim_z = float(res["rim_z"])
+        jump_xy = float(np.linalg.norm(res["body_xyz"][:2] - prev_xyz[:2]))
         return (
             0.2 * init_area <= area <= 2.8 * init_area
-            and init_table_z + 0.008 <= rim_z <= init_rim_z + 0.045
+            and init_table_z + 0.008 <= rim_z <= init_rim_z + 0.025
+            and jump_xy <= PANDA_SPEC.carry_hop_m + 0.04
         )
 
     for pt in candidates:
@@ -508,7 +540,17 @@ def push(
             break
 
         phase = "push"
-        push_dist = 0.095 if is_escape else min(dist + 0.030, 0.180)
+        body_radial = float(
+            np.percentile(
+                np.linalg.norm(body_info["samples"][:, :2] - body_xyz[:2], axis=1), 90
+            )
+        )
+        escape_dist = float(np.clip(2.0 * body_radial, 0.06, PANDA_SPEC.carry_hop_m))
+        push_dist = (
+            escape_dist
+            if is_escape
+            else min(dist + PANDA_SPEC.pos_tol_coarse_m, PANDA_SPEC.carry_hop_m)
+        )
         push_end = contact + np.array(
             [dir_xy[0] * push_dist, dir_xy[1] * push_dist, 0.0]
         )
@@ -525,7 +567,10 @@ def push(
             cur_eef = np.asarray(push_res["final_eef_pos"], dtype=float)
             predicted = body_xyz.copy()
             predicted[:2] += cur_eef[:2] - pre[:2]
-            retreat_z = max(cur_eef[2] + 0.14, initial_table_z + 0.23)
+            retreat_z = max(
+                cur_eef[2] + 0.14,
+                initial_table_z + PANDA_SPEC.wrist_clearance_height_m + 0.03,
+            )
             rx = float(cur_eef[0] - 0.10 * dir_xy[0])
             ry = float(cur_eef[1] - 0.10 * dir_xy[1])
             primitives.move_to(

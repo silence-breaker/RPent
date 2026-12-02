@@ -24,7 +24,7 @@ from pydantic import Field
 from scipy.spatial.transform import Rotation
 
 from components.tools.rgbd.observation import RGBDFrameRef
-from robots.libero.skills.common import move_pose_clear
+from robots.libero.skills.common import PANDA_SPEC, carry_hops, move_pose_clear
 from robots.libero.skills.linear_pull.prompts import (
     CLOSE_PANEL_CAPABILITY,
     LINEAR_CLOSE,
@@ -294,7 +294,7 @@ class LinearPullSkill:
         | None = None,
         face_point: Annotated[list[int], Field(min_length=2, max_length=2)]
         | None = None,
-        travel_m: Annotated[float, Field(ge=0.035, le=0.22)] = 0.18,
+        travel_m: Annotated[float, Field(ge=0.035, le=0.35)] | None = None,
     ) -> ToolResult:
         """Grasp a visible horizontal handle on a sliding front and pull outward.
 
@@ -305,7 +305,7 @@ class LinearPullSkill:
             handle_point: Confirmed [row, col] on the handle. Required without
                 Molmo. For a pixel-based retry, supply the point alone.
             face_point: Optional [row, col] on the same front if plane fitting is ambiguous.
-            travel_m: Upper bound on the pull distance in metres.
+            travel_m: Optional pull distance upper bound in metres (omit for closed-loop stop).
         """
         world = self._current_world(observation)
         if isinstance(world, ToolResult):
@@ -373,7 +373,7 @@ class LinearPullSkill:
         world: np.ndarray,
         handle_point: list[int],
         face_point: list[int] | None,
-        travel_m: float,
+        travel_m: float | None,
     ) -> ToolResult:
         refined_point = None
         try:
@@ -396,7 +396,7 @@ class LinearPullSkill:
     def _pull(
         self,
         geometry: PullGeometry,
-        travel_m: float,
+        travel_m: float | None,
         low_grasp: tuple[np.ndarray, Rotation] | None,
         front_bands: dict[float, float],
     ) -> ToolResult:
@@ -414,10 +414,17 @@ class LinearPullSkill:
         rotation = min(
             poses, key=lambda pose: (pose * current_rotation.inv()).magnitude()
         )
-        grasp = geometry.handle - min(0.018, geometry.protrusion * 0.55) * axis
-        pregrasp = geometry.handle + 0.065 * axis
-        ready = geometry.handle + 0.105 * axis + 0.12 * up
-        lowered = ready - 0.12 * up
+        grasp = (
+            geometry.handle
+            - min(PANDA_SPEC.finger_engage_m + 0.006, geometry.protrusion * 0.55) * axis
+        )
+        pregrasp = geometry.handle + PANDA_SPEC.palm_half_width_m * axis
+        ready = (
+            geometry.handle
+            + (PANDA_SPEC.palm_half_width_m + 0.04) * axis
+            + (PANDA_SPEC.carry_lift_m + 0.04) * up
+        )
+        lowered = ready - (PANDA_SPEC.carry_lift_m + 0.04) * up
         if low_grasp is not None:
             grasp, rotation = low_grasp
             ready = grasp + 0.10 * axis + 0.12 * up
@@ -579,14 +586,24 @@ class LinearPullSkill:
 
         phase = "pull"
         stage = "translate"
-        stops = (0.045, travel_m) if travel_m > 0.06 else (travel_m,)
-        for travel in stops:
+        if travel_m is None:
+            stops: tuple[float, ...] = (
+                0.045,
+                0.105,
+                0.165,
+                0.225,
+                0.285,
+                PANDA_SPEC.max_linear_reach_m,
+            )
+        else:
+            stops = (0.045, travel_m) if travel_m > 0.06 else (travel_m,)
+        for step_idx, travel in enumerate(stops):
             target = grasp + travel * axis
             move = primitives.move_to(
                 xyz=target.tolist(),
                 gripper=1,
-                tol=0.010,
-                step_clip=0.012,
+                tol=PANDA_SPEC.pos_tol_fine_m + 0.002,
+                step_clip=PANDA_SPEC.step_clip_fine_m,
                 max_steps=90,
             ).data
             moves.append({"stage": stage, **move})
@@ -594,23 +611,39 @@ class LinearPullSkill:
                 return outcome()
             aperture = float(np.abs(env.raw_obs()["robot0_gripper_qpos"]).sum())
             if move["final_dist_m"] > 0.012 or aperture < 0.006:
+                if (
+                    travel_m is None
+                    and step_idx > 0
+                    and travel_confirmed >= 0.035
+                    and aperture >= 0.006
+                ):
+                    break
                 return outcome(
                     "Pull stalled or the fingers lost the handle", aperture_m=aperture
                 )
             achieved = float(
                 (np.asarray(move["final_eef_pos"]) - grasp_obs["robot0_eef_pos"]) @ axis
             )
-            displacement = self._front_displacement(geometry, achieved, front_bands)
-            if displacement is None:
+            measured_disp = self._front_displacement(geometry, achieved, front_bands)
+            if measured_disp is None:
+                if travel_m is None and step_idx > 0 and travel_confirmed >= 0.035:
+                    break
                 return outcome(
                     "Depth does not confirm that the front moved with the grip",
                     travel_m=float(travel),
                 )
-            travel_confirmed = displacement
+            if (
+                travel_m is None
+                and step_idx > 0
+                and measured_disp - travel_confirmed < 0.010
+            ):
+                travel_confirmed = measured_disp
+                break
+            travel_confirmed = measured_disp
         phase = "release"
         stage = "open"
         primitives.release(max_steps=15)
-        return outcome(travel_m=travel_m, observed_travel_m=displacement)
+        return outcome(travel_m=travel_m, observed_travel_m=travel_confirmed)
 
     def _front_displacement(
         self, geometry: PullGeometry, achieved_m: float, front_bands: dict[float, float]
@@ -671,7 +704,7 @@ class LinearPullSkill:
         | None = None,
         face_point: Annotated[list[int], Field(min_length=2, max_length=2)]
         | None = None,
-        travel_m: Annotated[float, Field(ge=0.04, le=0.25)] = 0.20,
+        travel_m: Annotated[float, Field(ge=0.04, le=0.35)] | None = None,
     ) -> ToolResult:
         """Close a visible sliding panel or drawer by pushing its front face inward.
 
@@ -680,7 +713,7 @@ class LinearPullSkill:
             panel: Describe the sliding front when using Molmo.
             panel_point: Confirmed [row, col] on the sliding front or handle.
             face_point: Optional [row, col] on the flat front face if ambiguous.
-            travel_m: Upper bound on inward push distance in metres.
+            travel_m: Optional inward push upper bound in metres (omit for closed-loop stop).
         """
         world = self._current_world(observation)
         if isinstance(world, ToolResult):
@@ -790,8 +823,12 @@ class LinearPullSkill:
 
         anchor = geometry.surface.copy()
         anchor[2] = float(geometry.handle[2])
-        ready = anchor + 0.085 * axis + 0.08 * up
-        pre_contact = anchor + 0.045 * axis
+        ready = (
+            anchor
+            + (PANDA_SPEC.palm_half_width_m + 0.02) * axis
+            + PANDA_SPEC.carry_lift_m * up
+        )
+        pre_contact = anchor + PANDA_SPEC.finger_length_m * axis
         front_bands = _front_band_shifts(world, geometry, 0.0)
 
         moves = []
@@ -806,33 +843,16 @@ class LinearPullSkill:
                 }
             )
         carry_z = max(float(eef_pos[2]), float(ready[2]))
-        xy_delta = ready[:2] - eef_pos[:2]
-        if float(np.linalg.norm(xy_delta)) > 0.20:
-            hops = max(1, int(np.ceil(float(np.linalg.norm(xy_delta)) / 0.20)))
-            for frac in np.linspace(1.0 / hops, 1.0, hops):
-                self._primitives.move_to(
-                    xyz=[
-                        float(eef_pos[0] + frac * xy_delta[0]),
-                        float(eef_pos[1] + frac * xy_delta[1]),
-                        carry_z,
-                    ],
-                    gripper=1.0,
-                    tol=0.018,
-                    step_clip=0.025,
-                    max_steps=60,
-                )
-                if env.terminated or env.truncated:
-                    break
-            if env.terminated or env.truncated:
-                return ToolResult(
-                    data={
-                        "status": "succeeded" if env.terminated else "truncated",
-                        "phase": "approach",
-                        "moves": moves,
-                        "terminated": env.terminated,
-                        "truncated": env.truncated,
-                    }
-                )
+        if carry_hops(self._primitives, eef_pos, ready[:2], carry_z, 1.0, None):
+            return ToolResult(
+                data={
+                    "status": "succeeded" if env.terminated else "truncated",
+                    "phase": "approach",
+                    "moves": moves,
+                    "terminated": env.terminated,
+                    "truncated": env.truncated,
+                }
+            )
         move = move_pose_clear(
             self._primitives,
             ready,
@@ -884,13 +904,24 @@ class LinearPullSkill:
             )
 
         observed_inward = 0.0
-        for travel in (0.06, travel_m):
+        prev_inward = 0.0
+        if travel_m is None:
+            close_steps: tuple[float, ...] = (
+                0.06,
+                0.12,
+                0.18,
+                0.24,
+                PANDA_SPEC.max_linear_reach_m,
+            )
+        else:
+            close_steps = (0.06, travel_m) if travel_m > 0.06 else (travel_m,)
+        for step_idx, travel in enumerate(close_steps):
             target = anchor - travel * axis
             move = self._primitives.move_to(
                 xyz=target.tolist(),
                 gripper=1.0,
-                tol=0.010,
-                step_clip=0.012,
+                tol=PANDA_SPEC.pos_tol_fine_m + 0.002,
+                step_clip=PANDA_SPEC.step_clip_fine_m,
                 max_steps=90,
             ).data
             moves.append({"stage": "push", **move})
@@ -899,6 +930,7 @@ class LinearPullSkill:
             expected_pos = float(
                 (np.asarray(move["final_eef_pos"]) - geometry.surface) @ axis
             )
+            inward_now = -expected_pos
             world_now, _ = self._primitives.camera_world_map("agentview", 512)
             measured = _front_band_shifts(world_now, geometry, expected_pos)
             shifts = [
@@ -908,20 +940,24 @@ class LinearPullSkill:
             ]
             if shifts:
                 observed_inward = float(np.mean(shifts))
-            if move.get("stalled") and -expected_pos >= 0.04:
+            step_progress = inward_now - prev_inward
+            prev_inward = max(prev_inward, inward_now)
+            if (move.get("stalled") and inward_now >= 0.04) or (
+                travel_m is None and step_idx > 0 and step_progress < 0.010
+            ):
                 break
 
         if not (env.terminated or env.truncated):
             retreat = (
                 np.asarray(env.raw_obs()["robot0_eef_pos"], dtype=float)
-                + 0.06 * axis
-                + 0.06 * up
+                + PANDA_SPEC.palm_half_width_m * axis
+                + PANDA_SPEC.palm_half_width_m * up
             )
             self._primitives.move_to(
                 xyz=retreat.tolist(),
                 gripper=1.0,
-                tol=0.015,
-                step_clip=0.025,
+                tol=PANDA_SPEC.pos_tol_coarse_m,
+                step_clip=PANDA_SPEC.step_clip_fast_m,
                 max_steps=50,
             )
         return ToolResult(

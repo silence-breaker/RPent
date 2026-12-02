@@ -272,3 +272,114 @@ def test_close_panel_pushes_inward_along_measured_normal(tmp_path) -> None:
     # Must push inward along -axis (toward negative y).
     push_targets = [xyz for kind, xyz in recorded_moves if kind == "move_to"]
     assert push_targets[1][1] < push_targets[0][1]
+
+
+def test_close_panel_and_pull_closed_loop_exit_on_stall(tmp_path) -> None:
+    row, col = np.mgrid[:100, :100]
+    world = np.stack((col * 0.002, np.zeros_like(row), 1 + row * 0.002), axis=-1)
+    world[45:56, 35:66, 1] = 0.027
+    state = EnvState(tmp_path)
+    with state.record_step(state={}, extras={"episode_id": "cl"}):
+        state.save("agentview_high.png", np.zeros((100, 100, 3), dtype=np.uint8))
+        state.save("agentview_world_high.npz", world)
+
+    class ClosePrimitives:
+        env = SimpleNamespace(
+            terminated=False,
+            truncated=False,
+            raw_obs=lambda: {
+                "robot0_eef_quat": [1.0, 0.0, 0.0, 0.0],
+                "robot0_eef_pos": [0.10, 0.25, 1.10],
+            },
+        )
+
+        @staticmethod
+        def set_gripper(**kwargs):
+            return ToolResult(data={})
+
+        @staticmethod
+        def move_pose(*, xyz, **kwargs):
+            return ToolResult(data={"final_dist_m": 0.0, "final_eef_pos": xyz})
+
+        @staticmethod
+        def move_to(*, xyz, **kwargs):
+            # Clamp inward motion at y = -0.06 to simulate flush drawer stop.
+            clamped = [xyz[0], max(xyz[1], -0.06), xyz[2]]
+            return ToolResult(
+                data={"final_dist_m": 0.0, "final_eef_pos": clamped, "stalled": False}
+            )
+
+        @staticmethod
+        def camera_world_map(*_):
+            moved = world.copy()
+            moved[..., 1] -= 0.06
+            return moved, {}
+
+    close_skill = LinearPullSkill(state, ClosePrimitives())
+    close_res = close_skill.close_panel(
+        observation=RGBDFrameRef(
+            episode="cl", step=0, camera="agentview", resolution="high"
+        ),
+        panel_point=[50, 75],
+    ).data
+    push_moves = [m for m in close_res["moves"] if m["stage"] == "push"]
+    assert 2 <= len(push_moves) <= 3
+
+    # Closed-loop pull stops cleanly without error once displacement plateaus after step 0.
+    class PullPrimitives:
+        def __init__(self) -> None:
+            self.quat = [1.0, 0.0, 0.0, 0.0]
+            self.pos = [0.10, 0.02, 1.10]
+            self.env = SimpleNamespace(
+                terminated=False,
+                truncated=False,
+                raw_obs=lambda: {
+                    "robot0_eef_quat": list(self.quat),
+                    "robot0_eef_pos": list(self.pos),
+                    "robot0_gripper_qpos": [0.02, -0.02],
+                },
+            )
+
+        @staticmethod
+        def set_gripper(**kwargs):
+            return ToolResult(data={})
+
+        @staticmethod
+        def release(**kwargs):
+            return ToolResult(data={})
+
+        def move_pose(self, *, xyz, target_quat, **kwargs):
+            self.pos = list(xyz)
+            self.quat = list(target_quat)
+            return ToolResult(
+                data={
+                    "final_dist_m": 0.0,
+                    "final_rotation_error_rad": 0.0,
+                    "final_eef_pos": xyz,
+                }
+            )
+
+        def move_to(self, *, xyz, **kwargs):
+            self.pos = list(xyz)
+            return ToolResult(
+                data={"final_dist_m": 0.0, "final_eef_pos": xyz, "stalled": False}
+            )
+
+        @staticmethod
+        def camera_world_map(*_):
+            moved = world.copy()
+            moved[..., 1] += 0.045
+            moved[45:56, 35:66] = np.nan
+            return moved, {}
+
+    pull_skill = LinearPullSkill(state, PullPrimitives())
+    pull_res = pull_skill.pull(
+        observation=RGBDFrameRef(
+            episode="cl", step=0, camera="agentview", resolution="high"
+        ),
+        handle_point=[50, 50],
+        face_point=[50, 75],
+    ).data
+    assert "error" not in pull_res
+    assert pull_res["observed_travel_m"] == pytest.approx(0.045)
+    assert pull_res["phase"] == "release"

@@ -156,12 +156,15 @@ class TransferSkill:
                     capture_observation=False,
                 )
             place[2] += pick[2] - source_height + 0.012
+        span = measurements[destination_role].get("span_xy_m")
+        opening_radius = 0.5 * float(min(span)) if span else 0.0
         return self._execute_transfer(
             step,
             {"top_grasp": pick.tolist(), destination_role: place.tolist()},
             clearance_z,
             target_yaw=grasp.get("yaw"),
             observation=observation,
+            opening_radius_m=opening_radius,
         )
 
     def _transfer_frame_error(self, observation: RGBDFrameRef) -> ToolResult | None:
@@ -205,7 +208,10 @@ class TransferSkill:
         return None
 
     def _overhead_ceiling(
-        self, observation: RGBDFrameRef, place: list[float]
+        self,
+        observation: RGBDFrameRef,
+        place: list[float],
+        opening_radius_m: float = 0.0,
     ) -> tuple[np.ndarray, float] | None:
         suffix = "_high" if observation.resolution == "high" else ""
         try:
@@ -215,8 +221,8 @@ class TransferSkill:
         except (FileNotFoundError, KeyError):
             return None
         z_low = place[2] + PANDA_SPEC.finger_length_m
-        z_high = z_low + PANDA_SPEC.carry_lift_m + 0.12
-        radius = PANDA_SPEC.palm_half_width_m
+        z_high = z_low + PANDA_SPEC.wrist_clearance_height_m
+        radius = max(PANDA_SPEC.palm_half_width_m, opening_radius_m)
         if overhead_obstacle_cells(world, place[:2], z_low, z_high, radius) < 4:
             return None
         entry_dir = np.array([1.0, 0.0], dtype=float)
@@ -340,7 +346,9 @@ class TransferSkill:
             place[1] + standoff_m * float(entry_dir[1]),
         ]
         delta_xy = np.subtract(entry_xy, above_pick[:2])
-        hops = max(1, int(np.ceil(float(np.linalg.norm(delta_xy)) / 0.20)))
+        hops = max(
+            1, int(np.ceil(float(np.linalg.norm(delta_xy)) / PANDA_SPEC.carry_hop_m))
+        )
         for frac in np.linspace(1.0 / hops, 1.0, hops):
             wp = [
                 above_pick[0] + float(frac * delta_xy[0]),
@@ -349,7 +357,7 @@ class TransferSkill:
             ]
             if stop := move_checked("transfer", wp, 1.0, 0.018, 0.012):
                 return stop
-        insert_z = place[2] + 0.03
+        insert_z = place[2] + PANDA_SPEC.palm_clearance_z_m
         if stop := move_checked(
             "lower", [entry_xy[0], entry_xy[1], insert_z], 1.0, 0.012, 0.010
         ):
@@ -386,6 +394,7 @@ class TransferSkill:
         *,
         target_yaw: float | None = None,
         observation: RGBDFrameRef | None = None,
+        opening_radius_m: float = 0.0,
     ) -> ToolResult:
         pick = poses["top_grasp"]
         place = (
@@ -402,7 +411,7 @@ class TransferSkill:
             clearance_z = max(pick[2], place[2]) + 0.08
         self._check_cancelled()
         if "container_opening" in poses and observation is not None:
-            ceiling = self._overhead_ceiling(observation, place)
+            ceiling = self._overhead_ceiling(observation, place, opening_radius_m)
             if ceiling is not None:
                 entry_dir, standoff_m = ceiling
                 return self._horizontal_entry_place(
