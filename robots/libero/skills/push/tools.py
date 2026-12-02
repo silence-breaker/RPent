@@ -155,6 +155,8 @@ def _plan_stroke(
     body: dict[str, Any],
     goal_xyz: np.ndarray,
     current_quat: list[float] | None,
+    *,
+    force_escape: bool = False,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, float, int, bool]:
     samples = body["samples"]
     body_xyz = body["body_xyz"]
@@ -259,6 +261,10 @@ def _plan_stroke(
                     )
         return best
 
+    if force_escape:
+        escape_best = evaluate(_ESCAPE_ANGLES_DEG, True)
+        if escape_best is not None:
+            return escape_best[1:8]
     rear_best = evaluate(_REAR_ANGLES_DEG, False)
     assert rear_best is not None
     if rear_best[6] >= _CORRIDOR_BLOCKED_CELLS or rear_best[8] > _FWD_BLOCKED_CELLS:
@@ -455,10 +461,61 @@ def push(
     if isinstance(body_info, str):
         return _error_result("localize", body_info)
     if float(body_info["rim_z"]) - float(body_info["table_z"]) < 0.004:
-        return _error_result(
-            "localize",
-            "Selected body_point is on the flat support surface; confirm [row, col] (row=y, col=x) on the object and retry",
-        )
+        table_ref = float(body_info["table_z"])
+        retried: dict[str, Any] | str | None = None
+        if context.sam3_client is not None and body is not None:
+            retried = segment_body(
+                context.sam3_client,
+                state,
+                observation,
+                world,
+                prompt=body,
+                image_bytes=image_bytes,
+                check_cancelled=context.check_cancelled,
+            )
+        if not (
+            isinstance(retried, dict)
+            and float(retried["rim_z"]) - float(retried["table_z"]) >= 0.004
+        ):
+            rad = max(6, int(0.025 * min(h, w)))
+            r0 = max(0, body_point[0] - rad)
+            r1 = min(h, body_point[0] + rad + 1)
+            c0 = max(0, body_point[1] - rad)
+            c1 = min(w, body_point[1] + rad + 1)
+            sub = world[r0:r1, c0:c1]
+            elev = (
+                np.isfinite(sub).all(axis=2)
+                & (np.abs(sub).sum(axis=2) > 0)
+                & (sub[..., 2] >= table_ref + 0.006)
+            )
+            if elev.any():
+                rr, cc = np.where(elev)
+                dr = r0 + rr - body_point[0]
+                dc = c0 + cc - body_point[1]
+                k = int(np.argmin(dr * dr + dc * dc))
+                snap_pt = [int(r0 + rr[k]), int(c0 + cc[k])]
+                if context.sam3_client is not None:
+                    retried = segment_body(
+                        context.sam3_client,
+                        state,
+                        observation,
+                        world,
+                        point=snap_pt,
+                        image_bytes=image_bytes,
+                        check_cancelled=context.check_cancelled,
+                    )
+                else:
+                    retried = _patch_body(world, snap_pt)
+        if (
+            isinstance(retried, dict)
+            and float(retried["rim_z"]) - float(retried["table_z"]) >= 0.004
+        ):
+            body_info = retried
+        else:
+            return _error_result(
+                "localize",
+                "Selected body_point is on the flat support surface; confirm [row, col] (row=y, col=x) on the object and retry",
+            )
 
     static_world = world
     static_exclude = body_info["mask"]
@@ -481,6 +538,8 @@ def push(
             }
         )
 
+    prev_body_xy: np.ndarray | None = None
+    prev_was_escape = False
     for stroke_idx in range(max_strokes):
         if stroke_idx > 0 and monotonic() - started > 165.0:
             break
@@ -490,12 +549,25 @@ def push(
         dist = float(np.linalg.norm(remaining))
         if dist < PANDA_SPEC.pos_tol_coarse_m:
             break
+        force_escape = (
+            prev_body_xy is not None
+            and not prev_was_escape
+            and float(np.linalg.norm(body_xyz[:2] - prev_body_xy)) < 0.015
+            and dist >= 0.04
+        )
         raw_now = env.raw_obs()
         cur_eef = np.asarray(raw_now["robot0_eef_pos"], dtype=float)
         cur_quat = raw_now.get("robot0_eef_quat")
         above, pre, contact, dir_xy, yaw, overlap, is_escape = _plan_stroke(
-            static_world, static_exclude, body_info, goal_xyz, cur_quat
+            static_world,
+            static_exclude,
+            body_info,
+            goal_xyz,
+            cur_quat,
+            force_escape=force_escape,
         )
+        prev_body_xy = body_xyz[:2].copy()
+        prev_was_escape = is_escape
         phase = "approach"
         # Translate in <=0.20 m hops at high carry height before descending or turning wrist.
         carry_z = max(float(cur_eef[2]), float(above[2]))
@@ -607,10 +679,20 @@ def push(
     status = "succeeded" if env.terminated else "needs_continuation"
     if env.truncated and not env.terminated:
         status = "truncated"
+    pixels_out = body_info.get("pixels")
+    body_pixel = (
+        [
+            int(round(float(np.median(pixels_out[:, 0])))),
+            int(round(float(np.median(pixels_out[:, 1])))),
+        ]
+        if pixels_out is not None and len(pixels_out)
+        else None
+    )
     data: dict[str, Any] = {
         "status": status,
         "phase": phase,
         "body_xyz": final_body.round(4).tolist(),
+        **({"body_pixel": body_pixel} if body_pixel is not None else {}),
         "goal_xyz": goal_xyz.round(4).tolist(),
         "remaining_xy": final_rem,
         "strokes": strokes,
@@ -623,8 +705,10 @@ def push(
             "Re-call push from the latest frame or clear blocking obstacles."
         )
     elif status == "needs_continuation":
+        px_note = f" with body_point={body_pixel}" if body_pixel is not None else ""
         data["next_hint"] = (
-            "Re-call push on the latest agentview frame to finish remaining_xy."
+            f"Re-call push on the latest agentview frame{px_note} "
+            "(and updated goal_point if needed) to finish remaining_xy."
         )
     return ToolResult(data=data)
 

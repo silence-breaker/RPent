@@ -59,6 +59,36 @@ def _rotate_xy_about(xy: np.ndarray, pivot_xy: np.ndarray, rad: float) -> np.nda
     )
 
 
+def _snap_off_tabletop(
+    world: np.ndarray, pt: list[int], table_z: float
+) -> list[int] | None:
+    h, w = world.shape[:2]
+    r = max(3, h // 80)
+    patch = world[
+        max(0, pt[0] - r) : pt[0] + r + 1,
+        max(0, pt[1] - r) : pt[1] + r + 1,
+    ].reshape(-1, 3)
+    valid = patch[np.isfinite(patch).all(axis=1) & (np.abs(patch).sum(axis=1) > 0)]
+    if len(valid) and float(np.median(valid[:, 2])) > table_z + 0.035:
+        return pt
+    rad = max(8, int(0.04 * min(h, w)))
+    r0, r1 = max(0, pt[0] - rad), min(h, pt[0] + rad + 1)
+    c0, c1 = max(0, pt[1] - rad), min(w, pt[1] + rad + 1)
+    sub = world[r0:r1, c0:c1]
+    elevated = (
+        np.isfinite(sub).all(axis=2)
+        & (np.abs(sub).sum(axis=2) > 0)
+        & (sub[..., 2] >= table_z + 0.045)
+    )
+    if not elevated.any():
+        return None
+    rr, cc = np.where(elevated)
+    dr = r0 + rr - pt[0]
+    dc = c0 + cc - pt[1]
+    idx = int(np.argmin(dr * dr + dc * dc))
+    return [int(r0 + rr[idx]), int(c0 + cc[idx])]
+
+
 def _fit_door_plane(
     world: np.ndarray,
     handle_point: list[int],
@@ -69,10 +99,34 @@ def _fit_door_plane(
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray | None] | None:
     h, w = world.shape[:2]
     r = max(3, h // 80)
-    anchors = [handle_point] + ([door_point] if door_point is not None else [])
-    for pt in anchors:
+    for pt in [handle_point] + ([door_point] if door_point is not None else []):
         if not (0 <= pt[0] < h and 0 <= pt[1] < w):
             return None
+    stride = max(1, min(h, w) // 128)
+    sub_z = world[::stride, ::stride, 2]
+    fin_z = sub_z[np.isfinite(sub_z)]
+    if not len(fin_z):
+        return None
+    z_bins = np.floor(fin_z / 0.01).astype(int)
+    bin_vals, bin_counts = np.unique(z_bins, return_counts=True)
+    max_idx = int(np.argmax(bin_counts))
+    mode_z = float(np.median(fin_z[z_bins == int(bin_vals[max_idx])]))
+    table_z: float | None = (
+        mode_z
+        if (
+            bin_counts[max_idx] / len(fin_z) >= 0.20
+            and mode_z <= float(np.percentile(fin_z, 50)) + 0.01
+        )
+        else None
+    )
+    if table_z is not None:
+        snapped_handle = _snap_off_tabletop(world, handle_point, table_z)
+        if snapped_handle is None:
+            return None
+        handle_point = snapped_handle
+        if door_point is not None:
+            door_point = _snap_off_tabletop(world, door_point, table_z)
+    anchors = [handle_point] + ([door_point] if door_point is not None else [])
 
     h_patch = world[
         max(0, handle_point[0] - r) : handle_point[0] + r + 1,
@@ -83,7 +137,12 @@ def _fit_door_plane(
     ]
     if not len(h_valid):
         return None
-    handle_xyz = np.median(h_valid.astype(np.float64), axis=0)
+    h_elev = (
+        h_valid[h_valid[:, 2] >= table_z + 0.035] if table_z is not None else h_valid
+    )
+    handle_xyz = np.median(
+        (h_elev if len(h_elev) else h_valid).astype(np.float64), axis=0
+    )
 
     door_xyz: np.ndarray | None = None
     if door_point is not None:
@@ -95,7 +154,14 @@ def _fit_door_plane(
             np.isfinite(d_patch).all(axis=1) & (np.abs(d_patch).sum(axis=1) > 0)
         ]
         if len(d_valid):
-            door_xyz = np.median(d_valid.astype(np.float64), axis=0)
+            d_elev = (
+                d_valid[d_valid[:, 2] >= table_z + 0.035]
+                if table_z is not None
+                else d_valid
+            )
+            door_xyz = np.median(
+                (d_elev if len(d_elev) else d_valid).astype(np.float64), axis=0
+            )
 
     bases = list(anchors) if require_protrusion else list(reversed(anchors))
     fit = fit_vertical_plane(
@@ -255,9 +321,20 @@ def _measure_door_geometry(
             & (np.abs(dz) < 0.25)
         ]
         if len(door_z_pts) >= 12:
-            z_lo, z_hi = np.percentile(door_z_pts[:, 2], [2, 98])
-            door_top_z = float(z_hi)
-            door_mid_z = float(0.5 * (z_lo + z_hi))
+            dz_plane = door_z_pts[:, 2] - float(handle_xyz[2])
+            up_ext, _ = _connected_extent(
+                dz_plane, 1.0, bin_m=0.02, max_gap_bins=1, min_bin_pts=min_pts
+            )
+            dn_ext, _ = _connected_extent(
+                dz_plane, -1.0, bin_m=0.02, max_gap_bins=1, min_bin_pts=min_pts
+            )
+            z_band = door_z_pts[
+                (dz_plane >= -dn_ext - 0.01) & (dz_plane <= up_ext + 0.01), 2
+            ]
+            if len(z_band) >= 12:
+                z_lo, z_hi = np.percentile(z_band, [2, 98])
+                door_top_z = float(z_hi)
+                door_mid_z = float(0.5 * (z_lo + z_hi))
 
     left_hinge = np.cross(cam_normal, up)
     preferred_dir = -left_hinge if hinge_side == "right" else left_hinge
@@ -621,7 +698,9 @@ def hinged_door(
         outer_xy = (
             handle_xyz[:2] - (PANDA_SPEC.palm_half_width_m + 0.015) * close_dir[:2]
         )
-        push_z = float(geom["door_mid_z"])
+        push_z = float(
+            min(geom["door_mid_z"], geom["door_top_z"] - PANDA_SPEC.finger_length_m)
+        )
         ready_z = max(
             float(cur_eef[2]),
             float(geom["door_top_z"]) + PANDA_SPEC.carry_lift_m,
@@ -641,31 +720,41 @@ def hinged_door(
                 }
             )
         yaw = float(np.arctan2(close_dir[1], close_dir[0]))
-        moves.append(
-            {
-                "stage": "ready",
-                **move_pose_clear(
-                    primitives,
-                    [float(outer_xy[0]), float(outer_xy[1]), ready_z],
-                    yaw,
-                    gripper=1.0,
-                    tol=0.015,
-                    ori_tol=0.12,
-                    step_clip=0.022,
-                ),
-            }
+        ready_res = move_pose_clear(
+            primitives,
+            [float(outer_xy[0]), float(outer_xy[1]), ready_z],
+            yaw,
+            gripper=1.0,
+            tol=0.015,
+            ori_tol=0.12,
+            step_clip=0.022,
         )
+        moves.append({"stage": "ready", **ready_res})
+        lower_res: dict[str, Any] = {}
         if not (env.terminated or env.truncated):
-            moves.append(
-                {
-                    "stage": "lower",
-                    **primitives.move_to(
-                        xyz=[float(outer_xy[0]), float(outer_xy[1]), push_z],
-                        gripper=1.0,
-                        tol=0.012,
-                        step_clip=0.020,
-                        max_steps=70,
-                    ).data,
+            lower_res = primitives.move_to(
+                xyz=[float(outer_xy[0]), float(outer_xy[1]), push_z],
+                gripper=1.0,
+                tol=0.012,
+                step_clip=0.020,
+                max_steps=70,
+            ).data
+            moves.append({"stage": "lower", **lower_res})
+        if not (env.terminated or env.truncated) and (
+            ready_res.get("final_dist_m", 0.0) > 0.045
+            or lower_res.get("final_dist_m", 0.0) > 0.045
+        ):
+            return ToolResult(
+                data={
+                    "status": "needs_continuation",
+                    "phase": phase,
+                    "action": action,
+                    "error": "Could not reach door close approach pose",
+                    "handle_xyz": handle_xyz.round(4).tolist(),
+                    "radius_m": round(radius_m, 4),
+                    "moves": moves,
+                    "terminated": env.terminated,
+                    "truncated": env.truncated,
                 }
             )
         phase = "sweep"

@@ -1908,3 +1908,45 @@ def test_measure_transfer_pose_grasps_elongated_handle_perpendicularly():
     assert abs(abs(res["yaw"]) - np.pi / 2) < 0.15
     assert abs(res["xyz"][0] - (-0.057)) < 0.008
     assert res["center_xy"][1] < -0.18
+
+
+def test_hinged_door_fit_snaps_tabletop_edge_click_and_rejects_empty_table():
+    from robots.libero.skills.hinged_door.tools import _fit_door_plane
+
+    rows, cols = np.indices((256, 256))
+    world = np.stack(
+        (cols * 0.004, rows * 0.004, np.full_like(rows, 0.90, dtype=float)), axis=-1
+    )
+    # Vertical door front facing -y starting at col=135 (5 px right of [95, 130]).
+    door_mask = (rows >= 80) & (rows <= 115) & (cols >= 135) & (cols <= 185)
+    world[door_mask, 1] = 0.25
+    world[door_mask, 2] = 0.96 + (115 - rows[door_mask]) * 0.004
+    cam_pos = np.array([0.5, 0.0, 1.3], dtype=float)
+
+    fitted = _fit_door_plane(world, [95, 130], [95, 155], cam_pos)
+    assert fitted is not None
+    handle_xyz, _, _ = fitted
+    assert handle_xyz[2] > 1.0
+
+    # Far out on empty tabletop -> rejected cleanly instead of returning tabletop coords.
+    assert _fit_door_plane(world, [220, 40], None, cam_pos) is None
+
+
+def test_push_plan_stroke_force_escape_selects_detour():
+    from robots.libero.skills.push.tools import _plan_stroke
+
+    world = np.zeros((32, 32, 3), dtype=float)
+    exclude = np.zeros((32, 32), dtype=bool)
+    sx, sy = np.meshgrid(np.linspace(-0.02, 0.02, 10), np.linspace(-0.02, 0.02, 10))
+    samples = np.stack((sx.ravel(), sy.ravel(), np.full(sx.size, 0.92)), axis=-1)
+    body = {
+        "samples": samples,
+        "body_xyz": np.array([0.0, 0.0, 0.91]),
+        "rim_z": 0.92,
+        "table_z": 0.90,
+    }
+    goal_xyz = np.array([0.15, 0.0, 0.90])
+    _, _, _, _, _, _, is_escape = _plan_stroke(
+        world, exclude, body, goal_xyz, [1.0, 0.0, 0.0, 0.0], force_escape=True
+    )
+    assert is_escape is True
