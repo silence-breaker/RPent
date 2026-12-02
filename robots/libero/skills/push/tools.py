@@ -66,18 +66,23 @@ def push(
     and nearby obstacles with probe_depth. Use measured geometry to set the
     direction and displacement.
 
-    Choose a visible edge facing away from the destination and an approach
-    with room for the entire gripper and wrist. If that edge is crowded, choose
-    a reachable edge and first move the body into free space before redirecting
-    it. Close an empty gripper with set_gripper and use move_to or move_pose.
-    Descend in free space beside an obstruction, then enter laterally at the
-    measured contact height. For a thin object, align the pushing finger with
-    its side or rim and leave clearance above the support surface.
+    Choose a visible push edge and a separate descent point on a broad patch
+    of unobstructed support surface. Use probe_depth on the descent point and
+    its surroundings to check clearance for the gripper and wrist. When the
+    direct line starts against a fixture, choose the edge accessible from
+    the open patch and move the body into free space before redirecting it.
+    Close an empty gripper with set_gripper. Move high above the measured
+    descent point, descend there, then move laterally to the contact. For a
+    thin object, align the pushing finger with the measured side or rim
+    and keep the finger above the support surface.
 
-    Combine the measurements and clear approach in the same cell. Stop on a
-    pose stall and change the approach or wrist pose. After contact, compare
-    the body's position in the latest RGB-D frame with the earlier one before
-    extending the push. Check the episode's native termination flag.
+    Run the measured approach in the same cell. After each move_to or
+    move_pose, read final_dist_m from log.result when the response contains
+    an observation. On a stall, stop that route and choose a different
+    descent point or wrist pose. Make an initial contact move, then measure
+    the body's position in the latest RGB-D frame to verify it moved with
+    the gripper. Use the remaining object-to-goal displacement for further
+    pushes and check the native termination flag.
 
     Args:
         observation: Current calibrated frame from the overview or last action.
