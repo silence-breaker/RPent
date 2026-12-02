@@ -180,7 +180,7 @@ def test_pull_hands_off_a_stalled_descent(tmp_path, residual, use_molmo) -> None
         assert "handle_point" in missing.data["error"]
         assert not missing.capture_observation
         result = skill.pull(**args, handle_point=[60, 45]).data
-    stages = ["clearance", "orient", "lower"]
+    stages = ["orient", "lower"]
     if residual > 0.025:
         stages.extend(["retreat", "reorient", "tilted_orient", "tilted_align"])
     assert [move["stage"] for move in result["moves"]] == stages
@@ -215,3 +215,60 @@ def test_pull_tracks_the_front_beside_the_handle(tmp_path) -> None:
     assert skill._front_displacement(front, 0.028, reference) is None
     live = moved
     assert skill._front_displacement(front, 0.028, reference) == pytest.approx(0.026)
+
+
+def test_close_panel_pushes_inward_along_measured_normal(tmp_path) -> None:
+    row, col = np.mgrid[:100, :100]
+    world = np.stack((col * 0.002, np.zeros_like(row), 1 + row * 0.002), axis=-1)
+    state = EnvState(tmp_path)
+    with state.record_step(state={}, extras={"episode_id": "close"}):
+        state.save("agentview_high.png", np.zeros((100, 100, 3), dtype=np.uint8))
+        state.save("agentview_world_high.npz", world)
+
+    recorded_moves = []
+
+    class Primitives:
+        env = SimpleNamespace(
+            terminated=False,
+            truncated=False,
+            raw_obs=lambda: {
+                "robot0_eef_quat": [1.0, 0.0, 0.0, 0.0],
+                "robot0_eef_pos": [0.10, 0.25, 1.10],
+            },
+        )
+
+        @staticmethod
+        def set_gripper(**kwargs):
+            return ToolResult(data={})
+
+        @staticmethod
+        def move_pose(*, xyz, **kwargs):
+            recorded_moves.append(("move_pose", xyz))
+            return ToolResult(data={"final_dist_m": 0.0, "final_eef_pos": xyz})
+
+        @staticmethod
+        def move_to(*, xyz, **kwargs):
+            recorded_moves.append(("move_to", xyz))
+            return ToolResult(
+                data={"final_dist_m": 0.0, "final_eef_pos": xyz, "stalled": False}
+            )
+
+        @staticmethod
+        def camera_world_map(*_):
+            moved = world.copy()
+            moved[..., 1] -= 0.08
+            return moved, {}
+
+    skill = LinearPullSkill(state, Primitives())
+    result = skill.close_panel(
+        observation=RGBDFrameRef(
+            episode="close", step=0, camera="agentview", resolution="high"
+        ),
+        panel_point=[50, 50],
+        travel_m=0.08,
+    ).data
+    assert result["phase"] == "close"
+    assert result["observed_inward_m"] == pytest.approx(0.08)
+    # Must push inward along -axis (toward negative y).
+    push_targets = [xyz for kind, xyz in recorded_moves if kind == "move_to"]
+    assert push_targets[1][1] < push_targets[0][1]

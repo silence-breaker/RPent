@@ -69,6 +69,7 @@ EVALUATION_TOOLS = COMMON_TOOLS | {
     "probe_depth",
     "transfer",
     "pull",
+    "close_panel",
     "push",
 }
 
@@ -545,7 +546,7 @@ def test_libero_skill_entry_points_match_planner_guidance(
         dashboard_events=NullDashboardEventSink(),
         state_output_dir=tmp_path,
     )
-    expected = {"transfer", "pull", "push"}
+    expected = {"transfer", "pull", "close_panel", "push"}
     skill_names = expected | {"transfer_from_image", "pull_from_image"}
     tools = _tool_names(robot)
     assert tools & skill_names == expected
@@ -578,7 +579,10 @@ def test_libero_skill_entry_points_match_planner_guidance(
         f"robo.{name}" for name in expected
     }
     summaries = overview.data["available_skills"]
-    assert ("contact_point=[row, col]" in summaries["robo.push"]) is not enable_semantic
+    assert ("body_point=[row, col]" in summaries["robo.push"]) is not enable_semantic
+    assert (
+        "panel_point=[row, col]" in summaries["robo.close_panel"]
+    ) is not enable_semantic
     assert ("handle_point=[row, col]" in summaries["robo.pull"]) is not enable_semantic
     assert (
         "target_point=[row, col]" in summaries["robo.transfer"]
@@ -691,7 +695,6 @@ def test_toolkit_modes_construct_with_fake_primitives(
     assert _tool_names(evaluation) == EVALUATION_TOOLS
     assert _tool_names(exploration) == EVALUATION_TOOLS | {"reset"}
     assert _readonly_names(evaluation) == COMMON_TOOLS | {
-        "push",
         "view_env_state",
         "view_camera_meta",
         "back_project",
@@ -850,235 +853,193 @@ def test_pick_place_reports_the_open_gripper_and_targets_after_a_stall():
 
 
 @pytest.mark.parametrize("semantic", [False, True])
-def test_push_measures_contact_without_moving_and_rejects_stale_frames(
-    tmp_path, semantic
-):
-    env = SimpleNamespace(terminated=False, truncated=False)
-    primitives = toolkit.libero_tools.LiberoPrimitives(
-        env=env, model=None, sam3_client=None, check_cancelled=lambda: None
-    )
+def test_push_executes_closed_loop_strokes_and_rejects_stale_frames(tmp_path, semantic):
     state = EnvState(tmp_path)
-    with state.record_step(state={}, extras={"episode_id": "push"}):
-        state.save("agentview.png", np.zeros((4, 4, 3), dtype=np.uint8))
-        state.save("agentview_world.npz", np.full((4, 4, 3), 0.2))
-        state.save("agentview_depth.npz", np.ones((4, 4)))
+    rows, cols = np.indices((24, 24))
+    world = np.stack((0.2 + cols * 0.01, 0.1 + rows * 0.01, rows * 0 + 0.8), axis=2)
+    mask = (cols >= 6) & (cols <= 12) & (rows >= 8) & (rows <= 14)
+
+    def record_frame(step_mask):
+        with state.record_step(
+            state={
+                "robot0_eef_quat": [1.0, 0.0, 0.0, 0.0],
+                "robot0_eef_pos": [0.2, 0.2, 1.0],
+            },
+            extras={"episode_id": "push"},
+        ):
+            state.save("agentview.png", np.zeros((24, 24, 3), dtype=np.uint8))
+            state.save("agentview_world.npz", world)
+
+    record_frame(mask)
+    moved_calls = []
+
+    class FakeEnv:
+        terminated = False
+        truncated = False
+
+        def raw_obs(self):
+            return {
+                "robot0_eef_quat": [1.0, 0.0, 0.0, 0.0],
+                "robot0_eef_pos": [0.2, 0.2, 1.0],
+            }
+
+        def render_camera(self, *a, **kw):
+            return np.zeros((24, 24, 3), dtype=np.uint8)
+
+    env = FakeEnv()
+    sam3 = SimpleNamespace(segment=lambda *a, **kw: Sam3Result(found=True, mask=mask))
+    grounder = (
+        SimpleNamespace(
+            ground=lambda img, q: MolmoResult(
+                found=True,
+                point_xy=(9, 11) if "plate" in q else (20, 11),
+                image_size=(24, 24),
+            )
+        )
+        if semantic
+        else None
+    )
     robot = Toolkit(state=state, memory=None, dashboard_events=NullDashboardEventSink())
+    robot.get_env_state = lambda **kwargs: ToolResult(data=dict(kwargs["result"]))
+    primitives = toolkit.libero_tools.LiberoPrimitives(
+        env=env, model=None, sam3_client=sam3, check_cancelled=robot.raise_if_cancelled
+    )
+    primitives.set_gripper = lambda **kw: ToolResult(data={})
+    primitives.move_pose = lambda **kw: (
+        moved_calls.append(("move_pose", kw["xyz"]))
+        or ToolResult(data={"final_dist_m": 0.0, "final_eef_pos": kw["xyz"]})
+    )
 
-    def ground(image, query):
-        assert image == state.load_bytes("agentview.png")
-        assert query == "side of the visible panel"
-        return MolmoResult(found=True, point_xy=(2, 1), image_size=(4, 4))
+    def fake_move_to(**kw):
+        moved_calls.append(("move_to", kw["xyz"]))
+        if kw["xyz"][2] < 0.85 and kw["xyz"][0] > 0.29:
+            env.terminated = True
+        return ToolResult(
+            data={
+                "final_dist_m": 0.0,
+                "final_eef_pos": kw["xyz"],
+                "stalled": False,
+                "terminated": env.terminated,
+                "truncated": False,
+            }
+        )
 
-    grounder = SimpleNamespace(ground=ground) if semantic else None
+    primitives.move_to = fake_move_to
+
     binding = bind_push(
-        SkillContext(state, primitives, None, grounder, robot.raise_if_cancelled)
+        SkillContext(state, primitives, sam3, grounder, robot.raise_if_cancelled)
     )
-    assert binding.tool.readonly
+    assert not binding.tool.readonly
     robot.add_tool(binding.tool)
-    args = {
-        "observation": {
-            "episode": "push",
-            "step": 0,
-            "camera": "agentview",
-            "resolution": "low",
-        },
-        "contact_point": [2, 2],
-    }
-    if semantic:
-        args["contact"] = "side of the visible panel"
 
-    stale = robot.execute_tool(
-        "push", {**args, "observation": {**args["observation"], "step": 1}}
-    )
-    assert stale.is_error
-    located = robot.execute_tool("push", args)
-    assert not located.is_error
-    assert located.data == {
-        "observation": args["observation"],
-        "contact_point": [1, 2] if semantic else [2, 2],
-        "contact_xyz": [0.2, 0.2, 0.2],
-    }
-    batch = robot.execute_tool(
+    obs = {"episode": "push", "step": 0, "camera": "agentview", "resolution": "low"}
+    assert robot.execute_tool(
         "push",
         {
-            **args,
-            "points": {"edge": [0, 0], "goal": [3, 3], "outside": [4, 4]},
-            "windows": {"descent": [0, 4, 0, 4]},
+            "observation": {**obs, "step": 1},
+            "body_point": [11, 9],
+            "goal_point": [11, 20],
         },
+    ).is_error
+
+    args = (
+        {"observation": obs, "body": "plate", "goal": "stove"}
+        if semantic
+        else {"observation": obs, "body_point": [11, 9], "goal_point": [11, 20]}
     )
-    assert not batch.is_error
-    assert batch.data["contact_point"] == located.data["contact_point"]
-    assert batch.data["points"]["edge"] == [0.2, 0.2, 0.2]
-    assert batch.data["points"]["goal"] == [0.2, 0.2, 0.2]
-    assert "error" in batch.data["points"]["outside"]
-    assert batch.data["windows"]["descent"]["median_xyz"] == [0.2, 0.2, 0.2]
-    assert state.latest_step == 0
+    result = robot.execute_tool("push", args)
+    assert not result.is_error
+    assert result.data["status"] == "succeeded"
+    assert result.data["terminated"] is True
+    assert result.data["body_xyz"] == [0.29, 0.21, 0.8]
+    assert moved_calls[-1][0] == "move_to"
+    # Pushed in +x direction toward goal.
+    assert moved_calls[-1][1][0] > 0.29
 
 
-def test_push_returns_wrist_orientations_aligned_with_measured_obstacle(tmp_path):
-    from scipy.spatial.transform import Rotation
+def test_push_picks_tangential_escape_when_rear_corridor_is_blocked(tmp_path):
+    from robots.libero.skills.push.tools import _plan_stroke
 
-    state = EnvState(tmp_path)
-    world = np.full((4, 4, 3), 0.2)
-    world[3, 3] = [0.26, 0.28, 0.2]
-    with state.record_step(state={}, extras={"episode_id": "push"}):
-        state.save("agentview.png", np.zeros((4, 4, 3), dtype=np.uint8))
-        state.save("agentview_world.npz", world)
-        state.save("agentview_depth.npz", np.ones((4, 4)))
-    robot = Toolkit(state=state, memory=None, dashboard_events=NullDashboardEventSink())
-    primitives = toolkit.libero_tools.LiberoPrimitives(
-        env=SimpleNamespace(terminated=False, truncated=False),
-        model=None,
-        sam3_client=None,
-        check_cancelled=robot.raise_if_cancelled,
-    )
-    robot.add_tool(
-        bind_push(
-            SkillContext(state, primitives, None, None, robot.raise_if_cancelled)
-        ).tool
-    )
-    args = {
-        "observation": {
-            "episode": "push",
-            "step": 0,
-            "camera": "agentview",
-            "resolution": "low",
-        },
-        "contact_point": [2, 2],
-        "points": {"edge_start": [0, 0], "edge_end": [3, 3]},
+    rows, cols = np.mgrid[-80:81, -80:81] * 0.003
+    world = np.stack((cols, rows, np.full_like(rows, 0.80)), axis=-1)
+    # Body centered at (0, 0), goal at (+0.15, 0) -> rear is (-x).
+    body_mask = (cols**2 + rows**2) <= 0.03**2
+    world[body_mask, 2] = 0.82
+    # Tall cabinet blocks the entire -x rear side.
+    cabinet = cols < -0.04
+    world[cabinet, 2] = 1.05
+
+    body_info = {
+        "mask": body_mask,
+        "samples": world[body_mask],
+        "body_xyz": np.array([0.0, 0.0, 0.82]),
+        "rim_z": 0.82,
+        "table_z": 0.80,
     }
-
-    data = robot.execute_tool(
-        "push", {**args, "obstacle_edge": ["edge_start", "edge_end"]}
-    ).data
-    wrist = Rotation.from_quat(data["wrist_quaternions_xyzw"]).as_matrix()
-    np.testing.assert_allclose(
-        wrist[:, :, 1], [[0.6, 0.8, 0], [-0.6, -0.8, 0]], atol=1e-8
+    _, _, _, dir_xy, _, overlap, is_escape = _plan_stroke(
+        world, body_mask, body_info, np.array([0.15, 0.0, 0.80]), [1.0, 0.0, 0.0, 0.0]
     )
-    np.testing.assert_allclose(wrist[:, :, 2], [[0, 0, -1]] * 2, atol=1e-8)
-    assert data["contact_xyz"] == [0.2, 0.2, 0.2]
-
-    for other in ("edge_start", "missing"):
-        invalid = robot.execute_tool(
-            "push", {**args, "obstacle_edge": ["edge_start", other]}
-        ).data
-        assert invalid["wrist_alignment_error"]
-        assert invalid["contact_xyz"] == data["contact_xyz"]
-        assert "wrist_quaternions_xyzw" not in invalid
+    assert is_escape is True
+    assert overlap == 0
+    assert abs(dir_xy[1]) > 0.8
 
 
-@pytest.mark.parametrize(
-    ("size", "contact", "expected"),
-    [
-        (16, [7, 5], [7, 5]),
-        (16, [7, 4], [7, 5]),
-        (16, [0, 0], None),
-        (96, [7, 5], [7, 6]),
-    ],
-)
-def test_push_checks_contact_against_the_body_mask(tmp_path, size, contact, expected):
+def test_push_refresh_rejects_elevated_arm_mask(tmp_path):
+    from robots.libero.skills.push.tools import _refresh_body
+    from robots.libero.skills.registry import SkillContext
+
     state = EnvState(tmp_path)
-    mask = np.zeros((size, size), dtype=bool)
-    mask[5 : size - 4, 5 : size - 4] = True
-    world = np.full((size, size, 3), 0.2)
-    world[mask, 2] += 0.02
-    if size > 16:
-        world[:, 5, 2] = 0.2
-    with state.record_step(state={}, extras={"episode_id": "push"}):
-        state.save("agentview_high.png", np.zeros((size, size, 3), dtype=np.uint8))
-        state.save("agentview_world_high.npz", world)
+    with state.record_step(state={}, extras={"episode_id": "push-refresh"}):
+        state.save("agentview.png", np.zeros((16, 16, 3), dtype=np.uint8))
 
-    def segment(image, *, point):
-        assert point == [8, 8]
-        assert image == state.load_bytes("agentview_high.png", step=0)
-        return Sam3Result(found=True, mask=mask)
+    arm_world = np.full((16, 16, 3), np.array([0.1, 0.1, 1.14]), dtype=float)
+    arm_mask = np.zeros((16, 16), dtype=bool)
+    arm_mask[4:12, 4:12] = True  # area 64 matches init_area
 
-    sam3 = SimpleNamespace(segment=segment)
-    robot = Toolkit(state=state, memory=None, dashboard_events=NullDashboardEventSink())
-    primitives = toolkit.libero_tools.LiberoPrimitives(
-        env=SimpleNamespace(terminated=False, truncated=False),
-        model=None,
+    env = SimpleNamespace(
+        render_camera=lambda *a, **kw: np.zeros((16, 16, 3), np.uint8)
+    )
+    cal = {
+        "extrinsic_cam2world": np.eye(4).tolist(),
+        "intrinsic_K": [[16.0, 0.0, 8.0], [0.0, 16.0, 8.0], [0.0, 0.0, 1.0]],
+    }
+    primitives = SimpleNamespace(
+        env=env, camera_world_map=lambda *a, **kw: (arm_world, cal)
+    )
+    sam3 = SimpleNamespace(
+        segment=lambda *a, **kw: Sam3Result(found=True, mask=arm_mask, score=0.9)
+    )
+    ctx = SkillContext(
+        state=state,
+        primitives=primitives,
         sam3_client=sam3,
-        check_cancelled=robot.raise_if_cancelled,
+        grounder=None,
+        check_cancelled=lambda: None,
     )
-    robot.add_tool(
-        bind_push(
-            SkillContext(state, primitives, sam3, None, robot.raise_if_cancelled)
-        ).tool
-    )
-    result = robot.execute_tool(
-        "push",
-        {
-            "observation": {
-                "episode": "push",
-                "step": 0,
-                "camera": "agentview",
-                "resolution": "high",
-            },
-            "contact_point": contact,
-            "points": {"body": [8, 8]},
-        },
-    )
-    if expected is None:
-        assert result.is_error
-        assert "far from the moving body" in result.data["error"]
-    else:
-        assert not result.is_error
-        assert result.data["contact_point"] == expected
-        assert result.data["contact_xyz"] == [0.2, 0.2, 0.22]
-        if contact != expected:
-            assert result.data["original_contact_point"] == contact
-    assert state.latest_step == 0
+    obs = {
+        "episode": "push-refresh",
+        "step": 0,
+        "camera": "agentview",
+        "resolution": "low",
+    }
+    from components.tools.rgbd.observation import RGBDFrameRef
 
-
-def test_push_uses_visible_depth_to_avoid_obstacle_without_edge_input(tmp_path):
-    from scipy.spatial.transform import Rotation
-
-    state = EnvState(tmp_path)
-    contact = np.array([0.3, 0.1, 0.8])
-    world = np.broadcast_to(contact, (32, 32, 3)).copy()
-    along = np.linspace(-0.1, 0.1, 32)
-    edge = np.array([np.sqrt(3) / 2, 0.5])
-    normal = np.array([-edge[1], edge[0]])
-    world[:16, :, :2] = contact[:2] + along[:, None] * edge + 0.08 * normal
-    world[:16, :, 2] += np.linspace(0.06, 0.11, 16)[:, None]
-    with state.record_step(
-        state={"robot0_eef_quat": [1.0, 0.0, 0.0, 0.0]},
-        extras={"episode_id": "push"},
-    ):
-        state.save("agentview_high.png", np.zeros((32, 32, 3), dtype=np.uint8))
-        state.save("agentview_world_high.npz", world)
-
-    robot = Toolkit(state=state, memory=None, dashboard_events=NullDashboardEventSink())
-    primitives = toolkit.libero_tools.LiberoPrimitives(
-        env=SimpleNamespace(terminated=False, truncated=False),
-        model=None,
-        sam3_client=None,
-        check_cancelled=robot.raise_if_cancelled,
+    ref = RGBDFrameRef(**obs)
+    assert (
+        _refresh_body(
+            ctx,
+            ref,
+            16,
+            np.array([0.0, 0.0, 0.91]),
+            np.array([0.0, 0.1, 0.91]),
+            [8, 8],
+            None,
+            64,
+            0.90,
+            0.92,
+        )
+        is None
     )
-    robot.add_tool(
-        bind_push(
-            SkillContext(state, primitives, None, None, robot.raise_if_cancelled)
-        ).tool
-    )
-    result = robot.execute_tool(
-        "push",
-        {
-            "observation": {
-                "episode": "push",
-                "step": 0,
-                "camera": "agentview",
-                "resolution": "high",
-            },
-            "contact_point": [24, 16],
-        },
-    )
-
-    wrist = Rotation.from_quat(result.data["wrist_quaternions_xyzw"]).as_matrix()
-    assert result.data["wrist_visible_overlap"] == 0
-    assert np.abs(wrist[:, :2, 1] @ edge).min() > 0.95
-    assert result.data["contact_xyz"] == contact.tolist()
-    assert state.latest_step == 0
 
 
 @pytest.mark.parametrize("text_found", [False, True])
@@ -1314,7 +1275,7 @@ def test_semantic_transfer_requires_same_frame_identity(tmp_path, ambiguous, rel
         check_cancelled=robot.raise_if_cancelled,
     )
     robot.add_tool(skill.transfer)
-    robot.get_env_state = lambda **kwargs: ToolResult(data={})
+    robot.get_env_state = lambda **kwargs: ToolResult(data=dict(kwargs["result"]))
 
     result = robot.execute_tool("transfer", args)
     if ambiguous:

@@ -20,7 +20,7 @@ dependencies = []
 
 [runtime]
 # Skill IDs select the factories bound to this LIBERO toolkit.
-skills = ["transfer", "pull", "push"]
+skills = ["transfer", "pull", "close_panel", "push"]
 
 [runtime.tools]
 # LIBERO-owned tools. RPent attaches session, Python, memory and MCP tools separately.

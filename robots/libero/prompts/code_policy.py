@@ -17,15 +17,13 @@
 from rpent.prompt.utils import PromptNode
 
 SKILL_SELECTION = (
-    "Use the task instruction and current observation to select an available "
-    "skill whose preconditions match the next task step. When the initial "
-    "recorded observation identifies the inputs, pass its observation field "
-    "directly to the skill in the first cell. It measures its own geometry. "
-    "Use the observation and log.result returned by a partial skill call in "
-    "the same cell when they determine the next primitive. Use request_image "
-    "on the returned step when available and recovery needs visual evidence. "
-    "Read view_env_state() when the last result has no current observation. "
-    "Use primitives for steps outside the skill's scope."
+    "Match the task instruction to an available skill first. When the initial "
+    "overview image shows the target, call the matching skill directly in the "
+    "first cell with its observation field — do NOT run exploratory "
+    "back_project, probe_depth, or segment calls beforehand. Skills handle "
+    "their own geometry, clearance, and closed-loop servoing. Use primitives or "
+    "probe_depth only for steps without a matching skill or when recovering "
+    "after needs_continuation."
 )
 
 CONTROL = """

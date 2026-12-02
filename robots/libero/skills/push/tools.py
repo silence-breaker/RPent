@@ -12,307 +12,569 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Locate a push contact and guide the planner's primitive calls."""
+"""Closed-loop 2-DoF tabletop push skill with corridor clearance and visual servoing."""
 
 from __future__ import annotations
 
 from dataclasses import replace
 from functools import partial
 from io import BytesIO
-from typing import Annotated
+from time import monotonic
+from typing import Annotated, Any
 
 import numpy as np
 from PIL import Image
 from pydantic import Field
-from scipy.ndimage import distance_transform_edt
-from scipy.spatial.transform import Rotation
 
 from components.tools.rgbd.observation import RGBDFrameRef
-from robots.libero.skills.registry import SkillBinding, SkillContext
-from robots.libero.tools import (
-    back_project,
-    probe_depth,
-    recorded_rgbd_frame,
-    top_down_palm_overlap,
+from robots.libero.skills.common import (
+    choose_clear_yaw,
+    move_pose_clear,
+    segment_body,
+    validate_active_frame,
 )
+from robots.libero.skills.registry import SkillBinding, SkillContext
 from rpent.tools import ToolResult, tool
 from rpent.utils.rpc import RpcError
 
 PUSH_CAPABILITY = (
-    "For a push, mark the contact and a point inside the moving body on "
-    "the current image. Use the validated contact and wrist candidates."
+    "Push a loose tabletop object to a target region. Close-looped with "
+    "obstacle clearance and visual re-centering."
 )
-PIXEL_CONTACT = "Pass contact_point=[row, col] on the side or edge to push."
-SEMANTIC_CONTACT = "Describe the side or edge to push with contact."
+PIXEL_PUSH_INPUT = "Pass body_point=[row, col] and goal_point=[row, col]."
+SEMANTIC_PUSH_INPUT = "Pass body and goal descriptions (or pixel points to override)."
+
+_REAR_ANGLES_DEG = (0, 15, -15, 30, -30)
+_ESCAPE_ANGLES_DEG = (-60, 60, -90, 90)
 
 
-def _localization_error(error: str) -> ToolResult:
+def _error_result(
+    phase: str, error: str, *, capture: bool = False, **extra: Any
+) -> ToolResult:
     return ToolResult(
-        data={"phase": "localize", "error": error}, capture_observation=False
+        data={"phase": phase, "error": error, **extra},
+        capture_observation=capture,
     )
 
 
-def _depth_wrist_yaw(
-    world: np.ndarray, contact_xyz: list[float], current_quat: list[float] | None
-) -> tuple[float, int] | None:
-    stride = max(1, min(world.shape[:2]) // 512)
-    relative = world[::stride, ::stride, :3].reshape(-1, 3) - contact_xyz
-    raised = relative[
-        (np.abs(relative[:, :2]).max(axis=1) < 0.13) & (relative[:, 2] > 0.030),
-        :2,
-    ]
+def _ground_point(
+    context: SkillContext,
+    image_bytes: bytes,
+    size: tuple[int, int],
+    query: str,
+    role: str,
+) -> list[int] | str:
+    assert context.grounder is not None
+    try:
+        grounded = context.grounder.ground(image_bytes, query)
+    except (RpcError, TimeoutError) as exc:
+        return f"{role} localization failed: {exc}"
+    context.check_cancelled()
+    if (
+        not grounded.found
+        or grounded.point_xy is None
+        or grounded.image_size != size
+        or not np.isfinite(grounded.point_xy).all()
+    ):
+        return f"Confirm {role}_point=[row, col] on this frame and retry"
+    col, row = map(round, grounded.point_xy)
+    return [row, col]
+
+
+def _patch_body(world: np.ndarray, body_point: list[int]) -> dict[str, Any] | str:
+    row, col = body_point
+    h, w = world.shape[:2]
+    if not (0 <= row < h and 0 <= col < w):
+        return "body_point is outside the image"
+    mask = np.zeros((h, w), dtype=bool)
+    mask[max(0, row - 6) : row + 7, max(0, col - 6) : col + 7] = True
+    plausible = mask & np.isfinite(world).all(axis=2) & (np.abs(world).sum(axis=2) > 0)
+    samples = world[plausible].astype(np.float64)
+    if not samples.size:
+        return "Selected body_point has no valid depth"
+    body_xyz = np.median(samples, axis=0)
+    rim_z = float(np.percentile(samples[:, 2], 90))
+    table_z = float(np.percentile(samples[:, 2], 10))
+    return {
+        "mask": mask,
+        "samples": samples,
+        "body_xyz": body_xyz,
+        "rim_z": rim_z,
+        "table_z": table_z,
+    }
+
+
+def _rotate_2d(vec: np.ndarray, deg: float) -> np.ndarray:
+    rad = np.deg2rad(deg)
+    c, s = np.cos(rad), np.sin(rad)
+    return np.array([c * vec[0] - s * vec[1], s * vec[0] + c * vec[1]], dtype=float)
+
+
+def _forward_obstacles(
+    scene_pts: np.ndarray,
+    body_xy: np.ndarray,
+    dir_xy: np.ndarray,
+    z_floor: float,
+    z_ceil: float,
+) -> int:
+    if not scene_pts.size:
+        return 0
+    raised = scene_pts[(scene_pts[:, 2] > z_floor) & (scene_pts[:, 2] < z_ceil), :2]
     if not raised.size:
+        return 0
+    rel = raised - body_xy
+    along = rel @ dir_xy
+    perp = np.abs(rel[:, 0] * (-dir_xy[1]) + rel[:, 1] * dir_xy[0])
+    return int(np.count_nonzero((along > 0.04) & (along < 0.14) & (perp < 0.038)))
+
+
+def _plan_stroke(
+    static_world: np.ndarray,
+    static_exclude: np.ndarray,
+    body: dict[str, Any],
+    goal_xyz: np.ndarray,
+    current_quat: list[float] | None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, float, int, bool]:
+    samples = body["samples"]
+    body_xyz = body["body_xyz"]
+    rim_z = float(body["rim_z"])
+    table_z = float(body["table_z"])
+
+    remaining = goal_xyz[:2] - body_xyz[:2]
+    dist = float(np.linalg.norm(remaining))
+    u = remaining / max(dist, 1e-6)
+    push_z = float(np.clip(rim_z - 0.002, table_z + 0.014, rim_z + 0.002))
+    above_z = max(table_z + 0.13, rim_z + 0.09)
+    # Panda palm sits ~32 mm above push_z; pushed body hits any object >=25 mm above table.
+    fwd_floor = table_z + 0.025
+    z_floor = max(table_z + 0.048, push_z + 0.032)
+    z_ceil = table_z + 0.55
+
+    stride = max(1, min(static_world.shape[:2]) // 256)
+    sub = static_world[::stride, ::stride, :3]
+    valid = (
+        np.isfinite(sub).all(axis=2)
+        & (np.abs(sub).sum(axis=2) > 0)
+        & (~static_exclude[::stride, ::stride])
+    )
+    scene_pts = sub[valid]
+
+    def evaluate(angles: tuple[int, ...], is_escape: bool):
+        best = None
+        standoffs = (0.012, 0.0)
+        for deg in angles:
+            dir_xy = _rotate_2d(u, deg)
+            rear_proj = float(
+                np.percentile((samples[:, :2] - body_xyz[:2]) @ dir_xy, 20)
+            )
+            edge_xy = body_xyz[:2] + rear_proj * dir_xy
+            closest = int(np.square(samples[:, :2] - edge_xy).sum(axis=1).argmin())
+            c_xy = samples[closest, :2]
+            fwd_obs = _forward_obstacles(
+                scene_pts, body_xyz[:2], dir_xy, fwd_floor, z_ceil
+            )
+            for standoff in standoffs:
+                contact = np.array([c_xy[0], c_xy[1], push_z])
+                pre = np.array(
+                    [
+                        c_xy[0] - standoff * dir_xy[0],
+                        c_xy[1] - standoff * dir_xy[1],
+                        push_z,
+                    ]
+                )
+                above = np.array([pre[0], pre[1], above_z])
+                yaw, overlap = choose_clear_yaw(
+                    static_world,
+                    [above, pre, contact],
+                    current_quat,
+                    exclude_mask=static_exclude,
+                    z_floor=z_floor,
+                    z_ceil=z_ceil,
+                )
+                score = (
+                    (overlap > 0, fwd_obs > 15, overlap, fwd_obs, abs(deg), -standoff)
+                    if is_escape
+                    else (overlap, fwd_obs > 15, abs(deg), -standoff)
+                )
+                if best is None or score < best[0]:
+                    best = (
+                        score,
+                        above,
+                        pre,
+                        contact,
+                        dir_xy,
+                        yaw,
+                        overlap,
+                        is_escape,
+                        fwd_obs,
+                    )
+        return best
+
+    rear_best = evaluate(_REAR_ANGLES_DEG, False)
+    assert rear_best is not None
+    if rear_best[6] > 0 or rear_best[8] > 15:
+        escape_best = evaluate(_ESCAPE_ANGLES_DEG, True)
+        if escape_best is not None and (escape_best[6], escape_best[8]) < (
+            rear_best[6],
+            rear_best[8],
+        ):
+            return escape_best[1:8]
+    return rear_best[1:8]
+
+
+def _project_pixel(
+    world_xyz: np.ndarray, calibration: dict[str, Any], shape: tuple[int, int]
+) -> list[int] | None:
+    extrinsic = np.asarray(calibration["extrinsic_cam2world"], dtype=float)
+    cam = extrinsic[:3, :3].T @ (world_xyz - extrinsic[:3, 3])
+    if cam[2] <= 0:
         return None
-
-    heading = 0.0
-    if current_quat is not None:
-        hand_x = Rotation.from_quat(current_quat).as_matrix()[:2, 0]
-        heading = np.arctan2(hand_x[1], hand_x[0])
-    offsets = (0, 15, -15, 30, -30, 45, -45, 60, -60, 75, -75, 90)
-    yaw_options = heading + np.deg2rad(offsets)
-    overlap = [top_down_palm_overlap(raised, yaw) for yaw in yaw_options]
-    best = int(np.argmin(overlap))
-    return float(yaw_options[best]), overlap[best]
+    proj = np.asarray(calibration["intrinsic_K"], dtype=float) @ cam
+    col, row = np.rint(proj[:2] / proj[2]).astype(int)
+    if 0 <= row < shape[0] and 0 <= col < shape[1]:
+        return [int(row), int(col)]
+    return None
 
 
-def _confirm_contact(
+def _refresh_body(
     context: SkillContext,
     observation: RGBDFrameRef,
-    body_point: list[int],
-    contact_point: list[int],
-    world: np.ndarray,
-) -> list[int] | str:
+    size: int,
+    prev_xyz: np.ndarray,
+    predicted_xyz: np.ndarray,
+    fallback_point: list[int],
+    body_desc: str | None,
+    init_area: int,
+    init_table_z: float,
+    init_rim_z: float,
+) -> tuple[np.ndarray, dict[str, Any]] | None:
+    primitives = context.primitives
+    rgb = primitives.env.render_camera("agentview", height=size, width=size)
+    world, cal = primitives.camera_world_map("agentview", size)
+    buf = BytesIO()
+    Image.fromarray(np.asarray(rgb[::-1], dtype=np.uint8)).save(buf, format="PNG")
+    image_bytes = buf.getvalue()
+
     sam3 = context.sam3_client
-    assert sam3 is not None
-    suffix = "_high" if observation.resolution == "high" else ""
-    image = context.state.load_bytes(
-        f"{observation.camera}{suffix}.png", step=observation.step
-    )
-    try:
-        body = sam3.segment(image, point=body_point)
-    except (RpcError, TimeoutError) as exc:
-        return f"Body segmentation failed: {exc}"
-    context.check_cancelled()
-    mask = body.mask
-    if (
-        not body.found
-        or mask is None
-        or mask.shape != world.shape[:2]
-        or not mask[tuple(body_point)]
-    ):
-        return "Mark a visible interior pixel on the moving body"
-    plausible = mask & np.isfinite(world).all(axis=2) & (np.abs(world).sum(axis=2) > 0)
-    pixels = np.argwhere(plausible)
-    if not pixels.size:
-        return "The selected body has no valid depth samples"
-    extent = np.ptp(pixels, axis=0)
-    if extent.min() > 64:
-        # Masks can include background at the silhouette. Use nearby interior depth.
-        inset = distance_transform_edt(np.pad(mask, 1))[1:-1, 1:-1]
-        interior = plausible & (inset >= extent.min() / 64)
-        if interior.any():
-            plausible = interior
-            pixels = np.argwhere(plausible)
-    if plausible[tuple(contact_point)]:
-        return contact_point
-    distances = np.square(pixels - contact_point).sum(axis=1)
-    closest = int(np.argmin(distances))
-    if distances[closest] > (extent @ extent) / 36:
-        return "Contact pixel is far from the moving body; choose a visible edge"
-    return pixels[closest].tolist()
+    if sam3 is None:
+        return None
+    pts = []
+    for xyz in (predicted_xyz, 0.5 * (prev_xyz + predicted_xyz), prev_xyz):
+        px = _project_pixel(xyz, cal, (size, size))
+        if px is not None and px not in pts:
+            pts.append(px)
+    if fallback_point not in pts:
+        pts.append(fallback_point)
+    candidates = list(pts)
+    base = pts[0] if pts else fallback_point
+    for dr, dc in ((-14, 0), (14, 0), (0, -14), (0, 14)):
+        r, c = base[0] + dr, base[1] + dc
+        if 0 <= r < size and 0 <= c < size and [r, c] not in candidates:
+            candidates.append([r, c])
+
+    def _valid_object(res: dict[str, Any]) -> bool:
+        area = int(res["mask"].sum())
+        rim_z = float(res["rim_z"])
+        return (
+            0.2 * init_area <= area <= 2.8 * init_area
+            and init_table_z + 0.008 <= rim_z <= init_rim_z + 0.045
+        )
+
+    for pt in candidates:
+        res = segment_body(
+            sam3,
+            context.state,
+            observation,
+            world,
+            point=pt,
+            image_bytes=image_bytes,
+            check_cancelled=context.check_cancelled,
+        )
+        if isinstance(res, dict) and _valid_object(res):
+            return world, res
+    if body_desc is not None:
+        res = segment_body(
+            sam3,
+            context.state,
+            observation,
+            world,
+            prompt=body_desc,
+            image_bytes=image_bytes,
+            check_cancelled=context.check_cancelled,
+        )
+        if isinstance(res, dict) and _valid_object(res):
+            return world, res
+    return None
 
 
-@tool(readonly=True, exclude=("context",))
+@tool(name="push", exclude=("context",))
 def push(
     observation: RGBDFrameRef,
-    contact_point: Annotated[list[int], Field(min_length=2, max_length=2)]
-    | None = None,
+    body_point: Annotated[list[int], Field(min_length=2, max_length=2)] | None = None,
+    goal_point: Annotated[list[int], Field(min_length=2, max_length=2)] | None = None,
     *,
-    contact: Annotated[str, Field(min_length=1, max_length=256, pattern=r"\S")]
+    body: Annotated[str, Field(min_length=1, max_length=256, pattern=r"\S")]
     | None = None,
-    points: dict[str, Annotated[list[int], Field(min_length=2, max_length=2)]]
+    goal: Annotated[str, Field(min_length=1, max_length=256, pattern=r"\S")]
     | None = None,
-    windows: dict[str, Annotated[list[int], Field(min_length=4, max_length=4)]]
-    | None = None,
-    obstacle_edge: Annotated[list[str], Field(min_length=2, max_length=2)]
-    | None = None,
+    max_strokes: Annotated[int, Field(ge=1, le=5)] = 3,
     context: SkillContext,
 ) -> ToolResult:
-    """Measure a visible contact for a push without moving the robot.
+    """Push a visible tabletop object to a target region in a closed loop.
 
-    In the first cell, mark the visible push edge and include points["body"]
-    on the object or panel to move. With SAM3, this validates the contact
-    and corrects nearby misses. Use the returned contact_xyz and contact_point.
-    Measure the reference edge, destination and a separate clear
-    descent area. If the destination reference needs segmentation, call
-    segment with its name and a fallback_point on its visible surface, then
-    measure it in the same cell. For "in front of", mark free support surface
-    outside the fixture's front edge. For a sliding panel, measure the
-    opening and fixed frame to infer its closing direction.
-
-    For low contact near an obstacle, approach from open space. If descending
-    beside a horizontal support, use a measured clear patch for the high
-    waypoint and descent. Keep the pushing finger above the support and
-    align it with the side or rim. Close the empty gripper with set_gripper.
-
-    For a top-down approach near an obstacle, use a returned
-    wrist_quaternions_xyzw candidate as move_pose(target_quat=...).
-    The wrist candidates minimize visible palm overlap at the contact.
-    When wrist_visible_overlap is nonzero, check the approach and select
-    a clearer contact or path if needed. To align to a chosen edge,
-    pass two separated measured point names as obstacle_edge.
-    Choose the turning path with clearance from the current wrist pose.
-    Compare final_dist_m and final_rotation_error_rad in log.result with
-    the requested tolerances. If the approach stalls, change the wrist
-    orientation or contact edge before repeating. A crowded contact edge
-    may require first moving the body into open space.
-
-    Group the measured approach and its checks in one cell. After initial
-    contact, verify displacement in the latest frame. If the wrist moved
-    and the body stopped following, locate its new edge and re-establish
-    contact before another push. Aim through the updated body's center
-    toward the goal. Check native termination.
+    Use in the first cell when a loose object needs sliding across a surface.
+    Automatically picks a clear wrist yaw, clears nearby obstacles, and re-aims
+    between strokes using fresh RGB-D observations. If status is
+    needs_continuation, inspect remaining_xy and re-call on the latest frame.
 
     Args:
-        observation: Current calibrated frame from the overview or last action.
-        contact_point: Visible [row, col] on the side or edge to push.
-        contact: Describe the contact surface when Molmo is connected. Pass
-            contact_point alone to retry with a confirmed pixel.
-        points: Named [row, col] pixels for task geometry on this frame.
-            Use "body" for a visible interior pixel on the object to move.
-        windows: Named [row_start, row_end, col_start, col_end] regions with
-            exclusive ends. Points and windows share up to 31 extra samples.
-        obstacle_edge: Names of two points on a horizontal obstacle edge in
-            points. Returns two top-down XYZW wrist quaternion candidates
-            with the palm's long axis parallel to the measured edge.
+        observation: Current calibrated agentview RGB-D frame reference.
+        body_point: Visible [row, col] inside the object to push.
+        goal_point: Visible [row, col] of the target support location.
+        body: Description of the moving object (used with Molmo).
+        goal: Description of the destination region (used with Molmo).
+        max_strokes: Maximum push-and-recenter cycles (default 3).
     """
     state, primitives = context.state, context.primitives
     env = primitives.env
-    record = state.latest_record()
-    if (
-        record is None
-        or env.terminated
-        or env.truncated
-        or observation.camera not in ("agentview", "wrist")
-        or observation.resolution not in ("high", "low")
-        or recorded_rgbd_frame(
-            state, record, observation.camera, observation.resolution
-        )
-        != observation
-    ):
-        return _localization_error(
-            "Use a current calibrated frame in an active episode"
-        )
-    if context.grounder is not None and contact is not None:
-        suffix = "_high" if observation.resolution == "high" else ""
-        image = state.load_bytes(
-            f"{observation.camera}{suffix}.png", step=observation.step
-        )
-        with Image.open(BytesIO(image)) as png:
-            size = png.size
-        try:
-            grounded = context.grounder.ground(image, contact)
-        except (RpcError, TimeoutError) as exc:
-            return _localization_error(f"Contact localization failed: {exc}")
-        context.check_cancelled()
-        if (
-            not grounded.found
-            or grounded.point_xy is None
-            or grounded.image_size != size
-            or not np.isfinite(grounded.point_xy).all()
-        ):
-            return _localization_error(
-                "Confirm the contact on this frame and retry with contact_point alone"
-            )
-        col, row = map(round, grounded.point_xy)
-        contact_point = [row, col]
-    if contact_point is None:
-        return _localization_error(
-            "Provide contact_point=[row, col] when Molmo is unavailable"
-            if context.grounder is None
-            else "Provide contact or contact_point=[row, col]"
-        )
-    if points is not None and "contact" in points:
-        return _localization_error("Use contact_point for the push contact pixel")
-    arrays: dict[str, np.ndarray] = {}
-    depth = probe_depth(
-        observation,
-        points={**(points or {}), "contact": contact_point},
-        windows=windows,
-        state=state,
-        arrays=arrays,
-    )
-    if depth.is_error:
-        return _localization_error(depth.data["error"])
-    measured = depth.data["points"]
-    contact_xyz = measured.pop("contact")
-    if isinstance(contact_xyz, dict):
-        return _localization_error(contact_xyz["error"])
+    validated = validate_active_frame(state, env, observation, cameras=("agentview",))
+    if isinstance(validated, str):
+        return _error_result("localize", validated)
+    record, world = validated
+
     suffix = "_high" if observation.resolution == "high" else ""
-    world = arrays[f"{observation.camera}_world{suffix}.npz"]
-    original_contact = contact_point
-    if context.sam3_client is not None and "body" in measured:
-        if isinstance(measured["body"], dict):
-            return _localization_error(measured["body"]["error"])
-        confirmed = _confirm_contact(
-            context, observation, points["body"], contact_point, world
-        )
-        if isinstance(confirmed, str):
-            return _localization_error(confirmed)
-        if confirmed != contact_point:
-            contact_point = confirmed
-            projected = back_project(
-                row=confirmed[0],
-                col=confirmed[1],
-                step=observation.step,
-                camera=observation.camera,
-                resolution=observation.resolution,
-                state=state,
-                arrays=arrays,
-            )
-            if projected.is_error:
-                return _localization_error(projected.data["error"])
-            contact_xyz = projected.data["world_xyz"]
-    result = {
-        "observation": depth.data["observation"],
-        "contact_xyz": contact_xyz,
-        "contact_point": contact_point,
-    }
-    if contact_point != original_contact:
-        result["original_contact_point"] = original_contact
-    if points:
-        result["points"] = measured
-    if windows:
-        result["windows"] = depth.data["windows"]
-    yaw = None
-    if obstacle_edge is not None:
-        start, end = (measured.get(name) for name in obstacle_edge)
-        if isinstance(start, list) and isinstance(end, list):
-            dx, dy = np.subtract(end[:2], start[:2])
-            if dx != 0 or dy != 0:
-                yaw = np.arctan2(dx, -dy)
-        if yaw is None:
-            result["wrist_alignment_error"] = (
-                "Choose two measured edge points with distinct world XY positions"
-            )
-    else:
-        estimate = _depth_wrist_yaw(
-            world, contact_xyz, record.state.get("robot0_eef_quat")
-        )
-        if estimate is not None:
-            yaw, result["wrist_visible_overlap"] = estimate
-    if yaw is not None:
-        rotations = Rotation.from_euler("xz", [[np.pi, yaw], [np.pi, yaw + np.pi]])
-        result["wrist_quaternions_xyzw"] = rotations.as_quat().tolist()
-    return ToolResult(
-        data=result,
-        capture_observation=False,
+    image_bytes = state.load_bytes(
+        f"{observation.camera}{suffix}.png", step=observation.step
     )
+    img_size = (world.shape[1], world.shape[0])
+    if context.grounder is not None:
+        if body_point is None and body is not None:
+            res = _ground_point(context, image_bytes, img_size, body, "body")
+            if isinstance(res, str):
+                return _error_result("localize", res)
+            body_point = res
+        if goal_point is None and goal is not None:
+            res = _ground_point(context, image_bytes, img_size, goal, "goal")
+            if isinstance(res, str):
+                return _error_result("localize", res)
+            goal_point = res
+    if body_point is None or goal_point is None:
+        return _error_result(
+            "localize",
+            "Provide body_point and goal_point"
+            if context.grounder is None
+            else "Provide body/goal or body_point/goal_point",
+        )
+
+    gr, gc = goal_point
+    h, w = world.shape[:2]
+    if not (0 <= gr < h and 0 <= gc < w):
+        return _error_result("localize", "goal_point is outside the image")
+    g_patch = world[max(0, gr - 2) : gr + 3, max(0, gc - 2) : gc + 3].reshape(-1, 3)
+    g_valid = g_patch[
+        np.isfinite(g_patch).all(axis=1) & (np.abs(g_patch).sum(axis=1) > 0)
+    ]
+    if not g_valid.size:
+        return _error_result("localize", "goal_point has no valid depth")
+    goal_xyz = np.median(g_valid.astype(np.float64), axis=0)
+
+    body_info: dict[str, Any] | str
+    if context.sam3_client is not None:
+        body_info = segment_body(
+            context.sam3_client,
+            state,
+            observation,
+            world,
+            point=body_point,
+            image_bytes=image_bytes,
+            check_cancelled=context.check_cancelled,
+        )
+    else:
+        body_info = _patch_body(world, body_point)
+    if isinstance(body_info, str):
+        return _error_result("localize", body_info)
+
+    static_world = world
+    static_exclude = body_info["mask"]
+    initial_table_z = float(body_info["table_z"])
+    initial_rim_z = float(body_info["rim_z"])
+    initial_area = int(body_info["mask"].sum())
+    strokes: list[dict[str, Any]] = []
+    started = monotonic()
+    phase = "approach"
+    error_msg: str | None = None
+    primitives.set_gripper(gripper=1.0, steps=8)
+    if env.terminated or env.truncated:
+        return ToolResult(
+            data={
+                "status": "succeeded" if env.terminated else "truncated",
+                "phase": "approach",
+                "terminated": env.terminated,
+                "truncated": env.truncated,
+                "strokes": strokes,
+            }
+        )
+
+    for stroke_idx in range(max_strokes):
+        if stroke_idx > 0 and monotonic() - started > 150.0:
+            break
+        body_info["table_z"] = initial_table_z
+        body_xyz = body_info["body_xyz"]
+        remaining = goal_xyz[:2] - body_xyz[:2]
+        dist = float(np.linalg.norm(remaining))
+        if dist < 0.030:
+            break
+        raw_now = env.raw_obs()
+        cur_eef = np.asarray(raw_now["robot0_eef_pos"], dtype=float)
+        cur_quat = raw_now.get("robot0_eef_quat")
+        above, pre, contact, dir_xy, yaw, overlap, is_escape = _plan_stroke(
+            static_world, static_exclude, body_info, goal_xyz, cur_quat
+        )
+        phase = "approach"
+        # Translate in <=0.20 m hops at high carry height before descending or turning wrist.
+        carry_z = max(float(cur_eef[2]), float(above[2]))
+        if cur_eef[2] < carry_z - 0.02:
+            primitives.move_to(
+                xyz=[float(cur_eef[0]), float(cur_eef[1]), carry_z],
+                gripper=1.0,
+                tol=0.018,
+                step_clip=0.025,
+                max_steps=40,
+            )
+            if env.terminated or env.truncated:
+                break
+        xy_delta = above[:2] - cur_eef[:2]
+        xy_dist = float(np.linalg.norm(xy_delta))
+        if xy_dist > 0.20:
+            hops = int(np.ceil(xy_dist / 0.20))
+            for i in range(1, hops):
+                frac = i / hops
+                wp = [
+                    float(cur_eef[0] + frac * xy_delta[0]),
+                    float(cur_eef[1] + frac * xy_delta[1]),
+                    carry_z,
+                ]
+                primitives.move_to(
+                    xyz=wp, gripper=1.0, tol=0.025, step_clip=0.030, max_steps=35
+                )
+                if env.terminated or env.truncated:
+                    break
+            if env.terminated or env.truncated:
+                break
+        above_high = [float(above[0]), float(above[1]), carry_z]
+        above_res = move_pose_clear(
+            primitives,
+            above_high,
+            yaw,
+            gripper=1.0,
+            tol=0.015,
+            ori_tol=0.12,
+            step_clip=0.025,
+        )
+        stroke_log: dict[str, Any] = {
+            "stroke": stroke_idx,
+            "escape": is_escape,
+            "overlap": overlap,
+            "above_dist_m": above_res["final_dist_m"],
+        }
+        if env.terminated or env.truncated:
+            strokes.append(stroke_log)
+            break
+        if above_res["final_dist_m"] > 0.035:
+            error_msg = "Above waypoint stalled before descent"
+            strokes.append(stroke_log)
+            break
+
+        pre_res = primitives.move_to(
+            xyz=pre.tolist(), gripper=1.0, tol=0.012, step_clip=0.020, max_steps=60
+        ).data
+        stroke_log["pre_dist_m"] = pre_res["final_dist_m"]
+        if env.terminated or env.truncated:
+            strokes.append(stroke_log)
+            break
+        if pre_res["final_dist_m"] > 0.020:
+            error_msg = "Descent to pre-contact stalled near obstacle"
+            strokes.append(stroke_log)
+            break
+
+        phase = "push"
+        push_dist = 0.095 if is_escape else min(dist + 0.030, 0.180)
+        push_end = contact + np.array(
+            [dir_xy[0] * push_dist, dir_xy[1] * push_dist, 0.0]
+        )
+        push_res = primitives.move_to(
+            xyz=push_end.tolist(), gripper=1.0, tol=0.010, step_clip=0.018, max_steps=70
+        ).data
+        stroke_log["push_dist_m"] = push_res["final_dist_m"]
+        stroke_log["stalled"] = push_res.get("stalled", False)
+        strokes.append(stroke_log)
+        if env.terminated or env.truncated:
+            break
+
+        if stroke_idx + 1 < max_strokes and context.sam3_client is not None:
+            cur_eef = np.asarray(push_res["final_eef_pos"], dtype=float)
+            predicted = body_xyz.copy()
+            predicted[:2] += cur_eef[:2] - pre[:2]
+            retreat_z = max(cur_eef[2] + 0.14, initial_table_z + 0.23)
+            rx = float(cur_eef[0] - 0.10 * dir_xy[0])
+            ry = float(cur_eef[1] - 0.10 * dir_xy[1])
+            primitives.move_to(
+                xyz=[rx, ry, retreat_z],
+                gripper=1.0,
+                tol=0.022,
+                step_clip=0.030,
+                max_steps=35,
+            )
+            if env.terminated or env.truncated:
+                break
+            refreshed = _refresh_body(
+                context,
+                observation,
+                world.shape[0],
+                body_xyz,
+                predicted,
+                body_point,
+                body,
+                initial_area,
+                initial_table_z,
+                initial_rim_z,
+            )
+            if refreshed is None:
+                error_msg = "Lost visual tracking of body after stroke"
+                break
+            world, body_info = refreshed
+            stroke_log["new_body_xyz"] = body_info["body_xyz"].round(4).tolist()
+
+    final_body = body_info["body_xyz"]
+    final_rem = (goal_xyz[:2] - final_body[:2]).round(4).tolist()
+    status = "succeeded" if env.terminated else "needs_continuation"
+    if env.truncated and not env.terminated:
+        status = "truncated"
+    data: dict[str, Any] = {
+        "status": status,
+        "phase": phase,
+        "body_xyz": final_body.round(4).tolist(),
+        "goal_xyz": goal_xyz.round(4).tolist(),
+        "remaining_xy": final_rem,
+        "strokes": strokes,
+        "terminated": env.terminated,
+        "truncated": env.truncated,
+    }
+    if error_msg and not env.terminated:
+        data["error"] = error_msg
+        data["next_hint"] = (
+            "Re-call push from the latest frame or clear blocking obstacles."
+        )
+    elif status == "needs_continuation":
+        data["next_hint"] = (
+            "Re-call push on the latest agentview frame to finish remaining_xy."
+        )
+    return ToolResult(data=data)
 
 
 def bind_push(context: SkillContext) -> SkillBinding:
-    """Bind the push skill to the current session's robot tools."""
-    guide = PIXEL_CONTACT if context.grounder is None else SEMANTIC_CONTACT
+    """Bind the closed-loop push skill to the session's robot tools."""
+    guide = PIXEL_PUSH_INPUT if context.grounder is None else SEMANTIC_PUSH_INPUT
     return SkillBinding(
         replace(
             push.with_handler(partial(push, context=context)),

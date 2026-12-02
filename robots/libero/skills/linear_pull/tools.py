@@ -24,11 +24,17 @@ from pydantic import Field
 from scipy.spatial.transform import Rotation
 
 from components.tools.rgbd.observation import RGBDFrameRef
+from robots.libero.skills.common import move_pose_clear
 from robots.libero.skills.linear_pull.prompts import (
+    CLOSE_PANEL_CAPABILITY,
+    LINEAR_CLOSE,
     LINEAR_PULL,
     LINEAR_PULL_CAPABILITY,
     PIXEL_HANDLE_INPUT,
+    PIXEL_PANEL_INPUT,
+    SEMANTIC_CLOSE,
     SEMANTIC_HANDLE_INPUT,
+    SEMANTIC_PANEL_INPUT,
     SEMANTIC_PULL,
 )
 from robots.libero.skills.registry import SkillBinding, SkillContext
@@ -445,19 +451,6 @@ class LinearPullSkill:
                 }
             return ToolResult(data=data)
 
-        move = primitives.move_to(
-            xyz=ready.tolist(),
-            gripper=-1,
-            tol=0.012,
-            step_clip=0.018,
-            max_steps=100,
-        ).data
-        moves.append({"stage": stage, **move})
-        if env.terminated or env.truncated:
-            return outcome()
-        if move["final_dist_m"] > 0.015:
-            return outcome("Clearance waypoint did not converge")
-
         def approach(
             waypoints: tuple[tuple[str, np.ndarray, float], ...],
             *,
@@ -469,23 +462,24 @@ class LinearPullSkill:
                 xyz=ready.tolist(),
                 target_quat=quat,
                 gripper=-1,
-                tol=0.006,
+                tol=0.008,
                 ori_tol=0.08,
-                step_clip=0.018,
-                max_steps=120,
+                step_clip=0.025,
+                max_steps=100,
             ).data
             moves.append({"stage": stage, **move})
             if env.terminated or env.truncated:
                 return None
-            if move["final_dist_m"] > 0.008 or move["final_rotation_error_rad"] > 0.10:
+            if move["final_dist_m"] > 0.012 or move["final_rotation_error_rad"] > 0.10:
                 return "Wrist orientation did not converge"
-            for stage, target, tolerance in waypoints:
+            for idx, (stage, target, tolerance) in enumerate(waypoints):
+                clip = 0.009 if idx + 1 == len(waypoints) else 0.015
                 move = primitives.move_to(
                     xyz=target.tolist(),
                     gripper=-1,
                     tol=0.006,
-                    step_clip=0.008,
-                    max_steps=100,
+                    step_clip=clip,
+                    max_steps=80,
                 ).data
                 moves.append({"stage": stage, **move})
                 if env.terminated or env.truncated:
@@ -585,13 +579,14 @@ class LinearPullSkill:
 
         phase = "pull"
         stage = "translate"
-        for travel in np.linspace(0.035, travel_m, num=4):
+        stops = (0.045, travel_m) if travel_m > 0.06 else (travel_m,)
+        for travel in stops:
             target = grasp + travel * axis
             move = primitives.move_to(
                 xyz=target.tolist(),
                 gripper=1,
                 tol=0.010,
-                step_clip=0.008,
+                step_clip=0.012,
                 max_steps=90,
             ).data
             moves.append({"stage": stage, **move})
@@ -666,6 +661,281 @@ class LinearPullSkill:
             return None
         return observed
 
+    @tool(name="close_panel")
+    def close_panel(
+        self,
+        observation: RGBDFrameRef,
+        panel: Annotated[str, Field(min_length=1, max_length=256, pattern=r"\S")]
+        | None = None,
+        panel_point: Annotated[list[int], Field(min_length=2, max_length=2)]
+        | None = None,
+        face_point: Annotated[list[int], Field(min_length=2, max_length=2)]
+        | None = None,
+        travel_m: Annotated[float, Field(ge=0.04, le=0.25)] = 0.20,
+    ) -> ToolResult:
+        """Close a visible sliding panel or drawer by pushing its front face inward.
+
+        Args:
+            observation: Current calibrated agentview RGB-D frame reference.
+            panel: Describe the sliding front when using Molmo.
+            panel_point: Confirmed [row, col] on the sliding front or handle.
+            face_point: Optional [row, col] on the flat front face if ambiguous.
+            travel_m: Upper bound on inward push distance in metres.
+        """
+        world = self._current_world(observation)
+        if isinstance(world, ToolResult):
+            return world
+        if self._grounder is not None and panel is not None:
+            suffix = "_high" if observation.resolution == "high" else ""
+            image = self._state.load_bytes(
+                f"agentview{suffix}.png", step=observation.step
+            )
+            try:
+                grounded = self._grounder.ground(image, panel)
+            except (RpcError, TimeoutError) as exc:
+                return self._localization_error(f"Panel localization failed: {exc}")
+            height, width = world.shape[:2]
+            if (
+                not grounded.found
+                or grounded.point_xy is None
+                or grounded.image_size != (width, height)
+                or not np.isfinite(grounded.point_xy).all()
+            ):
+                return self._localization_error(
+                    "Confirm the panel on this frame and retry with panel_point alone"
+                )
+            col, row = map(round, grounded.point_xy)
+            panel_point = [row, col]
+        elif panel_point is None:
+            return self._localization_error(
+                "Provide panel_point=[row, col] when Molmo is unavailable"
+                if self._grounder is None
+                else "Provide panel or panel_point=[row, col]"
+            )
+        return self._close_from_pixels(world, panel_point, face_point, travel_m)
+
+    def _close_from_pixels(
+        self,
+        world: np.ndarray,
+        panel_point: list[int],
+        face_point: list[int] | None,
+        travel_m: float,
+    ) -> ToolResult:
+        env = self._primitives.env
+        eef_pos = np.asarray(env.raw_obs()["robot0_eef_pos"], dtype=float)
+        cam_pos = eef_pos
+        try:
+            meta = self._state.load(
+                "agentview_metadata.json", step=self._state.latest_step
+            )
+            cam_pos = np.asarray(meta["extrinsic_cam2world"], dtype=float)[:3, 3]
+        except Exception:
+            pass
+
+        geometry: PullGeometry | None = None
+        try:
+            geometry = measure_pull_geometry(world, panel_point, face_point)
+        except ValueError:
+            if face_point is None:
+                nearby = _nearby_handle(world, panel_point)
+                if nearby is not None:
+                    _, geometry = nearby
+        if geometry is None:
+            r = max(3, world.shape[0] // 80)
+            h, w = world.shape[:2]
+            anchors = [panel_point] + ([face_point] if face_point is not None else [])
+            candidates = []
+            for pr, pc in anchors:
+                for dr in (-2 * r, 0, 2 * r):
+                    for dc in (-2 * r, 0, 2 * r):
+                        rr, cc = pr + dr, pc + dc
+                        if not (0 <= rr < h and 0 <= cc < w):
+                            continue
+                        patch = _finite(_patch(world, [rr, cc], r))
+                        if len(patch) < 12:
+                            continue
+                        surf = np.median(patch, axis=0)
+                        patch = patch[np.linalg.norm(patch - surf, axis=1) < 0.06]
+                        if len(patch) < 12:
+                            continue
+                        _, scale, basis = np.linalg.svd(
+                            patch - patch.mean(axis=0), full_matrices=False
+                        )
+                        ax = basis[-1].astype(float)
+                        if abs(ax[2]) <= 0.20 and scale[1] >= 2.5 * scale[2]:
+                            ax[2] = 0.0
+                            ax /= np.linalg.norm(ax)
+                            if float((cam_pos[:2] - surf[:2]) @ ax[:2]) < 0:
+                                ax = -ax
+                            candidates.append((surf, ax))
+            if candidates:
+                axes = np.stack([c[1] for c in candidates])
+                agree = (axes @ axes.T) > 0.97
+                best = int(agree.sum(axis=1).argmax())
+                keep = agree[best]
+                ax = np.median(axes[keep], axis=0)
+                ax /= np.linalg.norm(ax)
+                surf = np.median([c[0] for c, k in zip(candidates, keep) if k], axis=0)
+                geometry = PullGeometry(surf, surf, ax, 0.0)
+        if geometry is None:
+            return self._localization_error(
+                "Could not fit vertical front plane; pick a clear flat panel_point"
+            )
+
+        axis = geometry.axis.copy()
+        if float((cam_pos[:2] - geometry.surface[:2]) @ axis[:2]) < 0:
+            axis = -axis
+        up = np.array([0.0, 0.0, 1.0])
+        yaw = float(np.arctan2(axis[1], axis[0]))
+
+        anchor = geometry.surface.copy()
+        anchor[2] = float(geometry.handle[2])
+        ready = anchor + 0.085 * axis + 0.08 * up
+        pre_contact = anchor + 0.045 * axis
+        front_bands = _front_band_shifts(world, geometry, 0.0)
+
+        moves = []
+        self._primitives.set_gripper(gripper=1.0, steps=8)
+        if env.terminated or env.truncated:
+            return ToolResult(
+                data={
+                    "phase": "approach",
+                    "moves": moves,
+                    "terminated": env.terminated,
+                    "truncated": env.truncated,
+                }
+            )
+        carry_z = max(float(eef_pos[2]), float(ready[2]))
+        xy_delta = ready[:2] - eef_pos[:2]
+        if float(np.linalg.norm(xy_delta)) > 0.20:
+            hops = max(1, int(np.ceil(float(np.linalg.norm(xy_delta)) / 0.20)))
+            for frac in np.linspace(1.0 / hops, 1.0, hops):
+                self._primitives.move_to(
+                    xyz=[
+                        float(eef_pos[0] + frac * xy_delta[0]),
+                        float(eef_pos[1] + frac * xy_delta[1]),
+                        carry_z,
+                    ],
+                    gripper=1.0,
+                    tol=0.018,
+                    step_clip=0.025,
+                    max_steps=60,
+                )
+                if env.terminated or env.truncated:
+                    break
+            if env.terminated or env.truncated:
+                return ToolResult(
+                    data={
+                        "status": "succeeded" if env.terminated else "truncated",
+                        "phase": "approach",
+                        "moves": moves,
+                        "terminated": env.terminated,
+                        "truncated": env.truncated,
+                    }
+                )
+        move = move_pose_clear(
+            self._primitives,
+            ready,
+            yaw,
+            gripper=1.0,
+            tol=0.012,
+            ori_tol=0.10,
+            step_clip=0.025,
+            max_steps=100,
+        )
+        moves.append({"stage": "ready", **move})
+        if env.terminated or env.truncated or move["final_dist_m"] > 0.025:
+            return ToolResult(
+                data={
+                    "phase": "approach",
+                    "stage": "ready",
+                    "moves": moves,
+                    "terminated": env.terminated,
+                    "truncated": env.truncated,
+                    **(
+                        {}
+                        if env.terminated
+                        else {"error": "Close approach did not converge"}
+                    ),
+                }
+            )
+        move = self._primitives.move_to(
+            xyz=pre_contact.tolist(),
+            gripper=1.0,
+            tol=0.010,
+            step_clip=0.015,
+            max_steps=80,
+        ).data
+        moves.append({"stage": "align", **move})
+        if env.terminated or env.truncated or move["final_dist_m"] > 0.025:
+            return ToolResult(
+                data={
+                    "phase": "approach",
+                    "stage": "align",
+                    "moves": moves,
+                    "terminated": env.terminated,
+                    "truncated": env.truncated,
+                    **(
+                        {}
+                        if env.terminated
+                        else {"error": "Could not align in front of panel"}
+                    ),
+                }
+            )
+
+        observed_inward = 0.0
+        for travel in (0.06, travel_m):
+            target = anchor - travel * axis
+            move = self._primitives.move_to(
+                xyz=target.tolist(),
+                gripper=1.0,
+                tol=0.010,
+                step_clip=0.012,
+                max_steps=90,
+            ).data
+            moves.append({"stage": "push", **move})
+            if env.terminated or env.truncated:
+                break
+            expected_pos = float(
+                (np.asarray(move["final_eef_pos"]) - geometry.surface) @ axis
+            )
+            world_now, _ = self._primitives.camera_world_map("agentview", 512)
+            measured = _front_band_shifts(world_now, geometry, expected_pos)
+            shifts = [
+                front_bands[lvl] - s
+                for lvl, s in measured.items()
+                if lvl in front_bands and front_bands[lvl] - s >= 0.010
+            ]
+            if shifts:
+                observed_inward = float(np.mean(shifts))
+            if move.get("stalled") and -expected_pos >= 0.04:
+                break
+
+        if not (env.terminated or env.truncated):
+            retreat = (
+                np.asarray(env.raw_obs()["robot0_eef_pos"], dtype=float)
+                + 0.06 * axis
+                + 0.06 * up
+            )
+            self._primitives.move_to(
+                xyz=retreat.tolist(),
+                gripper=1.0,
+                tol=0.015,
+                step_clip=0.025,
+                max_steps=50,
+            )
+        return ToolResult(
+            data={
+                "status": "succeeded" if env.terminated else "needs_continuation",
+                "phase": "close",
+                "panel_point": panel_point,
+                "observed_inward_m": round(observed_inward, 4),
+                "moves": moves,
+                "terminated": env.terminated,
+                "truncated": env.truncated,
+            }
+        )
+
 
 def bind_pull(context: SkillContext) -> SkillBinding:
     """Bind the linear pull tool and describe its active localization inputs."""
@@ -677,4 +947,17 @@ def bind_pull(context: SkillContext) -> SkillBinding:
     return SkillBinding(
         replace(skill.pull, description=guide.strip()),
         f"{LINEAR_PULL_CAPABILITY} {inputs}",
+    )
+
+
+def bind_close_panel(context: SkillContext) -> SkillBinding:
+    """Bind the close_panel skill to the current session's robot tools."""
+    skill = LinearPullSkill(
+        context.state, context.primitives, grounder=context.grounder
+    )
+    guide = LINEAR_CLOSE if context.grounder is None else SEMANTIC_CLOSE
+    inputs = PIXEL_PANEL_INPUT if context.grounder is None else SEMANTIC_PANEL_INPUT
+    return SkillBinding(
+        replace(skill.close_panel, description=guide.strip()),
+        f"{CLOSE_PANEL_CAPABILITY} {inputs}",
     )

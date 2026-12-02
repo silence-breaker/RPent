@@ -130,12 +130,18 @@ def _corridor_samples(
     world: np.ndarray,
     waypoints: Sequence[Sequence[float]],
     exclude_mask: np.ndarray | None,
+    z_floor: float | None = None,
+    z_ceil: float | None = None,
 ) -> tuple[np.ndarray, list[np.ndarray]]:
-    stride = max(1, min(world.shape[:2]) // 512)
+    stride = max(1, min(world.shape[:2]) // 256)
     sub_world = world[::stride, ::stride, :3]
     valid = np.isfinite(sub_world).all(axis=2) & (np.abs(sub_world).sum(axis=2) > 0)
     if exclude_mask is not None:
         valid &= ~exclude_mask[::stride, ::stride]
+    if z_floor is not None:
+        valid &= sub_world[..., 2] > z_floor
+    if z_ceil is not None:
+        valid &= sub_world[..., 2] < z_ceil
     scene_pts = sub_world[valid]
     pts_list = [np.asarray(wp, dtype=np.float64) for wp in waypoints]
     expanded: list[np.ndarray] = []
@@ -151,17 +157,17 @@ def _overlap_for_yaw(
     expanded: list[np.ndarray],
     yaw: float,
     z_floor: float | None,
+    z_ceil: float | None,
 ) -> int:
     if not scene_pts.size:
         return 0
     total = 0
     for wp in expanded:
-        min_z = z_floor if z_floor is not None else float(wp[2]) + 0.030
         rel = scene_pts - wp
-        raised = rel[
-            (np.abs(rel[:, :2]).max(axis=1) < 0.13) & (scene_pts[:, 2] > min_z),
-            :2,
-        ]
+        near = np.abs(rel[:, :2]).max(axis=1) < 0.13
+        if z_floor is None:
+            near &= scene_pts[:, 2] > float(wp[2]) + 0.030
+        raised = rel[near, :2]
         if raised.size:
             total += top_down_palm_overlap(raised, yaw)
     return int(total)
@@ -174,10 +180,13 @@ def corridor_palm_overlap(
     *,
     exclude_mask: np.ndarray | None = None,
     z_floor: float | None = None,
+    z_ceil: float | None = None,
 ) -> int:
     """Count raised obstacle points inside the Panda palm along a waypoint corridor."""
-    scene_pts, expanded = _corridor_samples(world, waypoints, exclude_mask)
-    return _overlap_for_yaw(scene_pts, expanded, yaw, z_floor)
+    scene_pts, expanded = _corridor_samples(
+        world, waypoints, exclude_mask, z_floor, z_ceil
+    )
+    return _overlap_for_yaw(scene_pts, expanded, yaw, z_floor, z_ceil)
 
 
 def choose_clear_yaw(
@@ -187,6 +196,7 @@ def choose_clear_yaw(
     *,
     exclude_mask: np.ndarray | None = None,
     z_floor: float | None = None,
+    z_ceil: float | None = None,
 ) -> tuple[float, int]:
     """Select the top-down wrist yaw with minimal obstacle overlap across the corridor."""
     heading = 0.0
@@ -195,9 +205,12 @@ def choose_clear_yaw(
         heading = float(np.arctan2(hand_x[1], hand_x[0]))
     offsets = (0, 15, -15, 30, -30, 45, -45, 60, -60, 75, -75, 90)
     yaw_options = [float(heading + np.deg2rad(off)) for off in offsets]
-    scene_pts, expanded = _corridor_samples(world, waypoints, exclude_mask)
+    scene_pts, expanded = _corridor_samples(
+        world, waypoints, exclude_mask, z_floor, z_ceil
+    )
     overlaps = [
-        _overlap_for_yaw(scene_pts, expanded, yaw, z_floor) for yaw in yaw_options
+        _overlap_for_yaw(scene_pts, expanded, yaw, z_floor, z_ceil)
+        for yaw in yaw_options
     ]
     best = int(np.argmin(overlaps))
     return yaw_options[best], overlaps[best]
