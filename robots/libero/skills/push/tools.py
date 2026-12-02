@@ -69,19 +69,24 @@ def push(
     outside the fixture's front edge. For a sliding panel, measure the
     opening and fixed frame to infer its closing direction.
 
-    Choose a descent window on clear support surface with room for the
-    wrist and gripper. Use its measured median XY for both the high waypoint
-    and the descent. Cross above obstacles at clearance height before
-    lowering. Close the empty gripper with set_gripper and enter laterally
-    with move_to or move_pose. For a thin object, align the finger with its
-    side or rim, above the support surface. When the intended pushing edge
-    is crowded, use an accessible edge to first move the body into free space.
+    For low contact near an obstacle, approach from open space. If descending
+    beside a horizontal support, use a measured clear patch for the high
+    waypoint and descent. Keep the pushing finger above the support and
+    align it with the side or rim. Close the empty gripper with set_gripper.
 
-    Group the measured approach in one cell. If final_dist_m in log.result
-    exceeds tolerance, stop and update the descent area or wrist pose
-    before another attempt. After initial contact, verify displacement in
-    the latest frame. Aim the next push from the body's updated position
-    through its center toward the goal. Check native termination.
+    Near an obstacle edge, measure two points along the edge in the same
+    batch. For a top-down wrist, align the long palm axis (tool local Y)
+    with the edge and the short axis (local X) across it. Use move_pose
+    with an XYZW quaternion to change orientation and position together.
+    Compare final_dist_m and final_rotation_error_rad in log.result with
+    the requested tolerances. If the approach stalls, change the wrist
+    orientation or contact edge before repeating. A crowded contact edge
+    may require first moving the body into open space.
+
+    Group the measured approach and its checks in one cell. After initial
+    contact, verify displacement in the latest frame. Aim the next push
+    from the updated contact through the body's center toward the goal.
+    Check native termination.
 
     Args:
         observation: Current calibrated frame from the overview or last action.
