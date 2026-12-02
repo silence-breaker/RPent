@@ -967,6 +967,63 @@ def test_push_returns_wrist_orientations_aligned_with_measured_obstacle(tmp_path
         assert "wrist_quaternions_xyzw" not in invalid
 
 
+@pytest.mark.parametrize(
+    ("contact", "expected"),
+    [([7, 5], [7, 5]), ([7, 4], [7, 5]), ([0, 0], None)],
+)
+def test_push_checks_contact_against_the_body_mask(tmp_path, contact, expected):
+    state = EnvState(tmp_path)
+    mask = np.zeros((16, 16), dtype=bool)
+    mask[5:12, 5:12] = True
+    world = np.full((16, 16, 3), 0.2)
+    world[mask, 2] += 0.02
+    with state.record_step(state={}, extras={"episode_id": "push"}):
+        state.save("agentview_high.png", np.zeros((16, 16, 3), dtype=np.uint8))
+        state.save("agentview_world_high.npz", world)
+
+    def segment(image, *, point):
+        assert point == [8, 8]
+        assert image == state.load_bytes("agentview_high.png", step=0)
+        return Sam3Result(found=True, mask=mask)
+
+    sam3 = SimpleNamespace(segment=segment)
+    robot = Toolkit(state=state, memory=None, dashboard_events=NullDashboardEventSink())
+    primitives = toolkit.libero_tools.LiberoPrimitives(
+        env=SimpleNamespace(terminated=False, truncated=False),
+        model=None,
+        sam3_client=sam3,
+        check_cancelled=robot.raise_if_cancelled,
+    )
+    robot.add_tool(
+        bind_push(
+            SkillContext(state, primitives, sam3, None, robot.raise_if_cancelled)
+        ).tool
+    )
+    result = robot.execute_tool(
+        "push",
+        {
+            "observation": {
+                "episode": "push",
+                "step": 0,
+                "camera": "agentview",
+                "resolution": "high",
+            },
+            "contact_point": contact,
+            "points": {"body": [8, 8]},
+        },
+    )
+    if expected is None:
+        assert result.is_error
+        assert "far from the moving body" in result.data["error"]
+    else:
+        assert not result.is_error
+        assert result.data["contact_point"] == expected
+        assert result.data["contact_xyz"] == [0.2, 0.2, 0.22]
+        if contact != expected:
+            assert result.data["original_contact_point"] == contact
+    assert state.latest_step == 0
+
+
 def test_push_uses_visible_depth_to_avoid_obstacle_without_edge_input(tmp_path):
     from scipy.spatial.transform import Rotation
 

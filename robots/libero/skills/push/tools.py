@@ -29,6 +29,7 @@ from scipy.spatial.transform import Rotation
 from components.tools.rgbd.observation import RGBDFrameRef
 from robots.libero.skills.registry import SkillBinding, SkillContext
 from robots.libero.tools import (
+    back_project,
     probe_depth,
     recorded_rgbd_frame,
     top_down_palm_overlap,
@@ -37,8 +38,8 @@ from rpent.tools import ToolResult, tool
 from rpent.utils.rpc import RpcError
 
 PUSH_CAPABILITY = (
-    "For a push, mark the contact and clear descent on the current image. "
-    "Use the measured contact and any wrist orientation candidates."
+    "For a push, mark the contact and a point inside the moving body on "
+    "the current image. Use the validated contact and wrist candidates."
 )
 PIXEL_CONTACT = "Pass contact_point=[row, col] on the side or edge to push."
 SEMANTIC_CONTACT = "Describe the side or edge to push with contact."
@@ -73,6 +74,47 @@ def _depth_wrist_yaw(
     return float(yaw_options[best]), overlap[best]
 
 
+def _confirm_contact(
+    context: SkillContext,
+    observation: RGBDFrameRef,
+    body_point: list[int],
+    contact_point: list[int],
+    world: np.ndarray,
+) -> list[int] | str:
+    sam3 = context.sam3_client
+    assert sam3 is not None
+    suffix = "_high" if observation.resolution == "high" else ""
+    image = context.state.load_bytes(
+        f"{observation.camera}{suffix}.png", step=observation.step
+    )
+    try:
+        body = sam3.segment(image, point=body_point)
+    except (RpcError, TimeoutError) as exc:
+        return f"Body segmentation failed: {exc}"
+    context.check_cancelled()
+    mask = body.mask
+    if (
+        not body.found
+        or mask is None
+        or mask.shape != world.shape[:2]
+        or not mask[tuple(body_point)]
+    ):
+        return "Mark a visible interior pixel on the moving body"
+    if mask[tuple(contact_point)]:
+        return contact_point
+
+    plausible = mask & np.isfinite(world).all(axis=2) & (np.abs(world).sum(axis=2) > 0)
+    pixels = np.argwhere(plausible)
+    if not pixels.size:
+        return "The selected body has no valid depth samples"
+    distances = np.square(pixels - contact_point).sum(axis=1)
+    closest = int(np.argmin(distances))
+    extent = np.ptp(pixels, axis=0)
+    if distances[closest] > (extent @ extent) / 36:
+        return "Contact pixel is far from the moving body; choose a visible edge"
+    return pixels[closest].tolist()
+
+
 @tool(readonly=True, exclude=("context",))
 def push(
     observation: RGBDFrameRef,
@@ -91,8 +133,10 @@ def push(
 ) -> ToolResult:
     """Measure a visible contact for a push without moving the robot.
 
-    In the first cell, mark the visible push edge and measure named pixels
-    or windows for the body, reference edge, destination and a separate clear
+    In the first cell, mark the visible push edge and include points["body"]
+    on the object or panel to move. With SAM3, this validates the contact
+    and corrects nearby misses. Use the returned contact_xyz and contact_point.
+    Measure the reference edge, destination and a separate clear
     descent area. If the destination reference needs segmentation, call
     segment with its name and a fallback_point on its visible surface, then
     measure it in the same cell. For "in front of", mark free support surface
@@ -128,6 +172,7 @@ def push(
         contact: Describe the contact surface when Molmo is connected. Pass
             contact_point alone to retry with a confirmed pixel.
         points: Named [row, col] pixels for task geometry on this frame.
+            Use "body" for a visible interior pixel on the object to move.
         windows: Named [row_start, row_end, col_start, col_end] regions with
             exclusive ends. Points and windows share up to 31 extra samples.
         obstacle_edge: Names of two points on a horizontal obstacle edge in
@@ -196,11 +241,38 @@ def push(
     contact_xyz = measured.pop("contact")
     if isinstance(contact_xyz, dict):
         return _localization_error(contact_xyz["error"])
+    suffix = "_high" if observation.resolution == "high" else ""
+    world = arrays[f"{observation.camera}_world{suffix}.npz"]
+    original_contact = contact_point
+    if context.sam3_client is not None and "body" in measured:
+        if isinstance(measured["body"], dict):
+            return _localization_error(measured["body"]["error"])
+        confirmed = _confirm_contact(
+            context, observation, points["body"], contact_point, world
+        )
+        if isinstance(confirmed, str):
+            return _localization_error(confirmed)
+        if confirmed != contact_point:
+            contact_point = confirmed
+            projected = back_project(
+                row=confirmed[0],
+                col=confirmed[1],
+                step=observation.step,
+                camera=observation.camera,
+                resolution=observation.resolution,
+                state=state,
+                arrays=arrays,
+            )
+            if projected.is_error:
+                return _localization_error(projected.data["error"])
+            contact_xyz = projected.data["world_xyz"]
     result = {
         "observation": depth.data["observation"],
         "contact_xyz": contact_xyz,
         "contact_point": contact_point,
     }
+    if contact_point != original_contact:
+        result["original_contact_point"] = original_contact
     if points:
         result["points"] = measured
     if windows:
@@ -217,11 +289,8 @@ def push(
                 "Choose two measured edge points with distinct world XY positions"
             )
     else:
-        suffix = "_high" if observation.resolution == "high" else ""
         estimate = _depth_wrist_yaw(
-            arrays[f"{observation.camera}_world{suffix}.npz"],
-            contact_xyz,
-            record.state.get("robot0_eef_quat"),
+            world, contact_xyz, record.state.get("robot0_eef_quat")
         )
         if estimate is not None:
             yaw, result["wrist_visible_overlap"] = estimate
