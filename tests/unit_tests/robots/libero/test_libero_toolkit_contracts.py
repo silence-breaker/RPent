@@ -968,17 +968,24 @@ def test_push_returns_wrist_orientations_aligned_with_measured_obstacle(tmp_path
 
 
 @pytest.mark.parametrize(
-    ("contact", "expected"),
-    [([7, 5], [7, 5]), ([7, 4], [7, 5]), ([0, 0], None)],
+    ("size", "contact", "expected"),
+    [
+        (16, [7, 5], [7, 5]),
+        (16, [7, 4], [7, 5]),
+        (16, [0, 0], None),
+        (96, [7, 5], [7, 6]),
+    ],
 )
-def test_push_checks_contact_against_the_body_mask(tmp_path, contact, expected):
+def test_push_checks_contact_against_the_body_mask(tmp_path, size, contact, expected):
     state = EnvState(tmp_path)
-    mask = np.zeros((16, 16), dtype=bool)
-    mask[5:12, 5:12] = True
-    world = np.full((16, 16, 3), 0.2)
+    mask = np.zeros((size, size), dtype=bool)
+    mask[5 : size - 4, 5 : size - 4] = True
+    world = np.full((size, size, 3), 0.2)
     world[mask, 2] += 0.02
+    if size > 16:
+        world[:, 5, 2] = 0.2
     with state.record_step(state={}, extras={"episode_id": "push"}):
-        state.save("agentview_high.png", np.zeros((16, 16, 3), dtype=np.uint8))
+        state.save("agentview_high.png", np.zeros((size, size, 3), dtype=np.uint8))
         state.save("agentview_world_high.npz", world)
 
     def segment(image, *, point):

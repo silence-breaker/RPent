@@ -24,6 +24,7 @@ from typing import Annotated
 import numpy as np
 from PIL import Image
 from pydantic import Field
+from scipy.ndimage import distance_transform_edt
 from scipy.spatial.transform import Rotation
 
 from components.tools.rgbd.observation import RGBDFrameRef
@@ -100,16 +101,22 @@ def _confirm_contact(
         or not mask[tuple(body_point)]
     ):
         return "Mark a visible interior pixel on the moving body"
-    if mask[tuple(contact_point)]:
-        return contact_point
-
     plausible = mask & np.isfinite(world).all(axis=2) & (np.abs(world).sum(axis=2) > 0)
     pixels = np.argwhere(plausible)
     if not pixels.size:
         return "The selected body has no valid depth samples"
+    extent = np.ptp(pixels, axis=0)
+    if extent.min() > 64:
+        # Masks can include background at the silhouette. Use nearby interior depth.
+        inset = distance_transform_edt(np.pad(mask, 1))[1:-1, 1:-1]
+        interior = plausible & (inset >= extent.min() / 64)
+        if interior.any():
+            plausible = interior
+            pixels = np.argwhere(plausible)
+    if plausible[tuple(contact_point)]:
+        return contact_point
     distances = np.square(pixels - contact_point).sum(axis=1)
     closest = int(np.argmin(distances))
-    extent = np.ptp(pixels, axis=0)
     if distances[closest] > (extent @ extent) / 36:
         return "Contact pixel is far from the moving body; choose a visible edge"
     return pixels[closest].tolist()
