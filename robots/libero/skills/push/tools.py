@@ -69,17 +69,19 @@ def push(
     outside the fixture's front edge. For a sliding panel, measure the
     opening and fixed frame to infer its closing direction.
 
-    Choose a descent area with room for the wrist and gripper. Close the
-    empty gripper with set_gripper, move above that area, descend there and
-    approach the measured contact laterally with move_to or move_pose. If
-    the intended push edge is crowded, choose a reachable edge and first move
-    the body into free space. For a thin object, align the finger with the
-    side or rim, above the support surface.
+    Choose a descent window on clear support surface with room for the
+    wrist and gripper. Use its measured median XY for both the high waypoint
+    and the descent. Cross above obstacles at clearance height before
+    lowering. Close the empty gripper with set_gripper and enter laterally
+    with move_to or move_pose. For a thin object, align the finger with its
+    side or rim, above the support surface. When the intended pushing edge
+    is crowded, use an accessible edge to first move the body into free space.
 
-    Group the measured approach in one cell. Stop the route when final_dist_m
-    in log.result exceeds the move tolerance. After initial contact, verify
-    displacement in the latest frame before continuing. Use the measured
-    remaining displacement and check native termination.
+    Group the measured approach in one cell. If final_dist_m in log.result
+    exceeds tolerance, stop and update the descent area or wrist pose
+    before another attempt. After initial contact, verify displacement in
+    the latest frame. Aim the next push from the body's updated position
+    through its center toward the goal. Check native termination.
 
     Args:
         observation: Current calibrated frame from the overview or last action.
