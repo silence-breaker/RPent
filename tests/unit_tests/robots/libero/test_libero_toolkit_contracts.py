@@ -1767,3 +1767,42 @@ def test_measure_transfer_pose_emits_tilt_away_only_when_rim_has_overlap():
     )
     assert "tilt_away_xy" in obs_res
     assert obs_res["tilt_away_xy"][1] > 0.5
+
+
+def test_prefer_text_over_occluded_point_disambiguates_foreground_occluder():
+    from robots.libero.skills.transfer.tools import _prefer_text_over_occluded_point
+
+    text_ok = ToolResult(
+        data={
+            "score": 0.86,
+            "box": [512.0, 531.0, 600.0, 640.0],
+            "world_xyz": [-0.092, 0.031, 0.931],
+            "measurement": {"xyz": [-0.052, 0.053, 0.936]},
+        }
+    )
+    occluder_pt = ToolResult(
+        data={
+            "score": 0.88,
+            "world_xyz": [0.050, 0.022, 1.096],
+            "measurement": {"xyz": [0.044, 0.017, 1.073]},
+        }
+    )
+    # 1. Foreground occlusion: click inside text box, >0.08 m apart in 3D -> prefer text.
+    assert _prefer_text_over_occluded_point([575, 550], occluder_pt, text_ok) is True
+
+    # 2. Multi-instance safety: click on another object outside text box -> keep point.
+    assert _prefer_text_over_occluded_point([575, 200], occluder_pt, text_ok) is False
+
+    # 3. Same object agreement: <=0.08 m apart in 3D -> keep point.
+    same_obj_pt = ToolResult(
+        data={
+            "score": 0.89,
+            "world_xyz": [-0.090, 0.032, 0.932],
+            "measurement": {"xyz": [-0.052, 0.052, 0.936]},
+        }
+    )
+    assert _prefer_text_over_occluded_point([600, 550], same_obj_pt, text_ok) is False
+
+    # 4. Failed point mask rescued when text mask is valid and contains target_point.
+    failed_pt = ToolResult(data={"error": "No mask"})
+    assert _prefer_text_over_occluded_point([575, 550], failed_pt, text_ok) is True

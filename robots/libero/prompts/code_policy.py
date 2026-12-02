@@ -24,7 +24,7 @@ SKILL_SELECTION = (
     "probe_depth, or segment beforehand, and NEVER write manual probe_depth + move_to "
     "scripts when a skill matches:\n"
     "- pick and place (including tall bottles, bowls, plates, baskets, stoves, "
-    "cabinet tops, and open drawers): robo.transfer(observation, target_point=..., "
+    "cabinet tops, and open drawers): robo.transfer(observation, target=..., target_point=..., "
     "destination=..., destination_point=..., relation='in'|'on')\n"
     "- sliding drawers: robo.pull (open) / robo.close_panel (close)\n"
     "- hinged doors (microwave, oven, fridge): robo.hinged_door\n"

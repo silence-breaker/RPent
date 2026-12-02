@@ -53,6 +53,37 @@ if TYPE_CHECKING:
     from rpent.session import EnvState
 
 
+def _prefer_text_over_occluded_point(
+    target_point: list[int],
+    point_res: ToolResult,
+    text_res: ToolResult,
+) -> bool:
+    """Return True when text segmentation finds the clicked target behind an occluder."""
+    text_measure = text_res.data.get("measurement") or {}
+    if (
+        text_res.is_error
+        or "xyz" not in text_measure
+        or float(text_res.data.get("score") or 0.0) < 0.45
+    ):
+        return False
+    box = text_res.data.get("box")
+    if not isinstance(box, (list, tuple)) or len(box) != 4:
+        return False
+    x1, y1, x2, y2 = (float(v) for v in box)
+    row, col = float(target_point[0]), float(target_point[1])
+    margin = max(12.0, 0.15 * max(x2 - x1, y2 - y1))
+    if not (x1 - margin <= col <= x2 + margin and y1 - margin <= row <= y2 + margin):
+        return False
+    point_measure = point_res.data.get("measurement") or {}
+    if point_res.is_error or "xyz" not in point_measure:
+        return True
+    point_xyz = point_res.data.get("world_xyz")
+    text_xyz = text_res.data.get("world_xyz")
+    if point_xyz is None or text_xyz is None:
+        return False
+    return float(np.linalg.norm(np.subtract(point_xyz, text_xyz))) > 0.08
+
+
 def _destination_label(description: str, object_names: list[str]) -> str:
     words = f" {' '.join(re.findall(r'[a-z0-9]+', description.lower()))} "
     labels = [
@@ -88,6 +119,8 @@ class TransferSkill:
         clearance_z: float | None,
         relation: Literal["in", "on"],
         destination_point: list[int] | None,
+        *,
+        target: str | None = None,
     ) -> ToolResult:
         record = self.state.get(observation.step)
         step = observation.step
@@ -117,6 +150,17 @@ class TransferSkill:
                 measure=role,
                 **options,
             )
+            if role == source_role and target:
+                text_result = self._primitives.segment(
+                    state=self.state,
+                    step=step,
+                    camera=observation.camera,
+                    resolution=observation.resolution,
+                    measure=source_role,
+                    prompt=target,
+                )
+                if _prefer_text_over_occluded_point(target_point, result, text_result):
+                    result = text_result
             measure = result.data.get("measurement") or {}
             if result.is_error or "xyz" not in measure:
                 return ToolResult(
@@ -535,6 +579,7 @@ class TransferSkill:
                 clearance_z,
                 relation,
                 destination_point,
+                target=target,
             )
         if target is None and target_point is None:
             return ToolResult(
