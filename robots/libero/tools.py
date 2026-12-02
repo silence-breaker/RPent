@@ -1978,44 +1978,43 @@ def _measure_rim_or_support(
     nearest = radial[alignment >= np.percentile(alignment, 97)]
     contact = center + np.median(nearest, axis=0)
     if world_map is not None:
-        from robots.libero.skills.common import PANDA_SPEC, overhead_obstacle_cells
+        from robots.libero.skills.common import PANDA_SPEC
 
         z_low = rim_z + 0.015
         z_high = z_low + PANDA_SPEC.wrist_clearance_height_m
-        eef_xy = (
-            approach_xyz[:2]
-            if len(approach_xyz) >= 3 and float(approach_xyz[2]) > z_low - 0.05
-            else None
+        finite = np.isfinite(world_map).all(axis=-1)
+        in_z = finite & (world_map[..., 2] >= z_low) & (world_map[..., 2] <= z_high)
+        raised = world_map[in_z]
+        if len(approach_xyz) >= 3 and float(approach_xyz[2]) > rim_z - 0.035:
+            near_eef = (
+                np.hypot(
+                    raised[:, 0] - float(approach_xyz[0]),
+                    raised[:, 1] - float(approach_xyz[1]),
+                )
+                <= 0.09
+            )
+            raised = raised[
+                ~(near_eef & (raised[:, 2] > float(approach_xyz[2]) - 0.06))
+            ]
+        cells_xy = (
+            np.unique(np.floor(raised[:, :2] / 0.01).astype(int), axis=0) * 0.01 + 0.005
+            if len(raised)
+            else np.empty((0, 2), dtype=float)
         )
 
-        def rim_clearance_cells(cand_raw: np.ndarray) -> int:
+        def rim_palm_cells(cand_raw: np.ndarray) -> int:
+            if not len(cells_xy):
+                return 0
             cand_vec = cand_raw - center
             cand_norm = float(np.linalg.norm(cand_vec))
             if cand_norm < 1e-6:
                 return 0
-            cand_unit = cand_vec / cand_norm
+            cand_angle = float(np.arctan2(cand_vec[1], cand_vec[0]))
+            cand_yaw = (cand_angle % np.pi) - np.pi / 2
             cand_contact = center + cand_vec * 0.82
-            outer_probe = cand_contact + 0.8 * PANDA_SPEC.finger_length_m * cand_unit
-            return max(
-                overhead_obstacle_cells(
-                    world_map,
-                    cand_contact.tolist(),
-                    z_low,
-                    z_high,
-                    PANDA_SPEC.palm_half_width_m + 0.015,
-                    exclude_xy=eef_xy,
-                ),
-                overhead_obstacle_cells(
-                    world_map,
-                    outer_probe.tolist(),
-                    z_low,
-                    z_high,
-                    PANDA_SPEC.palm_half_width_m,
-                    exclude_xy=eef_xy,
-                ),
-            )
+            return top_down_palm_overlap(cells_xy - cand_contact, cand_yaw)
 
-        if rim_clearance_cells(contact) > 0:
+        if rim_palm_cells(contact) >= 2:
             angles = np.arctan2(unit[:, 1], unit[:, 0])
             sector_idx = np.floor(
                 ((angles + np.pi) % (2 * np.pi)) / (np.pi / 6)
@@ -2032,7 +2031,7 @@ def _measure_rim_or_support(
                     continue
                 cand_unit = cand_vec / cand_norm
                 score = (
-                    rim_clearance_cells(cand_raw),
+                    rim_palm_cells(cand_raw),
                     -float(cand_unit @ towards_unit),
                 )
                 if best_choice is None or score < best_choice[0]:
