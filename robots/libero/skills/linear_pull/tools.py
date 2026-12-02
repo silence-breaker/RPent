@@ -942,13 +942,19 @@ class LinearPullSkill:
                 data={
                     "phase": "approach",
                     "stage": "ready",
+                    "surface_normal": np.round(axis, 3).tolist(),
                     "moves": moves,
                     "terminated": env.terminated,
                     "truncated": env.truncated,
                     **(
                         {}
                         if env.terminated
-                        else {"error": "Close approach did not converge"}
+                        else {
+                            "error": (
+                                "Close approach did not converge; verify panel_point "
+                                "is on the handle-bearing front face (not a cabinet side wall)"
+                            )
+                        }
                     ),
                 }
             )

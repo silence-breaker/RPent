@@ -17,14 +17,22 @@
 from rpent.prompt.utils import PromptNode
 
 SKILL_SELECTION = (
-    "Match the task instruction to an available skill first. When the initial "
-    "overview image shows the target, call the matching skill directly in the "
-    "first cell with its observation field and pixel coordinates — do NOT run "
-    "exploratory probe_depth, back_project, or segment calls beforehand. For "
-    "multi-step tasks (e.g. open/close then place, turn knob then place), chain "
-    "skills directly: execute skill 1, request the latest frame, then execute "
-    "skill 2. Use primitives or probe_depth only when no skill matches or when "
-    "recovering after needs_continuation."
+    "Match the task instruction to an available skill first and call it in the "
+    "first cell using the overview observation and pixel coordinates — do NOT "
+    "run exploratory probe_depth, back_project, or segment calls beforehand, "
+    "and NEVER write manual probe_depth + move_to scripts when a skill matches:\n"
+    "- pick and place (including tall bottles, bowls, plates, baskets, stoves, "
+    "cabinet tops, and open drawers): robo.transfer(observation, target_point=..., "
+    "destination=..., destination_point=..., relation='in'|'on')\n"
+    "- sliding drawers: robo.pull (open) / robo.close_panel (close)\n"
+    "- hinged doors (microwave, oven, fridge): robo.hinged_door\n"
+    "- stove or appliance knobs: robo.turn_knob\n"
+    "- slide or push a tabletop object without lifting: robo.push\n"
+    "For multi-step tasks (e.g. open/close then place, turn knob then place), "
+    "chain skills directly: run skill 1, check the returned latest frame/state "
+    "(no error), then immediately call skill 2 (e.g. robo.transfer with the new "
+    "step observation). Fall back to raw primitives only if a skill errors twice "
+    "or returns needs_continuation."
 )
 
 CONTROL = """

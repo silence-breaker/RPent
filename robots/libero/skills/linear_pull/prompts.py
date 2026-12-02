@@ -57,15 +57,20 @@ SEMANTIC_PULL = (
 
 
 CLOSE_PANEL_CAPABILITY = (
-    "Close a sliding drawer or panel by pushing its visible front face inward."
+    "Close a sliding drawer or panel by pushing its handle-bearing front face inward."
 )
-PIXEL_PANEL_INPUT = "Pass panel_point=[row, col] on the sliding front or handle."
+PIXEL_PANEL_INPUT = (
+    "Pass panel_point=[row, col] directly on the drawer's bar handle or "
+    "handle-bearing front face (never a cabinet side wall), omitting face_point on the first call."
+)
 SEMANTIC_PANEL_INPUT = "Pass panel as a description of the sliding panel or drawer."
 
 LINEAR_CLOSE = (
     CLOSE_PANEL_CAPABILITY
-    + "\nPass panel_point=[row, col] on the front face or handle of the open "
-    "drawer. Fits the front plane and pushes straight inward."
+    + "\nPass panel_point=[row, col] directly on the open drawer's bar handle "
+    "(or its handle-bearing front face adjacent to the handle — never a cabinet "
+    "or drawer side wall), and omit face_point on the first call. Fits the "
+    "front plane and pushes straight inward with automatic overhang clearance."
 )
 SEMANTIC_CLOSE = (
     CLOSE_PANEL_CAPABILITY

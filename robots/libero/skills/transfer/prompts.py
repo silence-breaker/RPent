@@ -15,12 +15,16 @@
 """Planner guidance for the LIBERO transfer skill."""
 
 TRANSFER_CAPABILITY = (
-    "Move a tabletop object into a visible container or onto a visible support. "
-    'Pass relation="on" for objects resting on a plate or shelf, and "in" for '
-    "objects going inside an open container."
+    "Move a tabletop object (including tall bottles, cans, bowls, or boxes) into "
+    "an open receptacle/drawer or onto a visible support (plate, stove, cabinet top). "
+    'Pass relation="on" for objects resting on top of a surface, and relation="in" '
+    "for objects going inside an open container or drawer (automatic overhang horizontal entry)."
 )
 
-PIXEL_TRANSFER_INPUT = "Pass target_point=[row, col] and name the destination."
+PIXEL_TRANSFER_INPUT = (
+    "Pass target_point=[row, col] and destination (plus destination_point=[row, col] "
+    "on the target surface or open drawer interior)."
+)
 SEMANTIC_TRANSFER_INPUT = "Describe target and destination."
 
 TRANSFER_RECOVERY = """
@@ -36,9 +40,9 @@ TRANSFER_SKILL = (
     TRANSFER_CAPABILITY
     + """
 Pass target_point=[row, col] on the target's visible surface in the supplied
-calibrated image and name the receiving object. Supply destination_point if
-the receiving object needs visual disambiguation. The skill segments the
-objects, measures their poses and checks the motion.
+calibrated image, name the receiving object, and supply destination_point=[row, col]
+directly on the intended support surface or inside the open drawer/container. The
+skill handles narrow grasps, tall descents, overhang clearance, and placement checks.
 """
     + TRANSFER_RECOVERY
 )
