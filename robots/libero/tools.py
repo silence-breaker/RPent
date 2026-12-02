@@ -1762,27 +1762,39 @@ def _clear_top_grasp_yaw(
 ) -> float | None:
     from scipy.spatial.transform import Rotation
 
+    from robots.libero.skills.common import corridor_palm_overlap
+
     heading = Rotation.from_quat(current_quat).as_matrix()[:2, 0]
     current_yaw = float(np.arctan2(heading[1], heading[0]))
-    stride = max(1, min(mask.shape) // 512)
-    nearby = world[::stride, ::stride][~mask[::stride, ::stride], :3] - pick
-    # Panda's palm spans about 64 x 208 mm and ends 31 mm above the grip site.
-    # Use the visible raised points and leave a margin around the palm.
-    nearby = nearby[
-        (np.abs(nearby[:, :2]).max(axis=1) < 0.13) & (nearby[:, 2] > 0.030),
-        :2,
+    waypoints = [
+        [float(pick[0]), float(pick[1]), float(pick[2])],
+        [float(pick[0]), float(pick[1]), float(pick[2]) + 0.06],
+        [float(pick[0]), float(pick[1]), float(pick[2]) + 0.12],
     ]
+    z_floor = float(pick[2]) + 0.025
+    z_ceil = float(pick[2]) + 0.28
+    best: tuple[tuple[int, int], float | None] | None = None
     for offset in (0, -15, 15, -30, 30, -45, 45, -60, 60, -75, 75, 90):
         yaw = current_yaw + np.deg2rad(offset)
-        if top_down_palm_blocked(nearby, yaw):
-            continue
-        if offset == 0:
-            return None
-        jaw_axis = np.array([-np.sin(yaw), np.cos(yaw)])
-        jaw_span = np.ptp(np.percentile(source[:, :2] @ jaw_axis, [3, 97]))
-        if jaw_span <= 0.072:
-            return float(yaw)
-    return None
+        if offset != 0:
+            jaw_axis = np.array([-np.sin(yaw), np.cos(yaw)])
+            jaw_span = np.ptp(np.percentile(source[:, :2] @ jaw_axis, [3, 97]))
+            if jaw_span > 0.072:
+                continue
+        overlap = corridor_palm_overlap(
+            world,
+            waypoints,
+            yaw,
+            exclude_mask=mask,
+            z_floor=z_floor,
+            z_ceil=z_ceil,
+        )
+        if overlap < 8:
+            return None if offset == 0 else float(yaw)
+        score = (overlap, abs(offset))
+        if best is None or score < best[0]:
+            best = (score, None if offset == 0 else float(yaw))
+    return best[1] if best is not None else None
 
 
 def top_down_palm_blocked(relative_xy: np.ndarray, yaw: float) -> bool:

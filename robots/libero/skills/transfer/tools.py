@@ -123,13 +123,17 @@ class TransferSkill:
                     capture_observation=False,
                 )
             measurements[role] = measure
-        return self._execute_measurements(step, measurements, clearance_z)
+        return self._execute_measurements(
+            step, measurements, clearance_z, observation=observation
+        )
 
     def _execute_measurements(
         self,
         step: int,
         measurements: dict[str, dict[str, Any]],
         clearance_z: float | None,
+        *,
+        observation: RGBDFrameRef | None = None,
     ) -> ToolResult:
         grasp = measurements["adaptive_grasp"]
         pick = np.asarray(grasp["xyz"])
@@ -156,6 +160,7 @@ class TransferSkill:
             {"top_grasp": pick.tolist(), destination_role: place.tolist()},
             clearance_z,
             target_yaw=grasp.get("yaw"),
+            observation=observation,
         )
 
     def _transfer_frame_error(self, observation: RGBDFrameRef) -> ToolResult | None:
@@ -198,6 +203,170 @@ class TransferSkill:
             )
         return None
 
+    def _overhead_ceiling(
+        self, observation: RGBDFrameRef, place: list[float]
+    ) -> np.ndarray | None:
+        suffix = "_high" if observation.resolution == "high" else ""
+        try:
+            world = self.state.load(
+                f"{observation.camera}_world{suffix}.npz", step=observation.step
+            )
+        except (FileNotFoundError, KeyError):
+            return None
+        pts = world.reshape(-1, 3)
+        valid = np.isfinite(pts).all(axis=1) & (np.abs(pts).sum(axis=1) > 0)
+        pts = pts[valid]
+        rel_xy = np.linalg.norm(pts[:, :2] - np.asarray(place[:2]), axis=1) < 0.06
+        above = (pts[:, 2] > place[2] + 0.05) & (pts[:, 2] < place[2] + 0.25)
+        if int(np.count_nonzero(rel_xy & above)) < 20:
+            return None
+        entry_dir = np.array([1.0, 0.0], dtype=float)
+        try:
+            meta = self.state.load(
+                f"{observation.camera}_metadata.json", step=observation.step
+            )
+            cam_xy = np.asarray(meta["extrinsic_cam2world"], dtype=float)[:2, 3]
+            delta = cam_xy - np.asarray(place[:2], dtype=float)
+            norm = float(np.linalg.norm(delta))
+            if norm > 1e-4:
+                entry_dir = delta / norm
+        except Exception:
+            pass
+        return entry_dir
+
+    def _horizontal_entry_place(
+        self,
+        step: int,
+        poses: dict[str, list[float]],
+        pick: list[float],
+        place: list[float],
+        clearance_z: float,
+        target_yaw: float | None,
+        entry_dir: np.ndarray,
+    ) -> ToolResult:
+        env = self._primitives.env
+        moves: list[dict[str, Any]] = []
+        high = max(clearance_z, float(env.raw_obs()["robot0_eef_pos"][2]))
+        above_pick = [pick[0], pick[1], high]
+        min_ap = 0.004 if target_yaw is not None else 0.006
+
+        def move_checked(
+            phase: str, xyz: list[float], gripper: float, step_clip: float, tol: float
+        ) -> ToolResult | None:
+            res = self._primitives.move_to(
+                xyz=xyz,
+                gripper=gripper,
+                step_clip=step_clip,
+                tol=tol,
+                max_steps=100,
+                target_yaw=target_yaw if phase == "approach" else None,
+            )
+            moves.append({"phase": phase, **res.data})
+            if env.terminated or env.truncated:
+                return ToolResult(
+                    data={
+                        "poses": poses,
+                        "horizontal_entry": True,
+                        "phase": phase,
+                        "moves": moves,
+                        "terminated": env.terminated,
+                        "truncated": env.truncated,
+                    }
+                )
+            if res.is_error or res.data["final_dist_m"] > max(tol, 0.015):
+                return ToolResult(
+                    data={
+                        "error": f"Motion did not converge during {phase}",
+                        "poses": poses,
+                        "horizontal_entry": True,
+                        "phase": phase,
+                        "moves": moves,
+                        "terminated": env.terminated,
+                        "truncated": env.truncated,
+                    }
+                )
+            return None
+
+        if stop := move_checked("approach", above_pick, -1.0, 0.025, 0.009):
+            return stop
+        if stop := move_checked(
+            "descend", pick, -1.0, 0.012, 0.005 if target_yaw is not None else 0.009
+        ):
+            return stop
+        open_ap = float(np.abs(env.raw_obs()["robot0_gripper_qpos"]).sum())
+        self._primitives.set_gripper(
+            gripper=1.0, steps=16 if target_yaw is not None else 10
+        )
+        if env.terminated or env.truncated:
+            return ToolResult(
+                data={
+                    "poses": poses,
+                    "horizontal_entry": True,
+                    "phase": "grasp",
+                    "moves": moves,
+                    "terminated": env.terminated,
+                    "truncated": env.truncated,
+                }
+            )
+        held_ap = float(np.abs(env.raw_obs()["robot0_gripper_qpos"]).sum())
+        if not min_ap <= held_ap <= open_ap - 0.004:
+            return ToolResult(
+                data={
+                    "error": "Grasp aperture does not show a held object",
+                    "poses": poses,
+                    "horizontal_entry": True,
+                    "phase": "grasp",
+                    "moves": moves,
+                    "terminated": env.terminated,
+                    "truncated": env.truncated,
+                }
+            )
+        if stop := move_checked("lift", above_pick, 1.0, 0.012, 0.009):
+            return stop
+
+        entry_xy = [
+            place[0] + 0.14 * float(entry_dir[0]),
+            place[1] + 0.14 * float(entry_dir[1]),
+        ]
+        delta_xy = np.subtract(entry_xy, above_pick[:2])
+        hops = max(1, int(np.ceil(float(np.linalg.norm(delta_xy)) / 0.20)))
+        for frac in np.linspace(1.0 / hops, 1.0, hops):
+            wp = [
+                above_pick[0] + float(frac * delta_xy[0]),
+                above_pick[1] + float(frac * delta_xy[1]),
+                high,
+            ]
+            if stop := move_checked("transfer", wp, 1.0, 0.018, 0.012):
+                return stop
+        insert_z = place[2] + 0.03
+        if stop := move_checked(
+            "lower", [entry_xy[0], entry_xy[1], insert_z], 1.0, 0.012, 0.010
+        ):
+            return stop
+        if stop := move_checked(
+            "insert", [place[0], place[1], insert_z], 1.0, 0.012, 0.015
+        ):
+            return stop
+        self._primitives.release(max_steps=15)
+        if not (env.terminated or env.truncated):
+            self._primitives.move_to(
+                xyz=[entry_xy[0], entry_xy[1], insert_z],
+                gripper=-1.0,
+                step_clip=0.020,
+                tol=0.015,
+                max_steps=60,
+            )
+        return ToolResult(
+            data={
+                "poses": poses,
+                "horizontal_entry": True,
+                "phase": "release",
+                "moves": moves,
+                "terminated": env.terminated,
+                "truncated": env.truncated,
+            }
+        )
+
     def _execute_transfer(
         self,
         step: int,
@@ -205,6 +374,7 @@ class TransferSkill:
         clearance_z: float | None,
         *,
         target_yaw: float | None = None,
+        observation: RGBDFrameRef | None = None,
     ) -> ToolResult:
         pick = poses["top_grasp"]
         place = (
@@ -220,6 +390,12 @@ class TransferSkill:
         if clearance_z is None:
             clearance_z = max(pick[2], place[2]) + 0.08
         self._check_cancelled()
+        if "container_opening" in poses and observation is not None:
+            entry_dir = self._overhead_ceiling(observation, place)
+            if entry_dir is not None:
+                return self._horizontal_entry_place(
+                    step, poses, pick, place, clearance_z, target_yaw, entry_dir
+                )
         transfer = self._primitives.pick_place(
             step=step,
             pick_xyz=pick,
@@ -367,7 +543,9 @@ class TransferSkill:
             if "xyz" in measure:
                 measurements[role] = measure
         if len(measurements) == 2:
-            result = self._execute_measurements(step, measurements, clearance_z)
+            result = self._execute_measurements(
+                step, measurements, clearance_z, observation=observation
+            )
             result.data["evidence"] = evidence
             return result
 
@@ -449,11 +627,31 @@ class TransferSkill:
                 if 0 <= row < height and 0 <= col < width:
                     candidates.append({"source": "Molmo", "point": [row, col]})
                     point = [row, col]
-            if point is None or not valid_mask or not mask[point[0], point[1]]:
+            if point is not None and not valid_mask:
+                pt_result = self._sam3_client.segment(image, point=point)
+                self._check_cancelled()
+                mask = pt_result.mask
+                valid_mask = (
+                    pt_result.found
+                    and mask is not None
+                    and mask.shape == (height, width)
+                    and mask.any()
+                )
+                if valid_mask and mask[point[0], point[1]]:
+                    candidates = [
+                        {"source": "molmo_point", "point": point},
+                        *candidates,
+                    ]
+                else:
+                    return {
+                        "error": "Visual grounding and segmentation did not agree"
+                    }, candidates
+            elif point is None or not valid_mask or not mask[point[0], point[1]]:
                 return {
                     "error": "Visual grounding and segmentation did not agree"
                 }, candidates
-            candidates = [{"source": "agreed", "point": point}, *candidates]
+            else:
+                candidates = [{"source": "agreed", "point": point}, *candidates]
         else:
             candidates = [{"source": "confirmed", "point": point}]
         if not valid_mask or not mask[point[0], point[1]]:

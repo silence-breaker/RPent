@@ -1327,6 +1327,171 @@ def test_semantic_transfer_requires_same_frame_identity(tmp_path, ambiguous, rel
     assert calls[0]["place_xyz"] == pytest.approx([0.278, 0.278, expected_z])
 
 
+def test_transfer_molmo_point_fallback_when_sam3_text_fails(tmp_path):
+    state = EnvState(tmp_path)
+    rows, cols = np.indices((96, 96))
+    target = (rows >= 12) & (rows < 28) & (cols >= 12) & (cols < 28)
+    receiver = (rows >= 55) & (rows < 85) & (cols >= 55) & (cols < 85)
+    world = np.stack(
+        (cols * 0.004, rows * 0.004, 0.1 + target * 0.018 + receiver * 0.09), -1
+    )
+    with state.record_step(
+        state={"object_names": ["container_1"]}, extras={"episode_id": "ep-fallback"}
+    ):
+        state.save("agentview_high.png", np.zeros((96, 96, 3), dtype=np.uint8))
+        state.save("agentview_world_high.npz", world)
+    robot = object.__new__(toolkit.LiberoToolkit)
+    Toolkit.__init__(
+        robot, state=state, memory=None, dashboard_events=NullDashboardEventSink()
+    )
+
+    def segment(_image, *, text_prompt=None, point=None, **_kwargs):
+        if text_prompt == "carton next to the cup":
+            return Sam3Result(found=False)
+        if point == [20, 20]:
+            return Sam3Result(found=True, mask=target, score=0.8)
+        return Sam3Result(found=True, mask=receiver, score=0.9)
+
+    def ground(_image, prompt):
+        xy = (20, 20) if prompt == "carton next to the cup" else (70, 70)
+        return MolmoResult(found=True, point_xy=xy, image_size=(96, 96))
+
+    calls = []
+
+    def pick_place(**kwargs):
+        calls.append(kwargs)
+        return ToolResult(data={"terminated": True})
+
+    sam3 = SimpleNamespace(segment=segment)
+    robot._primitives = toolkit.libero_tools.LiberoPrimitives(
+        env=SimpleNamespace(terminated=False, truncated=False),
+        model=None,
+        sam3_client=sam3,
+        check_cancelled=robot.raise_if_cancelled,
+    )
+    robot._primitives.pick_place = pick_place
+    skill = TransferSkill(
+        state=state,
+        primitives=robot._primitives,
+        sam3_client=sam3,
+        grounder=SimpleNamespace(ground=ground),
+        check_cancelled=robot.raise_if_cancelled,
+    )
+    robot.add_tool(skill.transfer)
+    robot.get_env_state = lambda **kwargs: ToolResult(data=dict(kwargs["result"]))
+
+    result = robot.execute_tool(
+        "transfer",
+        {
+            "observation": {
+                "episode": "ep-fallback",
+                "step": 0,
+                "camera": "agentview",
+                "resolution": "high",
+            },
+            "target": "carton next to the cup",
+            "destination": "woven container by the wall",
+            "relation": "in",
+        },
+    )
+    assert len(calls) == 1
+    assert result.data["evidence"]["target"]["candidates"][0]["source"] == "molmo_point"
+
+
+def test_transfer_horizontal_entry_when_overhead_ceiling_present(tmp_path):
+    state = EnvState(tmp_path)
+    rows, cols = np.indices((96, 96))
+    target = (rows >= 12) & (rows < 28) & (cols >= 12) & (cols < 28)
+    receiver = (rows >= 55) & (rows < 85) & (cols >= 55) & (cols < 85)
+    world = np.stack(
+        (cols * 0.004, rows * 0.004, 0.1 + target * 0.018 + receiver * 0.09), -1
+    )
+    # Place oblique-view overhead shelf >= 20 points above receiver (0.278, 0.278, 0.225)
+    shelf = (rows >= 40) & (rows < 48) & (cols >= 64) & (cols < 72)
+    world[shelf] = [0.278, 0.278, 0.35]
+    with state.record_step(
+        state={"object_names": ["container_1"]}, extras={"episode_id": "ep-ceil"}
+    ):
+        state.save("agentview_high.png", np.zeros((96, 96, 3), dtype=np.uint8))
+        state.save("agentview_world_high.npz", world)
+    robot = object.__new__(toolkit.LiberoToolkit)
+    Toolkit.__init__(
+        robot, state=state, memory=None, dashboard_events=NullDashboardEventSink()
+    )
+
+    eef = np.array([0.078, 0.078, 0.35], dtype=float)
+    grip_state = {"val": 0.08}
+    moved = []
+
+    def move_to(*, xyz, gripper=-1.0, **_kwargs):
+        moved.append((list(xyz), gripper))
+        eef[:] = xyz
+        return ToolResult(
+            data={
+                "final_eef_pos": list(xyz),
+                "final_dist_m": 0.001,
+                "terminated": False,
+            }
+        )
+
+    def set_gripper(*, gripper=-1.0, **_kwargs):
+        grip_state["val"] = 0.03 if gripper > 0 else 0.08
+        return ToolResult(data={})
+
+    env = SimpleNamespace(
+        terminated=False,
+        truncated=False,
+        raw_obs=lambda: {
+            "robot0_eef_pos": eef.tolist(),
+            "robot0_gripper_qpos": [grip_state["val"] / 2, -grip_state["val"] / 2],
+        },
+    )
+    sam3 = SimpleNamespace(
+        segment=lambda _img, *, point=None, **_kw: Sam3Result(
+            found=True,
+            mask=target if point == [20, 20] else receiver,
+            score=0.9,
+        )
+    )
+    robot._primitives = toolkit.libero_tools.LiberoPrimitives(
+        env=env, model=None, sam3_client=sam3, check_cancelled=robot.raise_if_cancelled
+    )
+    robot._primitives.pick_place = lambda **_kw: pytest.fail(
+        "Expected horizontal entry rather than vertical pick_place"
+    )
+    robot._primitives.move_to = move_to
+    robot._primitives.set_gripper = set_gripper
+    robot._primitives.release = lambda **_kw: set_gripper(gripper=-1.0)
+    skill = TransferSkill(
+        state=state,
+        primitives=robot._primitives,
+        sam3_client=sam3,
+        grounder=None,
+        check_cancelled=robot.raise_if_cancelled,
+    )
+    robot.add_tool(skill.transfer)
+    robot.get_env_state = lambda **kwargs: ToolResult(data=dict(kwargs["result"]))
+
+    result = robot.execute_tool(
+        "transfer",
+        {
+            "observation": {
+                "episode": "ep-ceil",
+                "step": 0,
+                "camera": "agentview",
+                "resolution": "high",
+            },
+            "target_point": [20, 20],
+            "destination_point": [70, 70],
+            "destination": "drawer",
+            "relation": "in",
+        },
+    )
+    assert result.data.get("horizontal_entry") is True
+    phases = [m["phase"] for m in result.data["moves"]]
+    assert "lower" in phases and "insert" in phases
+
+
 def test_parallel_segments_preserve_artifacts_without_capturing_state(
     tmp_path, monkeypatch
 ):
