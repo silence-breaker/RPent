@@ -1677,3 +1677,31 @@ def test_measure_transfer_pose_allows_narrow_bottle_neck():
     measured = _measure_transfer_pose(pts, "top_grasp", support_z=0.90)
     assert "xyz" in measured
     assert measured["span_xy_m"][0] >= 0.008
+
+
+def test_measure_transfer_pose_avoids_obstructed_rim_sector():
+    from robots.libero.tools import _measure_transfer_pose
+
+    angles = np.linspace(0, 2 * np.pi, 180, endpoint=False)
+    rim = np.stack(
+        (0.06 * np.cos(angles), 0.06 * np.sin(angles), np.full_like(angles, 0.95)),
+        axis=-1,
+    )
+    ri, rj = np.meshgrid(np.linspace(-0.01, 0.01, 6), np.linspace(-0.01, 0.01, 6))
+    interior = np.stack((ri.ravel(), rj.ravel(), np.full(36, 0.91)), axis=-1)
+    pts = np.concatenate((rim, interior), axis=0)
+
+    # Simulate an overhanging open drawer blocking +x / -y side of the rim (z=1.08).
+    gx, gy = np.meshgrid(np.linspace(0.03, 0.14, 24), np.linspace(-0.06, 0.06, 24))
+    world_map = np.stack((gx, gy, np.full_like(gx, 1.08)), axis=-1)
+
+    measured = _measure_transfer_pose(
+        pts,
+        "adaptive_grasp",
+        support_z=0.90,
+        approach_xyz=[0.20, 0.0, 1.15],
+        world_map=world_map,
+    )
+    assert "xyz" in measured
+    # Despite approach_xyz on +x, chosen rim contact must stay away from the +x obstacle.
+    assert measured["xyz"][0] < 0.01

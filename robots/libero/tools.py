@@ -1784,7 +1784,11 @@ def _mask_to_world(
             else None
         )
         measurement = _measure_transfer_pose(
-            pts[:, :3], measure, support_z=support_z, approach_xyz=approach_xyz
+            pts[:, :3],
+            measure,
+            support_z=support_z,
+            approach_xyz=approach_xyz,
+            world_map=world_map,
         )
         if (
             measure == "adaptive_grasp"
@@ -1895,9 +1899,12 @@ def _measure_transfer_pose(
     *,
     support_z: float | None = None,
     approach_xyz: list[float] | None = None,
+    world_map: np.ndarray | None = None,
 ) -> dict[str, Any]:
     if measure in ("adaptive_grasp", "support_surface"):
-        measured = _measure_rim_or_support(points, measure, support_z, approach_xyz)
+        measured = _measure_rim_or_support(
+            points, measure, support_z, approach_xyz, world_map=world_map
+        )
         if measure == "support_surface" or "xyz" in measured:
             return measured
         measure = "top_grasp"
@@ -1934,6 +1941,8 @@ def _measure_rim_or_support(
     measure: str,
     support_z: float | None,
     approach_xyz: list[float] | None,
+    *,
+    world_map: np.ndarray | None = None,
 ) -> dict[str, Any]:
     bounds = np.percentile(points[:, :2], [3, 97], axis=0)
     center = bounds.mean(axis=0)
@@ -1964,9 +1973,72 @@ def _measure_rim_or_support(
     radial = rim[:, :2] - center
     unit = radial / np.linalg.norm(radial, axis=1, keepdims=True)
     towards = np.asarray(approach_xyz[:2]) - center
-    alignment = unit @ towards / max(np.linalg.norm(towards), 1e-6)
+    towards_unit = towards / max(float(np.linalg.norm(towards)), 1e-6)
+    alignment = unit @ towards_unit
     nearest = radial[alignment >= np.percentile(alignment, 97)]
     contact = center + np.median(nearest, axis=0)
+    if world_map is not None:
+        from robots.libero.skills.common import PANDA_SPEC, overhead_obstacle_cells
+
+        z_low = rim_z + 0.015
+        z_high = z_low + PANDA_SPEC.wrist_clearance_height_m
+        eef_xy = (
+            approach_xyz[:2]
+            if len(approach_xyz) >= 3 and float(approach_xyz[2]) > z_low - 0.05
+            else None
+        )
+
+        def rim_clearance_cells(cand_raw: np.ndarray) -> int:
+            cand_vec = cand_raw - center
+            cand_norm = float(np.linalg.norm(cand_vec))
+            if cand_norm < 1e-6:
+                return 0
+            cand_unit = cand_vec / cand_norm
+            cand_contact = center + cand_vec * 0.82
+            outer_probe = cand_contact + 0.8 * PANDA_SPEC.finger_length_m * cand_unit
+            return max(
+                overhead_obstacle_cells(
+                    world_map,
+                    cand_contact.tolist(),
+                    z_low,
+                    z_high,
+                    PANDA_SPEC.palm_half_width_m + 0.015,
+                    exclude_xy=eef_xy,
+                ),
+                overhead_obstacle_cells(
+                    world_map,
+                    outer_probe.tolist(),
+                    z_low,
+                    z_high,
+                    PANDA_SPEC.palm_half_width_m,
+                    exclude_xy=eef_xy,
+                ),
+            )
+
+        if rim_clearance_cells(contact) > 0:
+            angles = np.arctan2(unit[:, 1], unit[:, 0])
+            sector_idx = np.floor(
+                ((angles + np.pi) % (2 * np.pi)) / (np.pi / 6)
+            ).astype(int)
+            best_choice: tuple[tuple[int, float], np.ndarray] | None = None
+            for sec in range(12):
+                mask_sec = sector_idx == sec
+                if int(np.count_nonzero(mask_sec)) < 3:
+                    continue
+                cand_raw = center + np.median(radial[mask_sec], axis=0)
+                cand_vec = cand_raw - center
+                cand_norm = float(np.linalg.norm(cand_vec))
+                if cand_norm < 1e-6:
+                    continue
+                cand_unit = cand_vec / cand_norm
+                score = (
+                    rim_clearance_cells(cand_raw),
+                    -float(cand_unit @ towards_unit),
+                )
+                if best_choice is None or score < best_choice[0]:
+                    best_choice = (score, cand_raw)
+            if best_choice is not None:
+                contact = best_choice[1]
     radial_angle = float(np.arctan2(*(contact - center)[::-1]))
     # In the top-down pose the jaw opening follows local Y.
     yaw = (radial_angle % np.pi) - np.pi / 2

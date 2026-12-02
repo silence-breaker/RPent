@@ -29,11 +29,12 @@ SEMANTIC_TRANSFER_INPUT = "Describe target and destination."
 
 TRANSFER_RECOVERY = """
 When log.result.status is needs_continuation, read the current pose, aperture,
-phase and recovery. During approach or descent, keep the gripper open, adjust
-the approach with move_to or move_pose, and close only after reaching a valid
-grasp. If the object is still held, keep gripper=1 and continue from the current
-pose. If it moved or slipped, locate it again from the current frame. After
-release, check native termination and inspect the placement if still active.
+phase and recovery. If descend stalls or poses.top_grasp landed on an occluding
+edge/fixture instead of the target, do NOT run back_project loops — call
+robo.segment(prompt=..., step=...) once or pick an unoccluded center pixel on
+the target and immediately retry robo.transfer. Otherwise during approach or
+descent keep the gripper open, adjust with move_to or move_pose, and close only
+at a valid grasp; if held, keep gripper=1 and finish placement.
 """
 
 TRANSFER_SKILL = (
