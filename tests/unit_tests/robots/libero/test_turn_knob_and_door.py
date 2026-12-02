@@ -224,47 +224,74 @@ def test_turn_knob_adapts_grasp_depth_and_reverses_at_mechanical_stop(tmp_path):
     assert res_auto.data["achieved_deg"] > 30.0
 
 
-def test_hinged_door_open_uses_arc_waypoints_and_vertical_bar_orientation(tmp_path):
-    rows, cols = np.indices((64, 64))
-    # Vertical front door plane at y = 0.15 facing +y toward cam at (0.65, 0.0)? No, put normal along +x.
-    # Plane perpendicular to x (x = 0.0, spanning y in [-0.15, 0.15], z in [0.95, 1.15]):
-    world = np.stack(
-        (np.zeros((64, 64)), (cols - 32) * 0.005, 1.15 - (rows - 16) * 0.005), axis=-1
-    )
-    handle = (abs(cols - 28) <= 1) & (abs(rows - 32) <= 4)
-    world[handle, 0] = 0.025
-    robot, obs, calls = _setup_robot(tmp_path, world, [0.20, 0.0, 1.15])
+def test_hinged_door_open_uses_measured_radius_and_vertical_bar_orientation(
+    tmp_path,
+):
+    def make_door_world(y_span: float):
+        rows, cols = np.indices((64, 64))
+        ys = np.linspace(-0.04, y_span, 64)[None, :]
+        world = np.stack(
+            (
+                np.zeros((64, 64)),
+                np.broadcast_to(ys, (64, 64)),
+                1.15 - (rows - 16) * 0.005,
+            ),
+            axis=-1,
+        )
+        handle = (abs(cols - 10) <= 2) & (abs(rows - 32) <= 6)
+        world[handle, 0] = 0.025
+        return world
 
-    res = robot.execute_tool(
+    narrow_world = make_door_world(0.18)
+    wide_world = make_door_world(0.36)
+    robot_narrow, obs, _ = _setup_robot(
+        tmp_path / "narrow", narrow_world, [0.20, 0.0, 1.15]
+    )
+    robot_wide, obs_wide, _ = _setup_robot(
+        tmp_path / "wide", wide_world, [0.20, 0.0, 1.15]
+    )
+
+    res = robot_narrow.execute_tool(
         "hinged_door",
         {
             "observation": obs,
             "action": "open",
-            "handle_point": [32, 28],
+            "handle_point": [32, 10],
+            "door_point": [32, 42],
+            "sweep_deg": 80.0,
+        },
+    )
+    res_wide = robot_wide.execute_tool(
+        "hinged_door",
+        {
+            "observation": obs_wide,
+            "action": "open",
+            "handle_point": [32, 10],
             "door_point": [32, 42],
             "sweep_deg": 80.0,
         },
     )
     assert res.data["action"] == "open"
+    assert res_wide.data["radius_m"] > res.data["radius_m"] + 0.10
     arc_moves = [m for m in res.data["moves"] if m["stage"] == "arc"]
     assert len(arc_moves) == 4
     # Handle must swing outward (+x) along the arc.
     assert arc_moves[-1]["final_eef_pos"][0] > arc_moves[0]["final_eef_pos"][0]
 
 
-def test_hinged_door_close_pushes_from_outer_face_along_arc(tmp_path):
+def test_hinged_door_close_auto_corrects_hinge_and_exits_on_stall(tmp_path):
     rows, cols = np.indices((64, 64))
     # Open door plane at x = -0.18 spanning y in [0.0, 0.25], z in [0.92, 1.12]
     world = np.stack(
         (np.full((64, 64), -0.18), cols * 0.004, 1.12 - rows * 0.003), axis=-1
     )
-    # Microwave body sits on the +x side of the open door (x in [-0.05, 0.10]).
     body_patch = (rows >= 10) & (rows <= 30) & (cols >= 48)
     world[body_patch, 0] = 0.05
     world[body_patch, 1] = 0.30
     world[body_patch, 2] = 1.02
     robot, obs, _calls = _setup_robot(tmp_path, world, [-0.15, 0.0, 1.15])
 
+    # Even with wrong hinge_side='right', connected 3D extent picks hinge on +y side.
     res = robot.execute_tool(
         "hinged_door",
         {
@@ -272,9 +299,40 @@ def test_hinged_door_close_pushes_from_outer_face_along_arc(tmp_path):
             "action": "close",
             "handle_point": [32, 5],
             "door_point": [32, 20],
+            "hinge_side": "right",
         },
     )
     assert res.data["action"] == "close"
     arc_moves = [m for m in res.data["moves"] if m["stage"] == "arc_push"]
-    assert len(arc_moves) == 3
+    assert len(arc_moves) == 5
     assert arc_moves[-1]["final_eef_pos"][0] > arc_moves[0]["final_eef_pos"][0]
+
+    # When mechanical stop stalls motion after initial movement, closed-loop sweep stops early.
+    robot_stall, obs_stall, _ = _setup_robot(
+        tmp_path / "stall", world, [-0.15, 0.0, 1.15]
+    )
+    orig_move_to = robot_stall._primitives.move_to
+    arc_count = 0
+
+    def stall_after_two(*, xyz, **kwargs):
+        nonlocal arc_count
+        if abs(xyz[2] - 1.024) < 0.02 and xyz[0] > -0.21:
+            arc_count += 1
+            if arc_count >= 2:
+                cur = robot_stall._primitives.env.raw_obs()["robot0_eef_pos"]
+                return ToolResult(
+                    data={
+                        "final_eef_pos": list(cur),
+                        "final_dist_m": 0.05,
+                        "terminated": False,
+                    }
+                )
+        return orig_move_to(xyz=xyz, **kwargs)
+
+    robot_stall._primitives.move_to = stall_after_two
+    res_stall = robot_stall.execute_tool(
+        "hinged_door",
+        {"observation": obs_stall, "action": "close", "handle_point": [32, 5]},
+    )
+    stall_arcs = [m for m in res_stall.data["moves"] if m["stage"] == "arc_push"]
+    assert len(stall_arcs) == 2

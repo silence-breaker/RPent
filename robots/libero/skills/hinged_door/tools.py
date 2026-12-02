@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Arc-trajectory hinged door skill (microwave and swing doors)."""
+"""Perception-driven closed-loop arc skill for side-hinged doors."""
 
 from __future__ import annotations
 
@@ -24,19 +24,25 @@ import numpy as np
 from pydantic import Field
 
 from components.tools.rgbd.observation import RGBDFrameRef
-from robots.libero.skills.common import move_pose_clear, validate_active_frame
+from robots.libero.skills.common import (
+    PANDA_SPEC,
+    carry_hops,
+    move_pose_clear,
+    validate_active_frame,
+)
 from robots.libero.skills.linear_pull.tools import _nearby_handle, measure_pull_geometry
 from robots.libero.skills.registry import SkillBinding, SkillContext
 from rpent.tools import ToolResult, tool
 from rpent.utils.rpc import RpcError
 
-HINGED_DOOR_CAPABILITY = (
-    "Open or close a side-hinged door (such as a microwave) along a rotary arc."
-)
+HINGED_DOOR_CAPABILITY = "Open or close a side-hinged door (such as a microwave) with RGB-D hinge inference and closed-loop arc sweep."
 PIXEL_DOOR_INPUT = "Pass handle_point=[row, col] on the door handle (and optional door_point=[row, col])."
 SEMANTIC_DOOR_INPUT = "Pass target description (or handle_point to override)."
 
-_DEFAULT_RADIUS_M = 0.235
+_ARC_STEP_DEG = 22.0
+_MAX_OPEN_SWEEP_DEG = 135.0
+_MAX_CLOSE_SWEEP_DEG = 110.0
+_STALL_DISP_M = 0.010
 
 
 def _error_result(phase: str, error: str) -> ToolResult:
@@ -111,7 +117,6 @@ def _fit_door_plane(
             return None
         _, scale, basis = np.linalg.svd(pts - pts.mean(axis=0), full_matrices=False)
         cand = basis[-1].astype(float)
-        # Reject curved/tiny handle cylinders and horizontal floors/tops.
         if abs(cand[2]) > 0.20 or scale[1] < 0.020 or scale[1] < 3.0 * scale[2]:
             return None
         cand[2] = 0.0
@@ -121,7 +126,6 @@ def _fit_door_plane(
         return med, cand
 
     normal: np.ndarray | None = None
-    # Prefer solid flat vertical patches around door_point / handle_point over thin handle bars.
     step_r = max(8, h // 48)
     step_c = max(8, w // 56)
     grid_pts: list[list[int]] = []
@@ -195,68 +199,222 @@ def _body_side_normal(
     if not len(near):
         return cam_normal
     along = near @ cam_normal[:2]
-    pos = int(np.count_nonzero(along > 0.06))
-    neg = int(np.count_nonzero(along < -0.06))
-    return cam_normal if pos >= neg else -cam_normal
+    pos_score = int(np.count_nonzero(along > 0.06))
+    neg_score = int(np.count_nonzero(along < -0.06))
+    return -cam_normal if neg_score > pos_score else cam_normal
 
 
-def _carry_hops(
-    primitives: Any,
-    cur_eef: np.ndarray,
-    target_xy: np.ndarray,
-    carry_z: float,
-    gripper: float,
-    moves: list[dict[str, Any]],
-) -> bool:
-    env = primitives.env
-    delta = target_xy - cur_eef[:2]
-    dist = float(np.linalg.norm(delta))
-    if dist <= 0.20:
-        return False
-    hops = int(np.ceil(dist / 0.20))
-    for i in range(1, hops):
-        frac = i / hops
-        wp = [
-            float(cur_eef[0] + frac * delta[0]),
-            float(cur_eef[1] + frac * delta[1]),
-            carry_z,
+def _connected_extent(
+    plane_t: np.ndarray,
+    direction: float,
+    *,
+    bin_m: float = 0.02,
+    max_gap_bins: int = 2,
+    min_bin_pts: int = 4,
+) -> tuple[float, int]:
+    """Walk outward along the door tangent from handle t=0 until the surface ends."""
+    vals = plane_t * direction
+    vals = vals[vals >= -0.01]
+    if not len(vals):
+        return 0.0, 0
+    max_b = int(np.ceil(min(0.60, float(vals.max())) / bin_m)) + 1
+    counts = np.bincount(
+        np.clip((vals / bin_m).astype(int), 0, max_b), minlength=max_b + 1
+    )
+    gap = 0
+    farthest = 0
+    total = 0
+    for b in range(max_b + 1):
+        if counts[b] >= min_bin_pts:
+            farthest = b
+            total += int(counts[b])
+            gap = 0
+        else:
+            gap += 1
+            if gap > max_gap_bins:
+                break
+    return float((farthest + 0.5) * bin_m), total
+
+
+def _measure_door_geometry(
+    world: np.ndarray,
+    handle_xyz: np.ndarray,
+    cam_normal: np.ndarray,
+    door_xyz: np.ndarray | None,
+    action: str,
+    hinge_side: str | None,
+) -> dict[str, Any]:
+    """Infer door plane offset, hinge direction, door radius, and sweep sign from RGB-D."""
+    up = np.array([0.0, 0.0, 1.0])
+    tangent = np.array([-cam_normal[1], cam_normal[0], 0.0], dtype=float)
+    tangent /= np.linalg.norm(tangent)
+
+    stride = max(1, min(world.shape[:2]) // 512)
+    sub = world[::stride, ::stride, :3].reshape(-1, 3).astype(np.float64)
+    sub = sub[np.isfinite(sub).all(axis=1) & (np.abs(sub).sum(axis=1) > 0)]
+
+    rel = sub - handle_xyz
+    dz = rel[:, 2]
+    dt = rel @ tangent
+    dn = rel @ cam_normal
+    slab = (np.abs(dz) < 0.08) & (np.abs(dt) < 0.60) & (dn > -0.10) & (dn < 0.05)
+
+    plane_dn = -0.025 if action == "open" else 0.0
+    pos_ext, pos_n = 0.0, 0
+    neg_ext, neg_n = 0.0, 0
+    if slab.any():
+        bins = np.linspace(-0.08, 0.04, 25)
+        hist, edges = np.histogram(dn[slab], bins=bins)
+        peak_i = int(np.argmax(hist))
+        if int(hist[peak_i]) > 0:
+            plane_dn = float(0.5 * (edges[peak_i] + edges[peak_i + 1]))
+        plane_t = dt[slab & (np.abs(dn - plane_dn) < 0.020)]
+        min_pts = max(2, world.shape[0] // 256)
+        pos_ext, pos_n = _connected_extent(plane_t, 1.0, min_bin_pts=min_pts)
+        neg_ext, neg_n = _connected_extent(plane_t, -1.0, min_bin_pts=min_pts)
+
+    left_hinge = np.cross(cam_normal, up)
+    preferred_dir = -left_hinge if hinge_side == "right" else left_hinge
+    pos_side = float(tangent[:2] @ preferred_dir[:2]) >= 0
+
+    close_dir = (
+        _body_side_normal(world, handle_xyz, cam_normal)
+        if action == "close"
+        else cam_normal
+    )
+
+    if action == "close":
+        high_ext, low_ext = max(pos_ext, neg_ext), min(pos_ext, neg_ext)
+        if high_ext >= 0.10 and high_ext >= 1.8 * max(low_ext, 1e-4):
+            choose_pos = pos_ext >= neg_ext
+        elif (
+            door_xyz is not None
+            and abs(float((door_xyz - handle_xyz) @ tangent)) > 0.03
+        ):
+            choose_pos = float((door_xyz - handle_xyz) @ tangent) > 0
+        else:
+            choose_pos = pos_side if hinge_side is not None else (pos_n >= neg_n)
+    else:
+        if (
+            hinge_side is None
+            and door_xyz is not None
+            and abs(float(door_xyz[2] - handle_xyz[2])) <= 0.06
+            and abs(float((door_xyz[:2] - handle_xyz[:2]) @ cam_normal[:2])) <= 0.06
+            and abs(float((door_xyz - handle_xyz) @ tangent)) > 0.03
+        ):
+            choose_pos = float((door_xyz - handle_xyz) @ tangent) > 0
+        elif (
+            hinge_side is not None
+            and min(pos_ext, neg_ext) > 0.0
+            and (max(pos_ext, neg_ext) / max(min(pos_ext, neg_ext), 1e-4) < 1.35)
+        ):
+            choose_pos = pos_side
+        elif max(pos_ext, neg_ext) >= 0.10:
+            choose_pos = (
+                pos_ext > neg_ext
+                if abs(pos_ext - neg_ext) >= 0.03
+                else (pos_n >= neg_n)
+            )
+        else:
+            choose_pos = pos_side
+
+    hinge_dir = tangent if choose_pos else -tangent
+    measured_ext = pos_ext if choose_pos else neg_ext
+    radius_m = float(np.clip(measured_ext, 0.10, 0.60))
+
+    if action == "close" and slab.any():
+        dn_c = rel @ close_dir
+        t_hinge = rel @ hinge_dir
+        body_junc = t_hinge[
+            (np.abs(dz) < 0.08)
+            & (dn_c > 0.06)
+            & (dn_c < 0.30)
+            & (t_hinge > 0.04)
+            & (t_hinge < 0.55)
         ]
-        moves.append(
-            {
-                "stage": "carry",
-                **primitives.move_to(
-                    xyz=wp, gripper=gripper, tol=0.022, step_clip=0.025, max_steps=45
-                ).data,
-            }
+        if len(body_junc) >= 12:
+            junc_p50 = float(np.percentile(body_junc, 50))
+            if junc_p50 >= 0.10:
+                radius_m = float(np.clip(min(radius_m, junc_p50), 0.10, 0.60))
+
+    sweep_dir = close_dir if action == "close" else cam_normal
+    swing_sign = 1.0 if float(np.cross(sweep_dir[:2], hinge_dir[:2])) >= 0 else -1.0
+    pivot_depth = min(plane_dn - 0.02, -0.02)
+    return {
+        "sub": sub,
+        "tangent": tangent,
+        "plane_dn": plane_dn,
+        "hinge_dir": hinge_dir,
+        "radius_m": radius_m,
+        "close_dir": close_dir,
+        "swing_sign": swing_sign,
+        "pivot_depth": pivot_depth,
+    }
+
+
+def _measure_handle_grasp(
+    geom: dict[str, Any],
+    handle_xyz: np.ndarray,
+    cam_normal: np.ndarray,
+) -> tuple[float, float, float]:
+    """Measure protruding handle cluster to derive top/center grasp Z, protrusion, and yaw."""
+    sub = geom["sub"]
+    tangent = geom["tangent"]
+    plane_dn = geom["plane_dn"]
+    rel = sub - handle_xyz
+    dt = rel @ tangent
+    dn = rel @ cam_normal
+    dz = rel[:, 2]
+    h_mask = (
+        (np.abs(dz) < 0.16)
+        & (np.abs(dt) < 0.035)
+        & (dn > plane_dn + 0.010)
+        & (dn < 0.08)
+    )
+    pts = sub[h_mask]
+    if len(pts) < 6:
+        return (
+            float(handle_xyz[2]),
+            0.0,
+            float(np.arctan2(cam_normal[1], cam_normal[0])),
         )
-        if env.terminated or env.truncated:
-            return True
-    return False
+
+    z_lo, z_hi = np.percentile(pts[:, 2], [2, 98])
+    span_z = float(z_hi - z_lo)
+    span_t = float(np.percentile(dt[h_mask], 98) - np.percentile(dt[h_mask], 2))
+    protrusion = float(max(0.0, np.median(dn[h_mask] - plane_dn)))
+    if span_z > 1.3 * max(span_t, 0.01):
+        grasp_z = float(max(0.5 * (z_lo + z_hi), z_hi - PANDA_SPEC.finger_engage_m))
+        yaw_grasp = float(np.arctan2(cam_normal[1], cam_normal[0]))
+    else:
+        grasp_z = float(0.5 * (z_lo + z_hi))
+        yaw_grasp = float(np.arctan2(tangent[1], tangent[0]))
+    return grasp_z, protrusion, yaw_grasp
 
 
 @tool(name="hinged_door", exclude=("context",))
 def hinged_door(
     observation: RGBDFrameRef,
-    action: Literal["open", "close"],
+    action: Literal["open", "close"] = "open",
     handle_point: Annotated[list[int], Field(min_length=2, max_length=2)] | None = None,
     door_point: Annotated[list[int], Field(min_length=2, max_length=2)] | None = None,
     *,
     target: Annotated[str, Field(min_length=1, max_length=256, pattern=r"\S")]
     | None = None,
     hinge_side: Literal["left", "right"] | None = None,
-    sweep_deg: Annotated[float, Field(ge=25.0, le=125.0)] = 105.0,
+    sweep_deg: Annotated[float, Field(ge=20.0, le=150.0)] | None = None,
     context: SkillContext,
 ) -> ToolResult:
-    """Open or close a side-hinged door along a rotary arc from calibrated agentview.
+    """Open or close a side-hinged door using measured RGB-D door radius and closed-loop arc sweep.
 
     Args:
         observation: Current calibrated agentview RGB-D frame reference.
-        action: Whether to 'open' or 'close' the hinged door.
-        handle_point: Confirmed [row, col] on the door handle.
-        door_point: Optional [row, col] on the door panel toward the hinge.
+        action: 'open' grasps handle and sweeps outward; 'close' pushes door face inward.
+        handle_point: Confirmed [row, col] on the door handle (or outer door edge when open).
+        door_point: Optional [row, col] on the flat door face toward the hinge.
         target: Optional handle description when Molmo is connected.
-        hinge_side: Optional viewer-perspective hinge side ('left' or 'right').
-        sweep_deg: Arc sweep angle in degrees around the vertical hinge.
+        hinge_side: Optional hinge location ('left' or 'right'); auto-detected from 3D geometry.
+        sweep_deg: Optional sweep arc angle in degrees (omit for closed-loop stop/success exit).
     """
     primitives = context.primitives
     env = primitives.env
@@ -314,44 +472,36 @@ def hinged_door(
             "localize", "Could not fit vertical door plane at handle_point"
         )
     handle_xyz, cam_normal, door_xyz = fitted
+    geom = _measure_door_geometry(
+        world, handle_xyz, cam_normal, door_xyz, action, hinge_side
+    )
+    hinge_dir = geom["hinge_dir"]
+    radius_m = geom["radius_m"]
+    swing_sign = geom["swing_sign"]
     up = np.array([0.0, 0.0, 1.0])
     moves: list[dict[str, Any]] = []
 
     if action == "open":
-        hinge_dir = np.cross(cam_normal, up)
-        if hinge_side == "right":
-            hinge_dir = -hinge_dir
-        elif (
-            hinge_side is None
-            and door_xyz is not None
-            and abs(float(door_xyz[2] - handle_xyz[2])) <= 0.05
-            and abs(float((door_xyz[:2] - handle_xyz[:2]) @ cam_normal[:2])) <= 0.06
-        ):
-            tangential = door_xyz - handle_xyz
-            tangential -= float(tangential @ cam_normal) * cam_normal
-            tangential[2] = 0.0
-            if float(np.linalg.norm(tangential)) >= 0.05:
-                hinge_dir = tangential / float(np.linalg.norm(tangential))
+        grasp_z, _, yaw_grasp = _measure_handle_grasp(geom, handle_xyz, cam_normal)
         pivot_xy = (
-            handle_xyz[:2] - 0.055 * cam_normal[:2] + _DEFAULT_RADIUS_M * hinge_dir[:2]
+            handle_xyz[:2]
+            + geom["pivot_depth"] * cam_normal[:2]
+            + radius_m * hinge_dir[:2]
         )
-        swing_sign = (
-            1.0 if float(np.cross(cam_normal[:2], hinge_dir[:2])) >= 0 else -1.0
+        grasp = (
+            np.array([handle_xyz[0], handle_xyz[1], grasp_z], dtype=float)
+            + 0.004 * cam_normal
         )
-
-        # Top-down grasp on the protruding vertical handle bar: align jaw_axis
-        # parallel to the door face so fingers straddle the bar front/back-clear.
-        grasp = handle_xyz + 0.004 * cam_normal + 0.045 * up
-        ready = grasp + 0.10 * up
-        yaw_grasp = float(np.arctan2(cam_normal[1], cam_normal[0]))
+        ready = grasp + PANDA_SPEC.carry_lift_m * up
 
         phase = "approach"
         carry_z = max(float(cur_eef[2]), float(ready[2]))
-        if _carry_hops(primitives, cur_eef, ready[:2], carry_z, -1.0, moves):
+        if carry_hops(primitives, cur_eef, ready[:2], carry_z, -1.0, moves):
             return ToolResult(
                 data={
                     "status": "succeeded" if env.terminated else "truncated",
                     "phase": phase,
+                    "radius_m": round(radius_m, 4),
                     "moves": moves,
                     "terminated": env.terminated,
                     "truncated": env.truncated,
@@ -366,8 +516,8 @@ def hinged_door(
                     yaw_grasp,
                     gripper=-1.0,
                     tol=0.012,
-                    ori_tol=0.10,
-                    step_clip=0.025,
+                    ori_tol=PANDA_SPEC.ori_tol_rad,
+                    step_clip=PANDA_SPEC.step_clip_fast_m,
                     max_steps=90,
                 ),
             }
@@ -377,6 +527,7 @@ def hinged_door(
                 data={
                     "status": "succeeded" if env.terminated else "truncated",
                     "phase": phase,
+                    "radius_m": round(radius_m, 4),
                     "moves": moves,
                     "terminated": env.terminated,
                     "truncated": env.truncated,
@@ -388,7 +539,7 @@ def hinged_door(
                 **primitives.move_to(
                     xyz=grasp.tolist(),
                     gripper=-1.0,
-                    tol=0.008,
+                    tol=PANDA_SPEC.pos_tol_fine_m,
                     step_clip=0.015,
                     max_steps=75,
                 ).data,
@@ -399,6 +550,7 @@ def hinged_door(
                 data={
                     "status": "succeeded" if env.terminated else "truncated",
                     "phase": phase,
+                    "radius_m": round(radius_m, 4),
                     "moves": moves,
                     "terminated": env.terminated,
                     "truncated": env.truncated,
@@ -412,6 +564,7 @@ def hinged_door(
                 data={
                     "status": "succeeded" if env.terminated else "truncated",
                     "phase": phase,
+                    "radius_m": round(radius_m, 4),
                     "moves": moves,
                     "terminated": env.terminated,
                     "truncated": env.truncated,
@@ -419,9 +572,13 @@ def hinged_door(
             )
 
         phase = "sweep"
-        sweep_rad = swing_sign * float(np.deg2rad(sweep_deg))
-        for frac in (0.25, 0.50, 0.75, 1.0):
-            theta = frac * sweep_rad
+        target_deg = sweep_deg if sweep_deg is not None else _MAX_OPEN_SWEEP_DEG
+        n_steps = max(1, int(np.ceil(target_deg / _ARC_STEP_DEG)))
+        sweep_rad = swing_sign * float(np.deg2rad(target_deg))
+        prev_pos = np.asarray(env.raw_obs()["robot0_eef_pos"], dtype=float)
+        final_theta = 0.0
+        for idx in range(1, n_steps + 1):
+            theta = (idx / n_steps) * sweep_rad
             arc_xy = _rotate_xy_about(grasp[:2], pivot_xy, theta)
             res = primitives.move_to(
                 xyz=[float(arc_xy[0]), float(arc_xy[1]), float(grasp[2])],
@@ -431,39 +588,48 @@ def hinged_door(
                 max_steps=80,
             ).data
             moves.append({"stage": "arc", **res})
+            final_theta = theta
+            cur_pos = np.asarray(res.get("final_eef_pos", prev_pos), dtype=float)
+            disp = float(np.linalg.norm(cur_pos - prev_pos))
+            prev_pos = cur_pos
             if env.terminated or env.truncated:
+                break
+            if sweep_deg is None and idx > 1 and disp < _STALL_DISP_M:
                 break
 
         if not (env.terminated or env.truncated):
             phase = "release"
             primitives.release(max_steps=15)
             out_xy = _rotate_xy_about(
-                grasp[:2] + 0.05 * cam_normal[:2], pivot_xy, sweep_rad
+                grasp[:2] + 0.05 * cam_normal[:2], pivot_xy, final_theta
             )
             primitives.move_to(
-                xyz=[float(out_xy[0]), float(out_xy[1]), float(grasp[2]) + 0.08],
+                xyz=[
+                    float(out_xy[0]),
+                    float(out_xy[1]),
+                    float(grasp[2]) + PANDA_SPEC.carry_lift_m,
+                ],
                 gripper=-1.0,
                 tol=0.020,
-                step_clip=0.025,
+                step_clip=PANDA_SPEC.step_clip_fast_m,
                 max_steps=40,
             )
     else:
-        close_dir = _body_side_normal(world, handle_xyz, cam_normal)
-        swing_sign = -1.0 if hinge_side == "right" else 1.0
-        hinge_vec = (
-            np.cross(up, close_dir) if swing_sign > 0 else np.cross(close_dir, up)
+        close_dir = geom["close_dir"]
+        pivot_xy = handle_xyz[:2] + radius_m * hinge_dir[:2]
+        outer_xy = handle_xyz[:2] - (0.8 * PANDA_SPEC.palm_half_width_m) * close_dir[:2]
+        ready_z = max(
+            float(cur_eef[2]), float(handle_xyz[2]) + PANDA_SPEC.carry_lift_m + 0.03
         )
-        pivot_xy = handle_xyz[:2] + _DEFAULT_RADIUS_M * hinge_vec[:2]
-        outer_xy = handle_xyz[:2] - 0.055 * close_dir[:2]
-        ready_z = max(float(cur_eef[2]), float(handle_xyz[2]) + 0.11)
 
         phase = "approach"
         primitives.set_gripper(gripper=1.0, steps=8)
-        if _carry_hops(primitives, cur_eef, outer_xy, ready_z, 1.0, moves):
+        if carry_hops(primitives, cur_eef, outer_xy, ready_z, 1.0, moves):
             return ToolResult(
                 data={
                     "status": "succeeded" if env.terminated else "truncated",
                     "phase": phase,
+                    "radius_m": round(radius_m, 4),
                     "moves": moves,
                     "terminated": env.terminated,
                     "truncated": env.truncated,
@@ -478,7 +644,7 @@ def hinged_door(
                     [
                         float(outer_xy[0]),
                         float(outer_xy[1]),
-                        float(handle_xyz[2]) + 0.09,
+                        float(handle_xyz[2]) + PANDA_SPEC.carry_lift_m,
                     ],
                     yaw,
                     gripper=1.0,
@@ -506,19 +672,28 @@ def hinged_door(
                 }
             )
         phase = "sweep"
-        close_rad = swing_sign * float(np.deg2rad(max(sweep_deg, 95.0)))
-        for frac in (1.0 / 3.0, 2.0 / 3.0, 1.0):
+        target_deg = sweep_deg if sweep_deg is not None else _MAX_CLOSE_SWEEP_DEG
+        n_steps = max(1, int(np.ceil(target_deg / _ARC_STEP_DEG)))
+        close_rad = swing_sign * float(np.deg2rad(target_deg))
+        prev_pos = np.asarray(env.raw_obs()["robot0_eef_pos"], dtype=float)
+        for idx in range(1, n_steps + 1):
             if env.terminated or env.truncated:
                 break
-            wp_xy = _rotate_xy_about(outer_xy, pivot_xy, frac * close_rad)
+            theta = (idx / n_steps) * close_rad
+            wp_xy = _rotate_xy_about(outer_xy, pivot_xy, theta)
             res = primitives.move_to(
                 xyz=[float(wp_xy[0]), float(wp_xy[1]), float(handle_xyz[2])],
                 gripper=1.0,
-                tol=0.018,
+                tol=PANDA_SPEC.pos_tol_coarse_m,
                 step_clip=0.022,
                 max_steps=80,
             ).data
             moves.append({"stage": "arc_push", **res})
+            cur_pos = np.asarray(res.get("final_eef_pos", prev_pos), dtype=float)
+            disp = float(np.linalg.norm(cur_pos - prev_pos))
+            prev_pos = cur_pos
+            if sweep_deg is None and idx > 1 and disp < _STALL_DISP_M:
+                break
 
     status = "succeeded" if env.terminated else "needs_continuation"
     if env.truncated and not env.terminated:
@@ -529,6 +704,7 @@ def hinged_door(
             "phase": phase,
             "action": action,
             "handle_xyz": handle_xyz.round(4).tolist(),
+            "radius_m": round(radius_m, 4),
             "moves": moves,
             "terminated": env.terminated,
             "truncated": env.truncated,
