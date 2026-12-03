@@ -18,9 +18,12 @@ from __future__ import annotations
 
 import json
 from collections.abc import Iterable
+from typing import TYPE_CHECKING
 
 from rpent.prompt.utils import PromptNode
-from rpent.tools.base import Tool
+
+if TYPE_CHECKING:
+    from rpent.tools.base import Tool
 from rpent.utils.templates import substitute
 
 CONTROL = """

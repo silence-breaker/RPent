@@ -197,6 +197,8 @@ class Toolkit:
     :meth:`close` to release robot-side primitives / servers at the end of the run.
     """
 
+    _capture_observations = True
+
     def __init__(
         self,
         *,

@@ -99,16 +99,40 @@ def test_tool_declarations_match_pre_refactor_contracts(group: str) -> None:
             "type": "boolean",
             "description": "Attach recorded images. Set False to read state and artifact names only.",
         }
+        expected["move_pose"]["input_schema"]["properties"]["target_quat"] = {
+            "description": "World-frame XYZW quaternion, exclusive with pitch and yaw.",
+            "items": {"type": "number"},
+            "maxItems": 4,
+            "minItems": 4,
+            "type": ["array", "null"],
+        }
         expected["segment"]["input_schema"]["properties"]["measure"] = {
             "anyOf": [
-                {"type": "string", "enum": ["top_grasp", "container_opening"]},
+                {
+                    "type": "string",
+                    "enum": [
+                        "top_grasp",
+                        "container_opening",
+                        "adaptive_grasp",
+                        "support_surface",
+                    ],
+                },
                 {"type": "null"},
             ],
             "description": (
-                "Estimate tool xyz in a single read. Use top_grasp for a tabletop\n"
-                "object selected by a point on its visible top face, or\n"
-                "container_opening for an open receptacle whose mask includes its rim."
+                "Estimate a top grasp, a grasp on a hollow rim, a receptacle\n"
+                "opening, or the height of a support surface."
             ),
+        }
+        expected["segment"]["input_schema"]["properties"]["fallback_point"] = {
+            "description": (
+                "Positive [row, col] to try on the same image when\n"
+                "the text prompt does not yield an accepted mask."
+            ),
+            "items": {"type": "integer"},
+            "maxItems": 2,
+            "minItems": 2,
+            "type": ["array", "null"],
         }
     declarations = TOOL_DECLARATIONS[group]
     actual = {
