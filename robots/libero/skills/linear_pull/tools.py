@@ -1089,8 +1089,10 @@ class LinearPullSkill:
                         if env.terminated
                         else {
                             "error": (
-                                "Close approach did not converge; verify panel_point "
-                                "is on the handle-bearing front face (not a cabinet side wall)"
+                                "Close approach did not converge; re-click directly on "
+                                "the open drawer's bar handle on the latest agentview "
+                                "frame and re-call close_panel (never click a cabinet "
+                                "side wall or run back_project sweeps)."
                             )
                         }
                     ),

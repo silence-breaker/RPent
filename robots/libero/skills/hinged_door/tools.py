@@ -428,12 +428,12 @@ def _measure_door_geometry(
         dn_c = rel @ close_dir
         t_hinge = rel @ hinge_dir
         body_junc = t_hinge[
-            (sub[:, 2] > table_z + 0.035)
+            (sub[:, 2] >= door_mid_z - 0.02)
             & (np.abs(dz) < 0.12)
-            & (dn_c > 0.06)
-            & (dn_c < 0.30)
-            & (t_hinge > 0.04)
-            & (t_hinge < 0.55)
+            & (dn_c > 0.04)
+            & (dn_c < 0.22)
+            & (t_hinge >= max(0.10, 0.5 * measured_ext))
+            & (t_hinge <= measured_ext + 0.03)
         ]
         if len(body_junc) >= 12:
             junc_p50 = float(np.percentile(body_junc, 50))

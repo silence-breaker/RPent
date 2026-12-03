@@ -2177,3 +2177,40 @@ def test_close_panel_preserves_handle_axis_past_camera_center():
 
     # Ready pose must stay on the exterior (+Y > 0.02) side of surface, not flipped to -Y.
     assert captured["ready"][1] > 0.04
+
+
+def test_measure_door_geometry_close_ignores_tabletop_mug_in_radius():
+    from robots.libero.skills.hinged_door.tools import _measure_door_geometry
+
+    # Door along +Y (y in [0.0, 0.30]) at x=0, z in [0.92, 1.10], clicked at outer tip y=0.01.
+    yy, zz = np.meshgrid(np.linspace(0.0, 0.30, 31), np.linspace(0.92, 1.10, 19))
+    door_pts = np.column_stack([np.zeros_like(yy).ravel(), yy.ravel(), zz.ravel()])
+    tx, ty = np.meshgrid(np.linspace(-0.25, 0.15, 15), np.linspace(-0.10, 0.35, 15))
+    table_pts = np.column_stack([tx.ravel(), ty.ravel(), np.full(tx.size, 0.90)])
+    # Foreground mug on table behind door at y=0.07, z in [0.94, 0.99] -> should NOT shrink radius_m.
+    mx, my, mz = np.meshgrid(
+        np.linspace(-0.14, -0.07, 6),
+        np.linspace(0.05, 0.09, 6),
+        np.linspace(0.94, 0.99, 6),
+    )
+    mug_pts = np.column_stack([mx.ravel(), my.ravel(), mz.ravel()])
+    # Appliance body junction at hinge y=0.29, z in [0.95, 1.10].
+    bx, by, bz = np.meshgrid(
+        np.linspace(-0.18, -0.05, 6),
+        np.linspace(0.25, 0.32, 6),
+        np.linspace(0.95, 1.10, 6),
+    )
+    body_pts = np.column_stack([bx.ravel(), by.ravel(), bz.ravel()])
+    all_pts = np.vstack([door_pts, table_pts, mug_pts, body_pts])
+    side = int(np.ceil(np.sqrt(len(all_pts))))
+    world = np.zeros((side, side, 3), dtype=np.float32)
+    world.reshape(-1, 3)[: len(all_pts)] = all_pts
+    geom = _measure_door_geometry(
+        world,
+        handle_xyz=np.array([0.0, 0.01, 0.96]),
+        cam_normal=np.array([1.0, 0.0, 0.0]),
+        door_xyz=np.array([0.0, 0.15, 1.02]),
+        action="close",
+        hinge_side="right",
+    )
+    assert geom["radius_m"] >= 0.25

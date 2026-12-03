@@ -651,27 +651,27 @@ def push(
         if env.terminated or env.truncated:
             break
 
-        if stroke_idx + 1 < max_strokes and context.sam3_client is not None:
-            cur_eef = np.asarray(push_res["final_eef_pos"], dtype=float)
-            predicted = body_xyz.copy()
-            pushed_xy = cur_eef[:2] - contact[:2]
-            if float(pushed_xy @ dir_xy) > 0:
-                predicted[:2] += pushed_xy
-            retreat_z = max(
-                cur_eef[2] + 0.14,
-                initial_table_z + PANDA_SPEC.wrist_clearance_height_m + 0.03,
-            )
-            rx = float(cur_eef[0] - 0.10 * dir_xy[0])
-            ry = float(cur_eef[1] - 0.10 * dir_xy[1])
-            primitives.move_to(
-                xyz=[rx, ry, retreat_z],
-                gripper=1.0,
-                tol=0.022,
-                step_clip=0.030,
-                max_steps=35,
-            )
-            if env.terminated or env.truncated:
-                break
+        cur_eef = np.asarray(push_res["final_eef_pos"], dtype=float)
+        predicted = body_xyz.copy()
+        pushed_xy = cur_eef[:2] - contact[:2]
+        if float(pushed_xy @ dir_xy) > 0:
+            predicted[:2] += pushed_xy
+        retreat_z = max(
+            cur_eef[2] + 0.14,
+            initial_table_z + PANDA_SPEC.wrist_clearance_height_m + 0.03,
+        )
+        rx = float(cur_eef[0] - 0.10 * dir_xy[0])
+        ry = float(cur_eef[1] - 0.10 * dir_xy[1])
+        primitives.move_to(
+            xyz=[rx, ry, retreat_z],
+            gripper=1.0,
+            tol=0.022,
+            step_clip=0.030,
+            max_steps=35,
+        )
+        if env.terminated or env.truncated:
+            break
+        if context.sam3_client is not None:
             refreshed = _refresh_body(
                 context,
                 observation,
@@ -685,7 +685,8 @@ def push(
                 initial_rim_z,
             )
             if refreshed is None:
-                error_msg = "Lost visual tracking of body after stroke"
+                if stroke_idx + 1 < max_strokes:
+                    error_msg = "Lost visual tracking of body after stroke"
                 break
             world, body_info = refreshed
             stroke_log["new_body_xyz"] = body_info["body_xyz"].round(4).tolist()
