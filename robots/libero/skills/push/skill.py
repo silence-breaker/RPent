@@ -79,6 +79,27 @@ def _rotate_2d(vec: np.ndarray, deg: float) -> np.ndarray:
     return np.array([c * vec[0] - s * vec[1], s * vec[0] + c * vec[1]], dtype=float)
 
 
+def _dilate_mask(mask: np.ndarray, radius: int) -> np.ndarray:
+    if radius <= 0 or not mask.any():
+        return mask
+    h, w = mask.shape
+    vert = mask.copy()
+    for dr in range(-radius, radius + 1):
+        if dr == 0:
+            continue
+        r0, r1 = max(0, dr), min(h, h + dr)
+        sr0, sr1 = max(0, -dr), min(h, h - dr)
+        vert[r0:r1] |= mask[sr0:sr1]
+    out = vert.copy()
+    for dc in range(-radius, radius + 1):
+        if dc == 0:
+            continue
+        c0, c1 = max(0, dc), min(w, w + dc)
+        sc0, sc1 = max(0, -dc), min(w, w - dc)
+        out[:, c0:c1] |= vert[:, sc0:sc1]
+    return out
+
+
 def _forward_obstacles(
     scene_pts: np.ndarray,
     body_xy: np.ndarray,
@@ -141,11 +162,13 @@ def _plan_stroke(
 
     stride = max(1, min(static_world.shape[:2]) // 256)
     sub = static_world[::stride, ::stride, :3]
-    valid = (
-        np.isfinite(sub).all(axis=2)
-        & (np.abs(sub).sum(axis=2) > 0)
-        & (~static_exclude[::stride, ::stride])
+    # Dilate the body mask slightly before sampling forward obstacles so 1-3 unmasked
+    # rim pixels bordering the segmentation do not trigger false forward blocks.
+    ex_sub = _dilate_mask(
+        static_exclude[::stride, ::stride],
+        max(2, int(round(0.01 * min(sub.shape[:2])))),
     )
+    valid = np.isfinite(sub).all(axis=2) & (np.abs(sub).sum(axis=2) > 0) & (~ex_sub)
     scene_pts = sub[valid]
     lookahead = float(min(dist, PANDA_SPEC.carry_hop_m))
 
@@ -159,7 +182,10 @@ def _plan_stroke(
             along_s = rel_s @ dir_xy
             perp_s = rel_s @ perp_vec
             rear_proj = float(np.percentile(along_s, 20))
-            front_proj = float(max(0.02, np.percentile(along_s, 90)))
+            front_proj = (
+                float(max(0.02, np.percentile(along_s, 99)))
+                + PANDA_SPEC.finger_engage_m
+            )
             half_perp = float(
                 np.clip(
                     0.5 * (np.percentile(perp_s, 95) - np.percentile(perp_s, 5)),
@@ -563,7 +589,7 @@ def push(
             break
 
         pre_res = primitives.move_to(
-            xyz=pre.tolist(), gripper=1.0, tol=0.012, step_clip=0.024, max_steps=60
+            xyz=pre.tolist(), gripper=1.0, tol=0.010, step_clip=0.024, max_steps=60
         ).data
         stroke_log["pre_dist_m"] = pre_res["final_dist_m"]
         if env.terminated or env.truncated:
@@ -673,8 +699,9 @@ def push(
     elif status == "needs_continuation":
         px_note = f" with body_point={body_pixel}" if body_pixel is not None else ""
         data["next_hint"] = (
-            f"Re-call push on the latest agentview frame{px_note} "
-            "(and updated goal_point if needed) to finish remaining_xy."
+            f"Re-call push directly on the latest agentview frame{px_note} "
+            "(and updated goal_point if needed) to finish remaining_xy; do not "
+            "run probe_depth/back_project grids or manual move_to."
         )
     return ToolResult(data=data)
 

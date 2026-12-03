@@ -134,3 +134,49 @@ def test_pick_place_horizontal_entry_executes_insert_and_retract():
     assert "insert" in phases
     # Final move retracts back out to entry_xy at insert_z ([0.25, -0.14, 0.91])
     assert recorded_moves[-1][1][1] == -0.14
+
+
+def test_push_plan_stroke_ignores_bordering_rim_but_steers_around_low_obstacle():
+    from robots.libero.skills.push.skill import _plan_stroke
+
+    rows, cols = np.mgrid[:256, :256]
+    xs = (rows - 128) * 0.004
+    ys = (cols - 128) * 0.004
+    zs = np.full((256, 256), 0.90, dtype=float)
+
+    # Circular plate centered at (0, 0) with radius 0.06m, rim height 0.918m (border
+    # extends 1px outside the SAM mask so edge pixels sit unmasked at r ~= 0.06..0.068).
+    dist_center = np.hypot(xs, ys)
+    body_geom = dist_center <= 0.064
+    zs[body_geom] = 0.916
+    zs[(dist_center >= 0.052) & body_geom] = 0.918
+    static_exclude = dist_center <= 0.056
+
+    world = np.stack((xs, ys, zs), axis=-1)
+    samples = world[static_exclude]
+    body = {
+        "mask": static_exclude,
+        "samples": samples,
+        "body_xyz": np.median(samples, axis=0),
+        "rim_z": float(np.percentile(samples[:, 2], 90)),
+        "table_z": 0.90,
+    }
+    goal_xyz = np.array([0.0, 0.24, 0.90])
+
+    # Clear path: bordering unmasked rim pixels must NOT trigger escape mode.
+    _, _, _, dir_clear, _, _, esc_clear = _plan_stroke(
+        world, static_exclude, body, goal_xyz, None
+    )
+    assert esc_clear is False
+    assert dir_clear[1] > 0.95
+
+    # Genuine low obstacle (table_z + 0.018m) straight ahead along +Y: must steer
+    # around via a non-escape rear angle (not +90/-90 escape).
+    obs_world = world.copy()
+    low_obs = (np.abs(xs) <= 0.03) & (ys >= 0.09) & (ys <= 0.14)
+    obs_world[low_obs, 2] = 0.918
+    _, _, _, dir_steer, _, _, esc_steer = _plan_stroke(
+        obs_world, static_exclude, body, goal_xyz, None
+    )
+    assert esc_steer is False
+    assert abs(dir_steer[0]) > 0.2 and dir_steer[1] > 0.7
