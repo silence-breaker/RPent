@@ -957,9 +957,18 @@ class LinearPullSkill:
             anchors = [panel_point] + ([face_point] if face_point is not None else [])
             ref_pts = _finite(_patch(world, panel_point, max(3, world.shape[0] // 80)))
             ref_xyz = np.median(ref_pts, axis=0) if len(ref_pts) else None
-            fit = fit_vertical_plane(world, anchors, cam_pos, ref_xyz=ref_xyz)
+            fit = fit_vertical_plane(
+                world, anchors, cam_pos, ref_xyz=ref_xyz, max_plane_dist=0.05
+            )
             if fit is None and ref_xyz is not None:
-                fit = fit_vertical_plane(world, anchors, cam_pos, max_xy_dist=0.35)
+                fit = fit_vertical_plane(
+                    world,
+                    anchors,
+                    cam_pos,
+                    ref_xyz=ref_xyz,
+                    max_xy_dist=0.35,
+                    max_plane_dist=0.05,
+                )
             if fit is not None:
                 surf, ax = fit
                 geometry = PullGeometry(
@@ -967,7 +976,10 @@ class LinearPullSkill:
                 )
         if geometry is None:
             return self._localization_error(
-                "Could not fit vertical front plane; pick a clear flat panel_point"
+                "Could not fit vertical front plane at panel_point; click directly on "
+                "the protruding bar handle (not the drawer top rim or interior), or "
+                "segment(prompt='drawer handle') and pass "
+                "panel_point=[int((y1+y2)/2), int((x1+x2)/2)]."
             )
 
         axis = geometry.axis.copy()

@@ -1989,10 +1989,26 @@ def _measure_transfer_pose(
             "span_xy_m": spans.round(4).tolist(),
         }
     xy = xy_bounds.mean(axis=0)
+    top_yaw: dict[str, float] = {}
+    if measure == "top_grasp" and (support_z is None or top_z - support_z > 0.035):
+        from robots.libero.skills.common import PANDA_SPEC
+
+        surf_xy = surface[:, :2].astype(float)
+        cov = np.cov((surf_xy - surf_xy.mean(axis=0)).T)
+        _, evecs = np.linalg.eigh(cov)
+        minor_dir, major_dir = evecs[:, 0], evecs[:, 1]
+        minor_span = float(np.ptp(np.percentile(surf_xy @ minor_dir, [5, 95])))
+        major_span = float(np.ptp(np.percentile(surf_xy @ major_dir, [5, 95])))
+        if minor_span < PANDA_SPEC.gripper_max_open_m * 0.65 and major_span >= max(
+            0.035, 1.8 * minor_span
+        ):
+            jaw_angle = float(np.arctan2(minor_dir[1], minor_dir[0]))
+            top_yaw["yaw"] = round(float((jaw_angle % np.pi) - np.pi / 2), 4)
     return {
         "xyz": [round(float(xy[0]), 4), round(float(xy[1]), 4), round(float(z), 4)],
         "span_xy_m": spans.round(4).tolist(),
         **({"support_z": support_z} if measure == "top_grasp" else {}),
+        **top_yaw,
     }
 
 

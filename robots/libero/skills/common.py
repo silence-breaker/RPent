@@ -308,6 +308,7 @@ def fit_vertical_plane(
     max_xy_dist: float = 0.30,
     ref_xyz: Sequence[float] | None = None,
     require_protrusion: bool = False,
+    max_plane_dist: float | None = None,
 ) -> tuple[np.ndarray, np.ndarray] | None:
     """Fit a camera-facing vertical surface plane around ``anchors`` via SVD consensus."""
     h, w = world.shape[:2]
@@ -372,6 +373,11 @@ def fit_vertical_plane(
                         and float((ref[:2] - med[:2]) @ ax[:2]) < 0.012
                     ):
                         continue
+                    if (
+                        max_plane_dist is not None
+                        and abs(float((ref[:2] - med[:2]) @ ax[:2])) > max_plane_dist
+                    ):
+                        continue
                 cands.append((med, ax))
     if not cands:
         return None
@@ -388,6 +394,12 @@ def fit_vertical_plane(
     surf = np.median([c[0] for c, k in zip(cands, keep) if k], axis=0)
     if float((cam_xy - surf[:2]) @ normal[:2]) < 0:
         normal = -normal
+    if (
+        ref is not None
+        and max_plane_dist is not None
+        and abs(float((ref[:2] - surf[:2]) @ normal[:2])) > max_plane_dist
+    ):
+        return None
     return surf, normal
 
 

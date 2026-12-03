@@ -1983,3 +1983,87 @@ def test_hinged_door_protrusion_fallback_ignores_tabletop():
     assert fitted is not None
     handle_xyz, _, _ = fitted
     assert handle_xyz[2] > 1.0
+
+
+def test_measure_top_grasp_emits_minor_axis_yaw_for_elongated_objects():
+    from robots.libero.tools import _measure_transfer_pose
+
+    rng = np.random.default_rng(7)
+    # Elongated rectangular top (~0.018 m along X, ~0.050 m along Y)
+    xs = rng.uniform(-0.009, 0.009, 300)
+    ys = rng.uniform(-0.025, 0.025, 300)
+    zs = np.full(300, 0.140)
+    elongated = np.column_stack([xs, ys, zs])
+    res_long = _measure_transfer_pose(elongated, "top_grasp", support_z=0.0)
+    assert "yaw" in res_long
+    assert abs(abs(res_long["yaw"]) - np.pi / 2) < 0.15
+
+    # Roughly square top (~0.032 m x 0.034 m) should not force yaw
+    sx = rng.uniform(-0.016, 0.016, 300)
+    sy = rng.uniform(-0.017, 0.017, 300)
+    square = np.column_stack([sx, sy, zs])
+    res_sq = _measure_transfer_pose(square, "top_grasp", support_z=0.0)
+    assert "yaw" not in res_sq
+
+
+def test_fit_vertical_plane_rejects_off_plane_surface():
+    from robots.libero.skills.common import fit_vertical_plane
+
+    h, w = 256, 256
+    world = np.zeros((h, w, 3), dtype=np.float32)
+    # Vertical plane at x = -0.10 facing +X across rows 80..180, cols 80..180
+    rows, cols = np.meshgrid(np.arange(h), np.arange(w), indexing="ij")
+    world[..., 0] = -0.10
+    world[..., 1] = (cols - 128) * 0.002
+    world[..., 2] = 1.0 - (rows - 128) * 0.002
+    cam_pos = [0.6, 0.0, 1.5]
+    # ref_xyz 0.08 m in front of the plane -> rejected by max_plane_dist=0.05
+    assert (
+        fit_vertical_plane(
+            world, [[128, 128]], cam_pos, ref_xyz=[-0.02, 0.0, 1.0], max_plane_dist=0.05
+        )
+        is None
+    )
+    # ref_xyz within 0.03 m -> accepted
+    fit = fit_vertical_plane(
+        world, [[128, 128]], cam_pos, ref_xyz=[-0.07, 0.0, 1.0], max_plane_dist=0.05
+    )
+    assert fit is not None
+
+
+def test_measure_door_geometry_close_prefers_hinge_body_junction():
+    from robots.libero.skills.hinged_door.tools import _measure_door_geometry
+
+    # Door stretches along +Y (t in [-0.15, +0.20]) at x=0, facing +X (cam_normal=[1,0,0])
+    # Click is near door middle handle_xyz=[0, 0, 1.0], door_xyz is toward free tip y=-0.10.
+    # Appliance body behind close_dir=[-1,0,0] ONLY touches the +Y hinge end (y=+0.20, x in [-0.14,-0.04]).
+    grid_y = np.linspace(-0.14, 0.20, 35)
+    grid_z = np.linspace(0.92, 1.08, 17)
+    yy, zz = np.meshgrid(grid_y, grid_z)
+    door_pts = np.column_stack([np.zeros_like(yy).ravel(), yy.ravel(), zz.ravel()])
+    # Table base below door
+    tx, ty = np.meshgrid(np.linspace(-0.25, 0.15, 15), np.linspace(-0.25, 0.30, 15))
+    table_pts = np.column_stack([tx.ravel(), ty.ravel(), np.full(tx.size, 0.85)])
+    # Body wall behind hinge end (+Y at y in [0.16, 0.24], x in [-0.14, -0.04])
+    bx, by, bz = np.meshgrid(
+        np.linspace(-0.14, -0.04, 6),
+        np.linspace(0.16, 0.24, 6),
+        np.linspace(0.92, 1.08, 6),
+    )
+    body_pts = np.column_stack([bx.ravel(), by.ravel(), bz.ravel()])
+    all_pts = np.vstack([door_pts, table_pts, body_pts])
+    # Pack into fake HxWx3 world array
+    n = len(all_pts)
+    side = int(np.ceil(np.sqrt(n)))
+    world = np.zeros((side, side, 3), dtype=np.float32)
+    world.reshape(-1, 3)[:n] = all_pts
+    geom = _measure_door_geometry(
+        world,
+        handle_xyz=np.array([0.0, 0.0, 1.0]),
+        cam_normal=np.array([1.0, 0.0, 0.0]),
+        door_xyz=np.array([0.0, -0.10, 1.0]),
+        action="close",
+        hinge_side=None,
+    )
+    assert geom["hinge_dir"][1] > 0.9
+    assert geom["free_ext"] >= 0.12

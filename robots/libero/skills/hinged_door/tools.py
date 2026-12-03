@@ -351,6 +351,24 @@ def _measure_door_geometry(
 
     if action == "close":
         dn_c = rel @ close_dir
+        pos_junc = int(
+            np.count_nonzero(
+                (sub[:, 2] > table_z + 0.035)
+                & (np.abs(dt - pos_ext) < 0.08)
+                & (dn_c > 0.02)
+                & (dn_c < 0.16)
+                & (np.abs(dz) < 0.12)
+            )
+        )
+        neg_junc = int(
+            np.count_nonzero(
+                (sub[:, 2] > table_z + 0.035)
+                & (np.abs(dt + neg_ext) < 0.08)
+                & (dn_c > 0.02)
+                & (dn_c < 0.16)
+                & (np.abs(dz) < 0.12)
+            )
+        )
         body_mask = (
             (sub[:, 2] > table_z + 0.035)
             & (dn_c > 0.06)
@@ -360,7 +378,11 @@ def _measure_door_geometry(
         pos_body = int(np.count_nonzero(dt[body_mask] > 0.03))
         neg_body = int(np.count_nonzero(dt[body_mask] < -0.03))
         high_ext, low_ext = max(pos_ext, neg_ext), min(pos_ext, neg_ext)
-        if max(pos_body, neg_body) >= 15 and max(pos_body, neg_body) >= 2 * max(
+        if max(pos_junc, neg_junc) >= 15 and max(pos_junc, neg_junc) >= 2 * max(
+            min(pos_junc, neg_junc), 1
+        ):
+            choose_pos = pos_junc >= neg_junc
+        elif max(pos_body, neg_body) >= 15 and max(pos_body, neg_body) >= 2 * max(
             min(pos_body, neg_body), 1
         ):
             choose_pos = pos_body >= neg_body
@@ -399,6 +421,7 @@ def _measure_door_geometry(
 
     hinge_dir = tangent if choose_pos else -tangent
     measured_ext = pos_ext if choose_pos else neg_ext
+    free_ext = neg_ext if choose_pos else pos_ext
     radius_m = float(np.clip(measured_ext, 0.10, 0.60))
 
     if action == "close" and slab.any():
@@ -431,6 +454,7 @@ def _measure_door_geometry(
         "pivot_depth": pivot_depth,
         "door_top_z": door_top_z,
         "door_mid_z": door_mid_z,
+        "free_ext": free_ext,
     }
 
 
@@ -699,8 +723,12 @@ def hinged_door(
     else:
         close_dir = geom["close_dir"]
         pivot_xy = handle_xyz[:2] + radius_m * hinge_dir[:2]
+        shift_out = max(
+            0.0, float(geom.get("free_ext", 0.0)) - PANDA_SPEC.finger_length_m
+        )
+        push_anchor_xy = handle_xyz[:2] - shift_out * hinge_dir[:2]
         outer_xy = (
-            handle_xyz[:2] - (PANDA_SPEC.palm_half_width_m + 0.015) * close_dir[:2]
+            push_anchor_xy - (PANDA_SPEC.palm_half_width_m + 0.015) * close_dir[:2]
         )
         push_z = float(
             min(geom["door_mid_z"], geom["door_top_z"] - PANDA_SPEC.finger_length_m)
