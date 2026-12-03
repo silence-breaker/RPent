@@ -983,7 +983,11 @@ class LinearPullSkill:
             )
 
         axis = geometry.axis.copy()
-        if float((cam_pos[:2] - geometry.surface[:2]) @ axis[:2]) < 0:
+        cam_delta = cam_pos[:2] - geometry.surface[:2]
+        cos_cam = float(cam_delta @ axis[:2]) / max(
+            float(np.linalg.norm(cam_delta)), 1e-6
+        )
+        if (geometry.protrusion <= 0.005 and cos_cam < 0.0) or cos_cam < -0.25:
             axis = -axis
         up = np.array([0.0, 0.0, 1.0])
         yaw = float(np.arctan2(axis[1], axis[0]))

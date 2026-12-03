@@ -43,7 +43,14 @@ PUSH_CAPABILITY = (
     "Push a loose tabletop object to a target region. Close-looped with "
     "obstacle clearance and visual re-centering."
 )
-PIXEL_PUSH_INPUT = "Pass body_point=[row, col] and goal_point=[row, col]."
+PIXEL_PUSH_INPUT = (
+    "Pass body_point=[row, col] and goal_point=[row, col] (plus optional "
+    "body='...' object name for robust re-tracking across strokes). Place "
+    "goal_point on the clear flat tabletop target region itself (for 'front "
+    "of X', click the tabletop area directly in front of X, not on top of "
+    "the raised appliance X). If status is needs_continuation, trust the "
+    "returned body_pixel / latest agentview frame and re-call push directly."
+)
 SEMANTIC_PUSH_INPUT = "Pass body and goal descriptions (or pixel points to override)."
 
 _REAR_ANGLES_DEG = (0, -15, 15, -30, 30, -45, 45)
@@ -338,7 +345,7 @@ def _refresh_body(
             candidates.append([r, c])
 
     max_step_jump = max(
-        0.09, float(np.linalg.norm(predicted_xyz[:2] - prev_xyz[:2])) + 0.04
+        0.12, float(np.linalg.norm(predicted_xyz[:2] - prev_xyz[:2])) + 0.05
     )
 
     def _valid_object(res: dict[str, Any]) -> bool:
@@ -348,11 +355,10 @@ def _refresh_body(
         jump_xy = float(np.linalg.norm(body_xy - prev_xyz[:2]))
         pred_err = float(np.linalg.norm(body_xy - predicted_xyz[:2]))
         return (
-            0.45 * init_area <= area <= 2.2 * init_area
-            and init_table_z + 0.008 <= rim_z <= init_rim_z + 0.015
-            and abs(rim_z - init_rim_z) <= 0.015
+            0.30 * init_area <= area <= 2.5 * init_area
+            and init_table_z + 0.006 <= rim_z <= init_rim_z + 0.025
             and jump_xy <= max_step_jump
-            and min(jump_xy, pred_err) <= 0.08
+            and min(jump_xy, pred_err) <= 0.11
         )
 
     for pt in candidates:
@@ -648,7 +654,9 @@ def push(
         if stroke_idx + 1 < max_strokes and context.sam3_client is not None:
             cur_eef = np.asarray(push_res["final_eef_pos"], dtype=float)
             predicted = body_xyz.copy()
-            predicted[:2] += cur_eef[:2] - pre[:2]
+            pushed_xy = cur_eef[:2] - contact[:2]
+            if float(pushed_xy @ dir_xy) > 0:
+                predicted[:2] += pushed_xy
             retreat_z = max(
                 cur_eef[2] + 0.14,
                 initial_table_z + PANDA_SPEC.wrist_clearance_height_m + 0.03,

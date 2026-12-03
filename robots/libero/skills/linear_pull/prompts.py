@@ -43,7 +43,11 @@ PULL_TRAVEL = "Use the default travel unless the task calls for a partial pull."
 LINEAR_PULL = (
     LINEAR_PULL_CAPABILITY
     + "\nPass handle_point=[row, col] at the midpoint of the bar on the "
-    "requested panel. The skill fits the front plane and estimates the pull "
+    "requested panel. On multi-drawer cabinets, count the visible bar handles "
+    "carefully from top to bottom (do not mistake the cabinet's top rim edge "
+    "for a handle); if a pull opens the wrong drawer (terminated=False on a "
+    "single-step open task), close it with close_panel before pulling the "
+    "requested drawer. The skill fits the front plane and estimates the pull "
     "direction from depth. " + PULL_TRAVEL + "\n" + PULL_RECOVERY
 )
 SEMANTIC_PULL = (

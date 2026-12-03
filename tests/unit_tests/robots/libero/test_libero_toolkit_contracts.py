@@ -2087,3 +2087,81 @@ def test_fit_front_rejects_deep_cavity_wall_protrusion():
     fitted = _fit_front(front_face, handle)
     assert abs(fitted.axis[1]) > 0.99
     assert fitted.protrusion == pytest.approx(0.022, abs=1e-4)
+
+
+def test_close_panel_preserves_handle_axis_past_camera_center():
+
+    from robots.libero.skills.linear_pull.tools import (
+        LinearPullSkill,
+        PullGeometry,
+    )
+
+    captured = {}
+
+    class _DummyEnv:
+        terminated = False
+        truncated = False
+
+        def raw_obs(self):
+            return {
+                "robot0_eef_pos": np.array([0.04, 0.12, 1.25]),
+                "robot0_eef_quat": np.array([1.0, 0.0, 0.0, 0.0]),
+            }
+
+    class _DummyPrimitives:
+        env = _DummyEnv()
+
+        def set_gripper(self, **_kw):
+            return None
+
+        def move_to(self, *, xyz, **_kw):
+            captured.setdefault("moves", []).append(list(xyz))
+            return ToolResult(data={"final_dist_m": 0.005, "final_eef_pos": list(xyz)})
+
+        def move_pose(self, *, xyz, **_kw):
+            captured["ready"] = list(xyz)
+            return ToolResult(data={"final_dist_m": 0.005, "final_eef_pos": list(xyz)})
+
+        def camera_world_map(self, *_a):
+            return np.zeros((16, 16, 3), dtype=np.float32), {}
+
+    class _DummyState:
+        latest_step = 0
+
+        def load(self, name, *, step=0):
+            # Camera is at y=0.0, while drawer handle sits at y=+0.022 (+Y side of cam_pos).
+            return {
+                "extrinsic_cam2world": [
+                    [1, 0, 0, 0.65],
+                    [0, 1, 0, 0.0],
+                    [0, 0, 1, 1.60],
+                    [0, 0, 0, 1],
+                ]
+            }
+
+    import robots.libero.skills.linear_pull.tools as lp
+
+    skill = LinearPullSkill(
+        state=_DummyState(),
+        primitives=_DummyPrimitives(),
+        grounder=None,
+    )
+    geom = PullGeometry(
+        surface=np.array([0.04, 0.01, 1.09]),
+        handle=np.array([0.04, 0.032, 1.09]),
+        axis=np.array([0.0, 1.0, 0.0]),
+        protrusion=0.022,
+    )
+    orig_mpg = lp.measure_pull_geometry
+    lp.measure_pull_geometry = lambda *_a, **_kw: geom
+    try:
+        world = np.zeros((16, 16, 3), dtype=np.float32)
+        world[..., 0] = 0.04
+        world[..., 1] = 0.0
+        world[..., 2] = 1.09
+        skill._close_from_pixels(world, [8, 8], None, None)
+    finally:
+        lp.measure_pull_geometry = orig_mpg
+
+    # Ready pose must stay on the exterior (+Y > 0.02) side of surface, not flipped to -Y.
+    assert captured["ready"][1] > 0.04
