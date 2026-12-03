@@ -337,14 +337,22 @@ def _refresh_body(
         if 0 <= r < size and 0 <= c < size and [r, c] not in candidates:
             candidates.append([r, c])
 
+    max_step_jump = max(
+        0.09, float(np.linalg.norm(predicted_xyz[:2] - prev_xyz[:2])) + 0.04
+    )
+
     def _valid_object(res: dict[str, Any]) -> bool:
         area = int(res["mask"].sum())
         rim_z = float(res["rim_z"])
-        jump_xy = float(np.linalg.norm(res["body_xyz"][:2] - prev_xyz[:2]))
+        body_xy = res["body_xyz"][:2]
+        jump_xy = float(np.linalg.norm(body_xy - prev_xyz[:2]))
+        pred_err = float(np.linalg.norm(body_xy - predicted_xyz[:2]))
         return (
-            0.2 * init_area <= area <= 2.8 * init_area
-            and init_table_z + 0.008 <= rim_z <= init_rim_z + 0.025
-            and jump_xy <= PANDA_SPEC.carry_hop_m + 0.04
+            0.45 * init_area <= area <= 2.2 * init_area
+            and init_table_z + 0.008 <= rim_z <= init_rim_z + 0.015
+            and abs(rim_z - init_rim_z) <= 0.015
+            and jump_xy <= max_step_jump
+            and min(jump_xy, pred_err) <= 0.08
         )
 
     for pt in candidates:

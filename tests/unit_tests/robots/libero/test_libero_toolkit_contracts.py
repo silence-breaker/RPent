@@ -2067,3 +2067,23 @@ def test_measure_door_geometry_close_prefers_hinge_body_junction():
     )
     assert geom["hinge_dir"][1] > 0.9
     assert geom["free_ext"] >= 0.12
+
+
+def test_fit_front_rejects_deep_cavity_wall_protrusion():
+    from robots.libero.skills.linear_pull.tools import _fit_front
+
+    xs = np.linspace(-0.04, 0.04, 8)
+    zs = np.linspace(0.92, 0.98, 8)
+    xx, zz = np.meshgrid(xs, zs)
+    handle = np.array([0.0, 0.056, 0.953])
+
+    # Cavity/back wall 0.068 m behind handle (> finger_length_m + 0.005) -> rejected.
+    deep_wall = np.column_stack([xx.ravel(), np.full(xx.size, 0.124), zz.ravel()])
+    with pytest.raises(ValueError, match="Handle depth is inconsistent"):
+        _fit_front(deep_wall, handle)
+
+    # True drawer front face 0.022 m behind handle -> accepted.
+    front_face = np.column_stack([xx.ravel(), np.full(xx.size, 0.078), zz.ravel()])
+    fitted = _fit_front(front_face, handle)
+    assert abs(fitted.axis[1]) > 0.99
+    assert fitted.protrusion == pytest.approx(0.022, abs=1e-4)

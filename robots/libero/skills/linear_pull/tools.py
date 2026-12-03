@@ -194,7 +194,7 @@ def _fit_front(face: np.ndarray, center: np.ndarray) -> PullGeometry:
     axis[2] = 0
     axis /= np.linalg.norm(axis)
     protrusion = float((center - surface) @ axis)
-    if not 0.009 <= abs(protrusion) <= 0.075:
+    if not 0.009 <= abs(protrusion) <= PANDA_SPEC.finger_length_m + 0.005:
         raise ValueError("Handle depth is inconsistent with the selected front")
     return PullGeometry(surface, center, axis * np.sign(protrusion), abs(protrusion))
 

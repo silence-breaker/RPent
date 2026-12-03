@@ -36,7 +36,10 @@ SKILL_SELECTION = (
     "there is no error immediately call skill 2 (e.g. robo.transfer on the new step "
     "observation) with no back_project, probe_depth, or wrist_high.png sweeps. "
     "A needs_continuation status with no error means the subgoal succeeded and the "
-    "episode continues — fall back to raw primitives ONLY if a skill returns an error twice."
+    "episode continues — fall back to raw primitives ONLY if a skill returns an error twice. "
+    "Keep reasoning brief and act in cell 1: read pixel [row, col] directly from agentview "
+    "(row increases downward / lower z; col increases rightward) and call the matching skill "
+    "immediately without probe_depth calibration grids."
 )
 
 CONTROL = """
