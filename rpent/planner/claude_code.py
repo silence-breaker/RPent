@@ -24,12 +24,14 @@ no backend state of its own.
 from __future__ import annotations
 
 import asyncio
+import base64
 import contextlib
 import dataclasses
 import json
 import queue
 import re
-from collections.abc import Callable
+import time
+from collections.abc import AsyncIterable, Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -61,6 +63,7 @@ from rpent.session import MissingInfo, Payload
 from rpent.session.claude_capture import ClaudeTraceCapture
 from rpent.session.env_capture import ToolCallCapture
 from rpent.tools import Toolkit, ToolResult
+from rpent.tools.base import finish_payload
 from rpent.utils.config import get_repo_root
 from rpent.utils.logging import get_logger, init_output_dir
 from rpent.utils.templates import substitute
@@ -120,12 +123,18 @@ class ClaudeCodePlanner(Planner):
             raise ValueError(
                 "input_queue and dashboard_interaction cannot be used together"
             )
-        prompt = f"{system_prompt}\n\n{user_message}" if system_prompt else user_message
+        separate_system = not toolkit.allow_planner_host_tools
+        prompt = (
+            f"{system_prompt}\n\n{user_message}"
+            if system_prompt and not separate_system
+            else user_message
+        )
         try:
             return asyncio.run(
                 self._solve_async(
                     prompt,
                     toolkit=toolkit,
+                    system_prompt=system_prompt if separate_system else None,
                     max_turns=max_turns,
                     input_queue=input_queue,
                     dashboard_interaction=dashboard_interaction,
@@ -142,6 +151,7 @@ class ClaudeCodePlanner(Planner):
         *,
         toolkit: Toolkit,
         max_turns: int,
+        system_prompt: str | None = None,
         input_queue: queue.Queue[str | None] | None = None,
         dashboard_interaction: DashboardInteractionPort | None = None,
     ) -> PlannerResult:
@@ -150,6 +160,7 @@ class ClaudeCodePlanner(Planner):
         toolkit.set_tool_budget(max_turns)
         artifacts = AgentArtifacts("claude_agent_sdk", self._output_path)
         recorder = _Recorder(dashboard_events=self._dashboard_events)
+        observation = toolkit.initial_planner_observation()
         terminal = TerminalInteraction(input_queue) if input_queue is not None else None
         interaction = terminal if terminal is not None else dashboard_interaction
         init_output_dir(self._output_dir)
@@ -170,7 +181,9 @@ class ClaudeCodePlanner(Planner):
         ):
 
             def emit(message: Any) -> None:
-                write_jsonl(raw, _message_to_json(message))
+                event = _message_to_json(message)
+                event["planner_elapsed_s"] = time.monotonic() - artifacts.started
+                write_jsonl(raw, event)
                 if rendered := recorder.observe(message):
                     output.write(rendered)
                     output.flush()
@@ -206,6 +219,7 @@ class ClaudeCodePlanner(Planner):
                 options = self._build_options(
                     claude_agent_sdk,
                     toolkit=toolkit,
+                    system_prompt=system_prompt,
                     on_tool_result=lambda name, result: driver.observe_tool_result(
                         name, result
                     ),
@@ -224,7 +238,11 @@ class ClaudeCodePlanner(Planner):
                 if terminal is not None:
                     reader = asyncio.create_task(terminal.read_input())
                 # Human-supervised terminal sessions have no wall-clock cap.
-                run_task = asyncio.create_task(driver.run(prompt))
+                run_task = asyncio.create_task(
+                    driver.run(
+                        _initial_query(prompt, observation) if observation else prompt
+                    )
+                )
                 done, _ = await asyncio.wait(
                     (run_task,),
                     timeout=None if terminal is not None else self._timeout_s,
@@ -276,6 +294,10 @@ class ClaudeCodePlanner(Planner):
             final_response=None,
             stats={
                 **recorder.stats(),
+                "initial_observation_images": len(observation.images)
+                if observation
+                else 0,
+
                 "turns_used": toolkit.tool_calls_used,
                 **({"claude_trace": capture.stats} if capture else {}),
             },
@@ -291,12 +313,15 @@ class ClaudeCodePlanner(Planner):
         sdk: Any,
         *,
         toolkit: Toolkit,
+        system_prompt: str | None = None,
         on_tool_result: Callable[[str, ToolResult], None] | None = None,
         run_id: str | None = None,
     ) -> Any:
-        allowed = [
-            part for part in self._allowed_tools.replace(",", " ").split() if part
-        ]
+        allowed = (
+            self._allowed_tools.replace(",", " ").split()
+            if toolkit.allow_planner_host_tools
+            else []
+        )
         builtins = [name for name in allowed if "__" not in name]
         allowed.extend(
             add_mcp_prefix(declaration.name) for declaration in toolkit.list_tools()
@@ -307,9 +332,10 @@ class ClaudeCodePlanner(Planner):
         return sdk.ClaudeAgentOptions(
             cwd=self._repo_root,
             model=self._model,
+            system_prompt=system_prompt,
             max_budget_usd=self._max_budget_usd,
             max_buffer_size=_MAX_STREAM_BUFFER_BYTES,
-            tools=builtins or None,
+            tools=(builtins or None) if toolkit.allow_planner_host_tools else [],
             allowed_tools=list(dict.fromkeys(allowed)),
             mcp_servers={
                 "rpent": _build_rpent_server(
@@ -319,6 +345,7 @@ class ClaudeCodePlanner(Planner):
                     run_id=run_id,
                 ),
             },
+            strict_mcp_config=not toolkit.allow_planner_host_tools,
             add_dirs=[self._output_dir, *self._extra_dirs],
             # Ignore user/project .claude configuration; RPent owns the loop.
             setting_sources=[],
@@ -331,6 +358,35 @@ class ClaudeCodePlanner(Planner):
 # ---------------------------------------------------------------------------
 # SDK session driver
 # ---------------------------------------------------------------------------
+
+
+async def _initial_query(
+    prompt: str, observation: ToolResult
+) -> AsyncIterable[dict[str, Any]]:
+    yield {
+        "type": "user",
+        "message": {
+            "role": "user",
+            "content": [
+                {
+                    "type": "text",
+                    "text": f"{prompt}\n\nInitial recorded observation:\n{observation.to_text()}",
+                },
+                *[
+                    {
+                        "type": "image",
+                        "source": {
+                            "type": "base64",
+                            "media_type": "image/png",
+                            "data": base64.b64encode(image).decode("ascii"),
+                        },
+                    }
+                    for image in observation.images
+                ],
+            ],
+        },
+        "parent_tool_use_id": None,
+    }
 
 
 class _ClaudeSessionDriver:
@@ -365,7 +421,7 @@ class _ClaudeSessionDriver:
         if self._toolkit.tool_limit_reached:
             self._finished.set()
 
-    async def run(self, prompt: str) -> None:
+    async def run(self, prompt: str | AsyncIterable[dict[str, Any]]) -> None:
         """Run one turn without input, or keep the same client for queued turns."""
         tasks: list[asyncio.Task[Any]] = []
         # Enter and exit the SDK context in the same task: its transport owns
@@ -419,7 +475,7 @@ class _ClaudeSessionDriver:
                             )
                     self._client = None
 
-    async def query(self, text: str) -> None:
+    async def query(self, text: str | AsyncIterable[dict[str, Any]]) -> None:
         """Submit one user turn after the previous turn has drained."""
         if not self._turn_done.is_set():
             raise RuntimeError("Cannot submit while a Claude turn is active")
@@ -503,6 +559,9 @@ class _Recorder:
     turns: int = 0
     _seen_assistant_ids: set[str] = field(default_factory=set)
     tool_calls: int = 0
+    tool_feedback_images: int = 0
+    tool_feedback_bytes: int = 0
+    compact_events: int = 0
     tool_names: dict[str, str] = field(default_factory=dict)
     usage: dict[str, int] = field(
         default_factory=lambda: {
@@ -530,19 +589,17 @@ class _Recorder:
                 else {}
             ),
             "tool_calls": self.tool_calls,
+            "tool_feedback_images": self.tool_feedback_images,
+            "tool_feedback_bytes": self.tool_feedback_bytes,
+            "compact_events": self.compact_events,
             "total_cost_usd": self.total_cost_usd,
             **self.usage,
         }
 
     def observe_tool_result(self, name: str, result: ToolResult) -> None:
         """Accept only the toolkit's authoritative finish verdict."""
-        if (
-            name == "finish"
-            and not result.is_error
-            and result.data.get("_finish") is True
-            and self.finish_result is None
-        ):
-            self.finish_result = dict(result.data)
+        if verdict := finish_payload(name, result.data, is_error=result.is_error):
+            self.finish_result = self.finish_result or verdict
 
     def observe(self, message: Any) -> str:
         kind = _kind(message)
@@ -569,6 +626,8 @@ class _Recorder:
 
     def _system(self, message: Any) -> str:
         subtype = get_field(message, "subtype", "")
+        if subtype == "compact_boundary":
+            self.compact_events += 1
         if subtype == "thinking_tokens":
             return ""
         data = get_field(message, "data", {})
@@ -651,8 +710,11 @@ class _Recorder:
     ) -> str:
         self.tool_calls += 1
         name = self.tool_names.get(tool_use_id, "tool_result")
-        summary: dict[str, Any] = {"size": _payload_size(content)}
+        size = _payload_size(content)
         image_count = _content_image_count(content)
+        self.tool_feedback_bytes += size
+        self.tool_feedback_images += image_count
+        summary: dict[str, Any] = {"size": size}
         if image_count:
             summary["images"] = image_count
         if is_error:
@@ -927,8 +989,8 @@ def _payload_size(value: Any) -> int:
     if value is None:
         return 0
     if isinstance(value, str):
-        return len(value)
-    return len(json.dumps(value, ensure_ascii=False, default=str))
+        return len(value.encode())
+    return len(json.dumps(value, ensure_ascii=False, default=str).encode())
 
 
 def _content_image_count(value: Any) -> int:

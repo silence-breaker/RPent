@@ -167,3 +167,10 @@ SAM3 服务只加载一次模型，可以由多个 RPent 运行复用。
    ssh -N -L 8000:127.0.0.1:8000 USER@HOST
 
 在本机浏览器打开 ``http://127.0.0.1:8000``。保持 SSH 连接和服务器上的 RPent 进程运行；任务操作见 :doc:`dashboard`。
+
+.. _code-as-policy-optional:
+
+PyRUA 模式
+----------
+
+安装要求、远程服务配置和运行记录见 :doc:`pyrua`。

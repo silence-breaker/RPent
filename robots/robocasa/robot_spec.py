@@ -34,6 +34,7 @@ from robots.robocasa.memory import (
     validate_options,
 )
 from robots.robocasa.prompt_bundle import (
+    code_system_prompt,
     system_prompt,
     user_prompt,
 )
@@ -213,6 +214,7 @@ def get_robot_spec() -> RobotSpec:
         prompts=PromptBundle(
             system=system_prompt,
             user=user_prompt,
+            code_system=code_system_prompt,
         ),
         add_cli_args=_add_cli_args,
         parse_config=_parse_config,
@@ -238,13 +240,14 @@ def get_toolkit(
     """Return the RoboCasa toolkit for the current session."""
     from robots.robocasa.toolkit import RoboCasaToolkit
 
-    if mode == "exploration":
+    memory: MemoryManager | None = None
+    if config.use_memory and mode == "exploration":
         memory = MemoryManager(
             root=config.prompt_vars.get("memory_dir") or get_memory_dir("robocasa"),
             memory_access="inbox_write",
             inbox_cell_tag=config.recipe_tag,
         )
-    else:
+    elif config.use_memory:
         selection = memory_from_variables(
             {
                 "memory_dir": str(get_memory_dir("robocasa")),
@@ -525,6 +528,7 @@ def _init_runtime(
     # can validate their fixed root before a task is selected.
     if (
         hasattr(args, "memory_profile")
+        and getattr(args, "policy_mode", "tools") != "code"
         and not getattr(args, "explore", False)
         and ("env" in selected or getattr(args, "memory_profile", None) == "local")
     ):

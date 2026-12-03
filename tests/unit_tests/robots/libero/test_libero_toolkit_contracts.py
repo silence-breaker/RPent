@@ -30,13 +30,15 @@ import numpy as np
 import pytest
 
 from components.models.sam3.client import Sam3Result
-from robots.libero import robot_spec, toolkit
+from robots.libero import prompt_bundle, robot_spec, toolkit
 from robots.libero.observations import LiberoGeometryObservations
 from robots.libero.prompts import evaluate
+from rpent.cli.policy import configure_policy
 from rpent.dashboard.events import NullDashboardEventSink
 from rpent.memory import MemoryManager
 from rpent.prompt.utils import Numbered
 from rpent.robots import RunConfig
+from rpent.robots.runtime import select_runtime_components
 from rpent.session import EnvState
 from rpent.tools import Toolkit, ToolResult
 from rpent.tools.common import CommonTools
@@ -133,6 +135,49 @@ def test_wam_configuration_and_toolkit_use_local_memory(tmp_path, monkeypatch, b
     args.memory_profile = "hf"
     with pytest.raises(ValueError, match="no compatible HF corpus"):
         spec.parse_config(args)
+
+
+@pytest.mark.parametrize("backend", ["pi05", "cosmos-policy"])
+@pytest.mark.parametrize(
+    "suite, variant", [("libero_object", "standard"), ("libero_object_task", "pro")]
+)
+def test_no_am_runtime_starts_only_environment_and_sam3(
+    tmp_path, monkeypatch, backend, suite, variant
+):
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--output-dir")
+    parser.add_argument("--memory-profile")
+    parser.add_argument("--memory-dir")
+    parser.add_argument("--policy-mode", default="code")
+    parser.add_argument("--no-am", action="store_true")
+    spec = robot_spec.get_robot_spec()
+    spec.add_cli_args(parser, False)
+    args = parser.parse_args(
+        ["--suite", suite, "--task", "0", "--no-am", "--am-backend", backend]
+    )
+    config = spec.parse_config(args)
+    assert args.libero_type == variant
+    assert config.task_desc["policy_kind"] is None
+    assert config.task_desc["policy_backend"] is None
+    components = {
+        component["name"]
+        for component in select_runtime_components(
+            args, spec.resolve_dashboard(args)["runtime_components"]
+        )
+    }
+    assert {"env", "sam3"} <= components
+    assert components.isdisjoint({"wam", "vla"})
+
+    started = []
+
+    def spawn(daemons, events, component, starter):
+        started.append(component)
+        return None, object()
+
+    monkeypatch.setattr(robot_spec, "try_spawn_server", spawn)
+    monkeypatch.setattr(robot_spec, "try_wait_server", lambda *a, **kw: {})
+    spec.init_runtime(args, tmp_path, NullDashboardEventSink(), None)
+    assert started == ["env", "sam3"]
 
 
 def test_toolkit_factory_configures_memory_access_by_mode(
@@ -422,6 +467,62 @@ def test_rgbd_menu_preserves_the_planners_task_and_memory_instructions(settings)
             assert actual[key] == baseline[key]
 
 
+@pytest.mark.parametrize("enable_skill", [False, True])
+@pytest.mark.parametrize("enable_probe", [False, True])
+def test_optional_code_tools_registration_is_independent_of_feedback(
+    tmp_path, monkeypatch, fake_single_arm_primitives, enable_skill, enable_probe
+):
+    monkeypatch.setattr(
+        templates, "default_variables", lambda: {"output_dir": str(tmp_path)}
+    )
+    monkeypatch.setattr(
+        toolkit.libero_tools,
+        "LiberoPrimitives",
+        fake_single_arm_primitives.for_robot(toolkit.libero_tools.LiberoPrimitives),
+    )
+    monkeypatch.setattr(toolkit.libero_tools, "dump_state", lambda *a, **kw: _record())
+    spec = robot_spec.get_robot_spec()
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--output-dir")
+    parser.add_argument("--memory-profile")
+    parser.add_argument("--memory-dir")
+    parser.add_argument("--policy-mode", default="code")
+    parser.add_argument("--no-am", action="store_true")
+    spec.add_cli_args(parser, False)
+    argv = ["--suite", "libero_object", "--task", "0", "--no-am"]
+    if enable_skill:
+        argv.append("--libero-transfer-skill")
+    if enable_probe:
+        argv.append("--libero-depth-probe")
+    args = parser.parse_args(argv)
+    tools_by_feedback = []
+    for feedback in ("legacy", "stream"):
+        args.code_feedback = feedback
+        config = configure_policy(spec.parse_config(args), args)
+        robot = robot_spec.get_toolkit(
+            config=config,
+            runtime_kwargs={"env": object()},
+            dashboard_events=NullDashboardEventSink(),
+            state_output_dir=tmp_path / feedback,
+        )
+        tools_by_feedback.append(_tool_names(robot))
+        guidance = prompt_bundle.code_system_prompt(
+            {
+                **config.prompt_vars,
+                "stream_code_feedback": feedback == "stream",
+                "compact_code_feedback": feedback == "stream",
+                "code_feedback_images": True,
+            }
+        )
+        assert bool(guidance["Tabletop transfer skill"]) is enable_skill
+        assert ("transfer_from_image" in tools_by_feedback[-1]) is enable_skill
+        assert bool(guidance["Depth measurements"]) is (
+            enable_probe and feedback == "stream"
+        )
+        assert ("probe_depth" in tools_by_feedback[-1]) is enable_probe
+    assert tools_by_feedback[0] == tools_by_feedback[1]
+
+
 def test_toolkit_modes_construct_with_fake_primitives(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -509,6 +610,137 @@ def test_toolkit_modes_construct_with_fake_primitives(
     assert allowed.data.get("_finish", False) is True
 
 
+def test_initial_rgbd_frame_requires_matching_projection(tmp_path):
+    state = EnvState(tmp_path)
+    with state.record_step(state={}, extras={"episode_id": "episode-a"}):
+        state.save("agentview_high.png", np.zeros((8, 12, 3), dtype=np.uint8))
+        state.save("agentview.png", np.zeros((4, 6, 3), dtype=np.uint8))
+        state.save("agentview_world.npz", np.ones((4, 6, 3)))
+    robot = object.__new__(toolkit.LiberoToolkit)
+    robot._state = state
+    result = robot.initial_planner_observation(requested=True)
+    assert result.data["image_size"] == [4, 6]
+    assert result.data["observation"] == {
+        "episode": "episode-a",
+        "step": 0,
+        "camera": "agentview",
+        "resolution": "low",
+    }
+
+
+def test_depth_probe_pins_frame_and_loads_projection_once(tmp_path, monkeypatch):
+    state = EnvState(tmp_path)
+    with state.record_step(state={}, extras={"episode_id": "episode-a"}):
+        state.save("agentview_high.png", np.zeros((8, 12, 3), dtype=np.uint8))
+        state.save("agentview_world_high.npz", np.ones((8, 12, 3)))
+    loads = []
+    load = state.load
+
+    def capture_load(name, *, step):
+        loads.append((name, step))
+        return load(name, step=step)
+
+    monkeypatch.setattr(state, "load", capture_load)
+    robot = Toolkit(state=state, memory=None, dashboard_events=NullDashboardEventSink())
+    tool = toolkit.libero_tools.probe_depth
+    robot.add_tool(tool.with_handler(partial(tool, state=state)))
+    ref = {
+        "episode": "episode-a",
+        "step": 0,
+        "camera": "agentview",
+        "resolution": "high",
+    }
+    args = {
+        "observation": ref,
+        "points": {"a": [1, 2], "bad": [100, 100]},
+        "windows": {"b": [0, 8, 0, 12]},
+    }
+    result = robot.execute_tool("probe_depth", args)
+    assert result.data["points"]["a"] == [1, 1, 1]
+    assert "error" in result.data["points"]["bad"]
+    assert result.data["windows"]["b"]["n_valid"] == 96
+    assert result.data["windows"]["b"]["world_bounds_xyz"] == [[1, 1, 1], [1, 1, 1]]
+    assert loads == [("agentview_world_high.npz", 0)]
+    assert robot.execute_tool(
+        "probe_depth", {**args, "observation": {**ref, "episode": "episode-b"}}
+    ).is_error
+    assert loads == [("agentview_world_high.npz", 0)]
+
+
+def test_pinned_segment_does_not_fall_back_to_another_resolution(tmp_path):
+    state = EnvState(tmp_path)
+    with state.record_step(state={}):
+        state.save("agentview_high.png", np.zeros((8, 12, 3), dtype=np.uint8))
+        state.save("agentview.png", np.zeros((4, 6, 3), dtype=np.uint8))
+        state.save("agentview_world.npz", np.ones((4, 6, 3)))
+    primitives = toolkit.libero_tools.LiberoPrimitives(
+        env=object(),
+        model=None,
+        sam3_client=SimpleNamespace(
+            segment=lambda *args, **kwargs: pytest.fail("Segmented another pixel grid")
+        ),
+        check_cancelled=lambda: None,
+    )
+    result = primitives.segment(state=state, step=0, point=[1, 2], resolution="high")
+    assert result.data["error"] == "complete segment artifacts not found"
+
+
+@pytest.mark.parametrize(
+    ("object_height", "grasp_height"), [(0.018, 0.009), (0.079, 0.054)]
+)
+def test_top_grasp_respects_the_local_support(tmp_path, object_height, grasp_height):
+    state = EnvState(tmp_path)
+    rows, cols = np.indices((48, 48))
+    mask = (rows >= 10) & (rows < 38) & (cols >= 12) & (cols < 36)
+    support_z = 0.17
+    world = np.stack((cols * 0.002, rows * 0.002, support_z + mask * object_height), -1)
+    with state.record_step(state={}):
+        state.save("agentview_high.png", np.zeros((48, 48, 3), dtype=np.uint8))
+        state.save("agentview_world_high.npz", world)
+    primitives = toolkit.libero_tools.LiberoPrimitives(
+        env=object(),
+        model=None,
+        sam3_client=SimpleNamespace(
+            segment=lambda *args, **kwargs: Sam3Result(found=True, mask=mask, score=1.0)
+        ),
+        check_cancelled=lambda: None,
+    )
+
+    result = primitives.segment(
+        state=state, step=0, point=[24, 24], resolution="high", measure="top_grasp"
+    )
+    assert result.data["measurement"]["xyz"] == pytest.approx(
+        [0.047, 0.047, support_z + grasp_height]
+    )
+
+
+def test_transfer_rejections_preserve_the_observation_step(tmp_path):
+    state = EnvState(tmp_path)
+    with state.record_step(state={}, extras={"episode_id": "episode-a"}):
+        state.save("agentview.png", np.zeros((4, 6, 3), dtype=np.uint8))
+        state.save("agentview_world.npz", np.ones((4, 6, 3)))
+    robot = object.__new__(toolkit.LiberoToolkit)
+    Toolkit.__init__(
+        robot, state=state, memory=None, dashboard_events=NullDashboardEventSink()
+    )
+    robot._primitives = SimpleNamespace(
+        env=SimpleNamespace(terminated=False, truncated=False),
+        segment=lambda **_: ToolResult(data={"error": "No reliable mask"}),
+    )
+    robot.add_tool(robot._transfer_from_image)
+    robot.get_env_state = lambda **_: pytest.fail("Captured without moving")
+    observation = robot.initial_planner_observation(requested=True).data["observation"]
+    args = {"observation": observation, "point": [1, 2], "destination": "basket"}
+
+    rejected = robot.execute_tool("transfer_from_image", args)
+    assert rejected.data["phase"] == "localize"
+    assert state.latest_step == 0
+    args["observation"] = {**observation, "episode": "previous-episode"}
+    stale = robot.execute_tool("transfer_from_image", args)
+    assert "stale" in stale.data["error"]
+    assert state.latest_step == 0
+
+
 def test_parallel_segments_preserve_artifacts_without_capturing_state(
     tmp_path, monkeypatch
 ):
@@ -521,9 +753,9 @@ def test_parallel_segments_preserve_artifacts_without_capturing_state(
     projection_barrier = threading.Barrier(calls, timeout=5)
     project = toolkit.libero_tools._mask_to_world
 
-    def project_together(mask, world_map):
+    def project_together(mask, world_map, *, measure=None):
         projection_barrier.wait()
-        return project(mask, world_map)
+        return project(mask, world_map, measure=measure)
 
     monkeypatch.setattr(toolkit.libero_tools, "_mask_to_world", project_together)
 

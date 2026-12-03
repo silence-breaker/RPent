@@ -225,6 +225,42 @@ def test_options_construct_with_the_installed_claude_sdk(tmp_path: Path) -> None
     ]
 
 
+def test_first_query_can_include_recorded_observation(tmp_path, monkeypatch):
+    class StreamToolkit(FakeToolkit):
+        allow_planner_host_tools = False
+
+        def initial_planner_observation(self) -> ToolResult:
+            return ToolResult(
+                data={"step": 3, "camera": "agentview"}, images=[b"scene"]
+            )
+
+    async def stream(*, prompt, options):
+        assert options.tools == []
+        assert options.strict_mcp_config
+        assert options.system_prompt == "System rules"
+        assert all(name.startswith("mcp__rpent__") for name in options.allowed_tools)
+        [message] = [item async for item in prompt]
+        assert message["type"] == "user"
+        text, image = message["message"]["content"]
+        assert "Task instructions" in text["text"] and '"step": 3' in text["text"]
+        assert image["source"] == {
+            "type": "base64",
+            "media_type": "image/png",
+            "data": "c2NlbmU=",
+        }
+        yield {"type": "ResultMessage", "subtype": "success"}
+
+    patch_client_stream(monkeypatch, stream)
+    result = make_planner(tmp_path, RecordingSink()).solve(
+        system_prompt="System rules",
+        user_message="Task instructions",
+        toolkit=StreamToolkit(),
+        max_turns=3,
+    )
+    assert result.error is None
+    assert result.stats["initial_observation_images"] == 1
+
+
 def test_in_process_mcp_bridge_maps_schema_dispatch_and_errors() -> None:
     toolkit = FakeToolkit({"error": "rejected"}, images=[b"contract-image"])
     fake_sdk = FakeSdkTools()
@@ -304,6 +340,15 @@ def test_successful_fake_sdk_stream_accounts_for_finish_and_hides_image_payload(
     assert result.stats["turns_used"] == 1
     assert result.stats["tool_calls"] == 1
     assert result.stats["total_input_tokens"] == 5
+    assert result.stats["tool_feedback_images"] == 1
+    assert result.stats["tool_feedback_bytes"] >= len(embedded)
+    events = [
+        json.loads(line)
+        for line in Path(result.stats["raw_stream_path"]).read_text().splitlines()
+    ]
+    elapsed = [event["planner_elapsed_s"] for event in events]
+    assert len(elapsed) >= 2
+    assert elapsed == sorted(elapsed) and elapsed[0] >= 0
     assert result.stats["total_output_tokens"] == 2
     transcript = json.dumps(result.messages)
     assert "working" in transcript
@@ -966,10 +1011,21 @@ def test_interrupt_does_not_hide_unconfirmed_or_provider_errors(change):
         {"error": "finish refused", "_finish": True, "status": "success"},
     ],
 )
-def test_finish_uses_actual_tool_verdict(tmp_path, monkeypatch, verdict):
+@pytest.mark.parametrize("name", ["finish", "python"])
+def test_finish_uses_actual_tool_verdict(tmp_path, monkeypatch, verdict, name):
     fake_sdk = FakeSdkTools()
     patch_sdk_surface(monkeypatch, fake_sdk)
     toolkit = FakeToolkit(verdict)
+    arguments = {"status": "success", "summary": "model claim"}
+    if name == "python":
+
+        @tool
+        def python(code: str) -> ToolResult:
+            """Execute a Python cell."""
+            return ToolResult(data=verdict)
+
+        toolkit.add_tool(python)
+        arguments = {"code": "robo.finish(status='success', summary='model claim')"}
     continued = []
 
     async def stream(*, prompt, options):
@@ -979,17 +1035,17 @@ def test_finish_uses_actual_tool_verdict(tmp_path, monkeypatch, verdict):
                 {
                     "type": "ToolUseBlock",
                     "id": "finish-1",
-                    "name": "mcp__rpent__finish",
-                    "input": {"status": "success", "summary": "model claim"},
+                    "name": f"mcp__rpent__{name}",
+                    "input": arguments,
                 }
             ],
         }
         handler = next(
             tool
             for tool in options["mcp_servers"]["rpent"]["tools"]
-            if tool.sdk_name == "finish"
+            if tool.sdk_name == name
         )
-        response = await handler({"status": "success", "summary": "model claim"})
+        response = await handler(arguments)
         yield {
             "type": "UserMessage",
             "content": [
@@ -1014,6 +1070,7 @@ def test_finish_uses_actual_tool_verdict(tmp_path, monkeypatch, verdict):
     assert result.finish_result == (verdict if accepted else None)
     assert continued == ([] if accepted else [True])
     assert result.error is None
+    assert toolkit.calls == [(name, arguments)]
     assert toolkit.cancel_calls == 1
 
 

@@ -69,9 +69,20 @@ def test_tool_declarations_match_pre_refactor_contracts(group: str) -> None:
                 Path(__file__).parent / "fixtures" / "robodojo_tool_schemas.json"
             ).read_text()
         )
+    if group == "dual_franka":
+        # Fresh observation is an additive tool; existing contracts stay fixed.
+        expected["observe"] = {
+            "name": "observe",
+            "description": (
+                "Capture fresh cameras and arm state without moving or resetting "
+                "the robot.\n\n"
+                "The normal tool execution path records and publishes the "
+                "observation.\n"
+                "Observing does not confirm scene readiness or an operator verdict."
+            ),
+            "input_schema": {"properties": {}, "type": "object"},
+        }
     if group == "libero":
-        # The yaw fix deliberately extends the native declaration while all
-        # other pre-refactor contracts remain unchanged.
         move = expected["move_to"]
         move["description"] = move["description"].replace(
             "Holds orientation (use rotate_wrist / rotate_pitch / move_pose to reorient).",
@@ -80,6 +91,21 @@ def test_tool_declarations_match_pre_refactor_contracts(group: str) -> None:
         move["input_schema"]["properties"]["yaw_tol"] = {
             "type": "number",
             "description": "Positive finite yaw tolerance, rad (default 0.02)",
+        }
+        expected["view_env_state"]["input_schema"]["properties"]["include_images"] = {
+            "type": "boolean",
+            "description": "Attach recorded images. Set False to read state and artifact names only.",
+        }
+        expected["segment"]["input_schema"]["properties"]["measure"] = {
+            "anyOf": [
+                {"type": "string", "enum": ["top_grasp", "container_opening"]},
+                {"type": "null"},
+            ],
+            "description": (
+                "Estimate tool xyz in a single read. Use top_grasp for a tabletop\n"
+                "object selected by a point on its visible top face, or\n"
+                "container_opening for an open receptacle whose mask includes its rim."
+            ),
         }
     declarations = TOOL_DECLARATIONS[group]
     actual = {
@@ -92,6 +118,8 @@ def test_tool_declarations_match_pre_refactor_contracts(group: str) -> None:
     }
     assert len(actual) == len(declarations)
     added = {"wam_act"} if group in {"libero", "robotwin"} else set()
+    if group == "libero":
+        added.update({"pick_place", "transfer_from_image", "probe_depth"})
     assert actual.keys() == expected.keys() | added
     for name in expected:
         assert actual[name] == expected[name], f"{group}/{name}"

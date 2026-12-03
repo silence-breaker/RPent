@@ -31,7 +31,8 @@ from components.sim.robotwin.contracts import (
     env_runtime_contract,
 )
 from robots.robotwin.memory import prepare_memory, validate_options
-from robots.robotwin.prompt_bundle import system_prompt, user_prompt
+from components.sim.robotwin.observation import ROBOTWIN_CAMERAS
+from robots.robotwin.prompt_bundle import code_system_prompt, system_prompt, user_prompt
 from rpent.components.models.backends import (
     WAM_BACKENDS,
     add_am_args,
@@ -159,7 +160,9 @@ def _resolve_dashboard(args: argparse.Namespace) -> DashboardSpec:
 def get_robot_spec() -> RobotSpec:
     return RobotSpec(
         name="robotwin",
-        prompts=PromptBundle(system=system_prompt, user=user_prompt),
+        prompts=PromptBundle(
+            system=system_prompt, user=user_prompt, code_system=code_system_prompt
+        ),
         add_cli_args=_add_cli_args,
         parse_config=_parse_config,
         init_runtime=_init_runtime,
@@ -183,11 +186,13 @@ def get_toolkit(
     """Return the RoboTwin toolkit for the current session."""
     from robots.robotwin.toolkit import RoboTwinToolkit
 
-    memory = MemoryManager(
-        root=config.prompt_vars.get("memory_dir") or get_memory_dir("robotwin"),
-        memory_access="inbox_write" if mode == "exploration" else "read_only",
-        inbox_cell_tag=config.recipe_tag if mode == "exploration" else None,
-    )
+    memory = None
+    if config.use_memory:
+        memory = MemoryManager(
+            root=config.prompt_vars.get("memory_dir") or get_memory_dir("robotwin"),
+            memory_access="inbox_write" if mode == "exploration" else "read_only",
+            inbox_cell_tag=config.recipe_tag if mode == "exploration" else None,
+        )
     return RoboTwinToolkit(
         runtime_kwargs=runtime_kwargs,
         dashboard_events=dashboard_events,

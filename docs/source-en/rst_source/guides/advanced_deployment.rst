@@ -220,3 +220,10 @@ In a local terminal, forward the port, replacing ``USER@HOST`` with the server l
    ssh -N -L 8000:127.0.0.1:8000 USER@HOST
 
 Open ``http://127.0.0.1:8000`` in your local browser. Keep the SSH connection and server-side RPent process running; see :doc:`dashboard` for task controls.
+
+.. _code-as-policy-optional:
+
+PyRUA Mode
+----------
+
+See :doc:`pyrua` for setup, remote-service options and run diagnostics.

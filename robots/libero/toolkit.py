@@ -20,23 +20,28 @@ LIBERO primitives (``move_to``, ``pi0_pick``, ``release``, ...) on top.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Callable
 from dataclasses import replace
 from functools import partial
+from io import BytesIO
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Annotated, Any, Literal
 
 import numpy as np
+from PIL import Image
+from pydantic import Field
 
 from robots.libero import tools as libero_tools
 from rpent.dashboard.events import DashboardEventSink
-from rpent.session import EnvState
+from rpent.session import EnvState, StepRecord
 from rpent.session.env_capture import CapturingEnvClient
 from rpent.tools import ToolResult, iter_tools
 from rpent.tools.base import tool
 from rpent.tools.direct_action import direct_action_tool
 from rpent.tools.toolkit import Toolkit
 from rpent.utils.logging import get_logger, get_output_dir
+from toolkits.observation import RGBDFrameRef
 
 if TYPE_CHECKING:
     from components.tools.rgbd.geometry.local_point_agent import VisualGrounder
@@ -54,14 +59,16 @@ class LiberoToolkit(Toolkit):
         *,
         runtime_kwargs: dict[str, Any],
         dashboard_events: DashboardEventSink,
-        memory: MemoryManager,
+        memory: MemoryManager | None,
         enable_direct_action: bool = False,
         mode: str = "evaluation",
         attempts_per_session: int = 0,
         state_output_dir: Path | str | None = None,
-        policy_kind: str = "vla",
+        policy_kind: str | None = "vla",
         generic_tools: bool = False,
         geometry_grounder: VisualGrounder | None = None,
+        enable_pick_place: bool = False,
+        enable_depth_probe: bool = False,
     ) -> None:
         if mode not in {"evaluation", "exploration"}:
             raise ValueError(f"unsupported LIBERO toolkit mode: {mode!r}")
@@ -75,16 +82,22 @@ class LiberoToolkit(Toolkit):
             dashboard_events=dashboard_events,
             state=state,
             memory=memory,
+            action_model_available=policy_kind is not None,
         )
         self._mode = mode
         self._policy_kind = policy_kind
+        self._require_native_success = policy_kind in ("wam", None)
         self._solved: bool = False
         self._attempt: int = 1
         # Bound the resettable attempts owned by this planner session.
         self._attempts_per_session: int = max(0, int(attempts_per_session))
         self._session_attempt: int = 1
         self.init_primitives(runtime_kwargs=runtime_kwargs)
-        self._register_libero_tools(generic_tools=generic_tools)
+        self._register_libero_tools(
+            generic_tools=generic_tools,
+            enable_pick_place=enable_pick_place,
+            enable_depth_probe=enable_depth_probe,
+        )
         self._geometry = None
         if generic_tools:
             from components.tools.rgbd.back_project import back_project
@@ -115,11 +128,11 @@ class LiberoToolkit(Toolkit):
                     check_cancelled=self.raise_if_cancelled,
                 )
                 self.add_tool(self._geometry.geometry)
-        if policy_kind == "wam":
+        if self._require_native_success:
             finish = self._tools["finish"]
             self.add_tool(
                 replace(
-                    finish.with_handler(partial(self._wam_finish, finish)),
+                    finish.with_handler(partial(self._native_finish, finish)),
                     description="End the episode with its observed outcome. "
                     "Success requires native environment success.",
                 ),
@@ -136,21 +149,27 @@ class LiberoToolkit(Toolkit):
     # ------------------------------------------------------------------
     # Registration
     # ------------------------------------------------------------------
-    def _register_libero_tools(self, *, generic_tools: bool) -> None:
+    def _register_libero_tools(
+        self, *, generic_tools: bool, enable_pick_place: bool, enable_depth_probe: bool
+    ) -> None:
         for definition in iter_tools(libero_tools):
+            if definition.name == "probe_depth" and not enable_depth_probe:
+                continue
             if generic_tools and definition.name == "back_project":
                 continue
             self.add_tool(
                 definition.with_handler(partial(definition, state=self._state))
             )
+        excluded = (
+            {"pi0_pick", "pi0_doubled"} if self._policy_kind == "wam" else {"wam_act"}
+        )
         for definition in iter_tools(self._primitives):
+            if definition.name == "pick_place":
+                if enable_pick_place:
+                    self.add_tool(definition.with_handler(self._pick_place))
+                continue
             if generic_tools and definition.name == "segment":
                 continue
-            excluded = (
-                {"pi0_pick", "pi0_doubled"}
-                if self._policy_kind == "wam"
-                else {"wam_act"}
-            )
             if definition.name in excluded:
                 continue
             if definition.name == "segment":
@@ -162,6 +181,8 @@ class LiberoToolkit(Toolkit):
                     partial(self._execute_primitive, definition)
                 )
             self.add_tool(definition)
+        if enable_pick_place and not generic_tools:
+            self.add_tool(self._transfer_from_image)
         if self._mode == "exploration":
             self.add_tool(self._reset_episode)
             finish = self._tools["finish"]
@@ -173,7 +194,7 @@ class LiberoToolkit(Toolkit):
         self, handler: Callable[..., ToolResult], **kwargs: Any
     ) -> ToolResult:
         env = self._primitives.env
-        if self._policy_kind == "wam" and (env.terminated or env.truncated):
+        if self._require_native_success and (env.terminated or env.truncated):
             status = "success" if env.terminated else "failure"
             raise ValueError(
                 "Episode already ended; no further motion is allowed. "
@@ -181,7 +202,123 @@ class LiberoToolkit(Toolkit):
             )
         return handler(**kwargs)
 
-    def _wam_finish(self, inner: Any, **kwargs: Any) -> ToolResult:
+    def _pick_place(self, *, step: int, **kwargs: Any) -> ToolResult:
+        if step != self.state.latest_step:
+            return ToolResult(
+                data={
+                    "error": f"Scene step {step} is stale; latest is {self.state.latest_step}"
+                },
+                capture_observation=False,
+            )
+        return self._execute_primitive(self._primitives.pick_place, step=step, **kwargs)
+
+    @tool(name="transfer_from_image")
+    def _transfer_from_image(
+        self,
+        observation: RGBDFrameRef,
+        point: Annotated[list[int], Field(min_length=2, max_length=2)],
+        destination: str,
+        clearance_z: float | None = None,
+    ) -> ToolResult:
+        """Pick a tabletop object from a calibrated view and release it in an open container.
+
+        Args:
+            observation: Current RGB-D frame reference shown with the calibrated image.
+            point: [row, col] on the visible top face of the target.
+            destination: Short container name from the instruction, such as basket.
+            clearance_z: Optional travel height in metres. Defaults to 0.08 m
+                above the higher measured tool pose for a clear tabletop route.
+        """
+        record = self.state.latest_record()
+        step = observation.step
+        if (
+            record is None
+            or step != record.step_idx
+            or observation.episode != record.extras.get("episode_id")
+        ):
+            return ToolResult(
+                data={
+                    "error": f"Scene step {step} is stale; latest is {self.state.latest_step}"
+                },
+                capture_observation=False,
+            )
+        if observation.camera not in (
+            "agentview",
+            "wrist",
+        ) or observation.resolution not in ("high", "low"):
+            return ToolResult(
+                data={"error": "Unsupported LIBERO RGB-D frame reference"},
+                capture_observation=False,
+            )
+        if (
+            libero_tools.recorded_rgbd_frame(
+                self.state, record, observation.camera, observation.resolution
+            )
+            is None
+        ):
+            return ToolResult(
+                data={"error": "Referenced RGB-D frame is unavailable"},
+                capture_observation=False,
+            )
+        env = self._primitives.env
+        if env.terminated or env.truncated:
+            return ToolResult(
+                data={"error": "Episode ended before transfer"},
+                capture_observation=False,
+            )
+        words = f" {' '.join(re.findall(r'[a-z0-9]+', destination.lower()))} "
+        labels = [
+            re.sub(r"_\d+$", "", name).replace("_", " ").lower()
+            for name in record.state.get("object_names", ())
+        ]
+        matching = [label for label in labels if f" {label} " in words]
+        if len(matching) == 1:
+            destination = matching[0]
+        poses = {}
+        for role, options in (
+            ("top_grasp", {"point": point}),
+            ("container_opening", {"prompt": destination}),
+        ):
+            self.raise_if_cancelled()
+            result = self._primitives.segment(
+                state=self.state,
+                step=step,
+                camera=observation.camera,
+                resolution=observation.resolution,
+                measure=role,
+                **options,
+            )
+            measure = result.data.get("measurement") or {}
+            if result.is_error or "xyz" not in measure:
+                return ToolResult(
+                    data={
+                        "error": f"{role} measurement unavailable",
+                        "phase": "localize",
+                        "measurement": measure,
+                        "segment": result.data,
+                    },
+                    capture_observation=False,
+                )
+            poses[role] = measure["xyz"]
+        pick, place = poses["top_grasp"], poses["container_opening"]
+        if np.linalg.norm(np.subtract(place[:2], pick[:2])) < 0.03:
+            return ToolResult(
+                data={"error": "Source and destination overlap"},
+                capture_observation=False,
+            )
+        if clearance_z is None:
+            clearance_z = max(pick[2], place[2]) + 0.08
+        self.raise_if_cancelled()
+        transfer = self._primitives.pick_place(
+            step=step,
+            pick_xyz=pick,
+            place_xyz=place,
+            clearance_z=clearance_z,
+        )
+        transfer.data["poses"] = poses
+        return transfer
+
+    def _native_finish(self, inner: Any, **kwargs: Any) -> ToolResult:
         """Require native task success before accepting a success claim."""
         if kwargs.get("status") == "success" and not self.solved():
             return ToolResult(
@@ -267,9 +404,13 @@ class LiberoToolkit(Toolkit):
                     record.step_idx,
                     e,
                 )
-        out = libero_tools.view_env_state(record.step_idx, state=self._state)
+        out = libero_tools.view_env_state(
+            record.step_idx,
+            state=self._state,
+            include_images=self._policy_kind is not None,
+        )
         out.data["agent_elapsed_s"] = elapsed_s
-        if self._policy_kind == "wam" and (record.terminated or record.truncated):
+        if self._require_native_success and (record.terminated or record.truncated):
             status = "success" if record.terminated else "failure"
             out.data["next_action"] = (
                 f"Episode ended. Call finish with status={status!r}; "
@@ -278,6 +419,52 @@ class LiberoToolkit(Toolkit):
         if result.get("interrupted"):
             out.data.update(result)
         return out
+
+    def initial_planner_observation(
+        self, *, requested: bool = False
+    ) -> ToolResult | None:
+        """Read the current task and a calibrated overview at the same step."""
+        if not requested:
+            return None
+        record = self.state.latest_record()
+        if record is None:
+            return None
+        for artifact, resolution in (
+            ("agentview_high.png", "high"),
+            ("agentview.png", "low"),
+        ):
+            frame = libero_tools.recorded_rgbd_frame(
+                self.state, record, "agentview", resolution
+            )
+            if frame is not None:
+                try:
+                    image = self.state.load_bytes(artifact, step=record.step_idx)
+                    with Image.open(BytesIO(image)) as png:
+                        width, height = png.size
+                except OSError:
+                    continue
+                return ToolResult(
+                    data={
+                        "step": record.step_idx,
+                        "observation": frame.model_dump(),
+                        "task_language": record.extras.get("task_language"),
+                        "camera": "agentview",
+                        "artifact": artifact,
+                        "resolution": resolution,
+                        "image_size": [height, width],
+                        "eef_xyz": record.state.get("robot0_eef_pos"),
+                        "gripper_qpos": record.state.get("robot0_gripper_qpos"),
+                        "object_names": record.state.get("object_names"),
+                    },
+                    images=[image],
+                )
+        return None
+
+    def native_completion(self, observation: StepRecord) -> str | None:
+        """Certify absorbing success for the native LIBERO control paths."""
+        if self._require_native_success and observation.terminated:
+            return "Native environment reported success."
+        return None
 
     @property
     def primitives(self) -> "libero_tools.LiberoPrimitives":
@@ -293,6 +480,8 @@ class LiberoToolkit(Toolkit):
         self._state.reset()
 
         runtime_kwargs = dict(runtime_kwargs)
+        if self._policy_kind is None:
+            runtime_kwargs["model"] = None
         if self._mode == "evaluation":
             env = runtime_kwargs["env"]
             runtime_kwargs["env"] = CapturingEnvClient(

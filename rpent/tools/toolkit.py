@@ -202,13 +202,15 @@ class Toolkit:
         *,
         dashboard_events: DashboardEventSink,
         state: Any = None,
-        memory: "MemoryManager",
+        memory: "MemoryManager | None",
+        action_model_available: bool = True,
     ) -> None:
         self._tools: dict[str, Tool] = {}
         self._registered_mcp_servers: set[str] = set()
         self._dashboard_events = dashboard_events
         self._state = state
         self._memory = memory
+        self._action_model_available = action_model_available
         self._scheduler = _Scheduler()
         self._register_common_tools()
 
@@ -226,6 +228,8 @@ class Toolkit:
         """
         if tool._unbound_method:
             raise TypeError("Register an instance's tool method, not an unbound method")
+        if tool.requires_action_model and not self._action_model_available:
+            return
         if tool.name in self._tools and not replace:
             raise ValueError(f"Tool already registered: {tool.name}")
         self._tools[tool.name] = tool
@@ -287,9 +291,16 @@ class Toolkit:
         )
 
     def _register_common_tools(self) -> None:
-        common = CommonTools(memory=self._memory)
+        from rpent.tools.common import CommonTools
+
+        declarations = iter_tools(CommonTools(memory=self._memory))
+
+        if self._memory is None:
+            # File tools require memory; only register finish.
+            self.add_tools(item for item in declarations if item.name == "finish")
+            return
         self._memory.check_layout()
-        for declaration in iter_tools(common):
+        for declaration in declarations:
             if declaration.name in {"read_text_file", "list_dir"}:
                 declaration = replace(
                     declaration,
@@ -303,8 +314,8 @@ class Toolkit:
     # ------------------------------------------------------------------
 
     @property
-    def memory(self) -> "MemoryManager":
-        """Return the run's required memory manager."""
+    def memory(self) -> "MemoryManager | None":
+        """Return the toolkit's memory manager, or None when memory is disabled."""
         return self._memory
 
     @property
@@ -320,6 +331,21 @@ class Toolkit:
             replace(tool, description=substitute(tool.description))
             for tool in self._tools.values()
         )
+
+    @property
+    def allow_planner_host_tools(self) -> bool:
+        """Allow the planner to expose its own filesystem and command tools."""
+        return True
+
+    def native_completion(self, observation: StepRecord) -> str | None:
+        """Return the summary of a task-ending success certified by the backend."""
+        return None
+
+    def initial_planner_observation(
+        self, *, requested: bool = False
+    ) -> ToolResult | None:
+        """Return an opt-in observation for the initial planner request."""
+        return None
 
     def set_tool_budget(self, limit: int | None) -> None:
         """Start a task's budget, or clear its limit with None after cleanup."""
@@ -455,7 +481,12 @@ class Toolkit:
                     )
                 )
 
-            if not tool.readonly and handler_started:
+            if (
+                not tool.readonly
+                and handler_started
+                and self._capture_observations
+                and native.capture_observation
+            ):
                 elapsed_s = round(time.perf_counter() - started, 2)
                 result_dict = native.to_dict()
                 command = {"action": name, **input_dict}
