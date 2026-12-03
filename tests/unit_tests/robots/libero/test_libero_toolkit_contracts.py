@@ -1817,6 +1817,18 @@ def test_prefer_text_over_occluded_point_disambiguates_foreground_occluder():
         }
     )
     assert _prefer_text_over_occluded_point([585, 556], leaked_pt, text_ok) is True
+    # 6. Verbose descriptive text phrase at min_score (0.219 >= 0.20) still rescues occluded point.
+    verbose_text = ToolResult(
+        data={
+            "score": 0.219,
+            "box": [514.0, 530.0, 600.0, 641.0],
+            "world_xyz": [-0.092, 0.031, 0.930],
+            "measurement": {"xyz": [-0.052, 0.053, 0.927]},
+        }
+    )
+    assert (
+        _prefer_text_over_occluded_point([552, 566], occluder_pt, verbose_text) is True
+    )
 
 
 def test_pick_place_slides_out_from_under_overhang_before_lifting():

@@ -63,7 +63,7 @@ def _prefer_text_over_occluded_point(
     if (
         text_res.is_error
         or "xyz" not in text_measure
-        or float(text_res.data.get("score") or 0.0) < 0.45
+        or float(text_res.data.get("score") or 0.0) < 0.20
     ):
         return False
     box = text_res.data.get("box")
