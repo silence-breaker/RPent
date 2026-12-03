@@ -77,6 +77,8 @@ def _prefer_text_over_occluded_point(
     point_measure = point_res.data.get("measurement") or {}
     if point_res.is_error or "xyz" not in point_measure:
         return True
+    if abs(float(point_measure["xyz"][2]) - float(text_measure["xyz"][2])) > 0.04:
+        return True
     point_xyz = point_res.data.get("world_xyz")
     text_xyz = text_res.data.get("world_xyz")
     if point_xyz is None or text_xyz is None:

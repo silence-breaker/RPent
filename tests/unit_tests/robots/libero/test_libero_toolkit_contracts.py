@@ -1808,6 +1808,15 @@ def test_prefer_text_over_occluded_point_disambiguates_foreground_occluder():
     # 4. Failed point mask rescued when text mask is valid and contains target_point.
     failed_pt = ToolResult(data={"error": "No mask"})
     assert _prefer_text_over_occluded_point([575, 550], failed_pt, text_ok) is True
+    # 5. Overhang mask leakage: matching world_xyz median, but leaked measurement z > 0.04 m apart.
+    leaked_pt = ToolResult(
+        data={
+            "score": 0.46,
+            "world_xyz": [-0.091, 0.030, 0.929],
+            "measurement": {"xyz": [0.050, 0.021, 1.072]},
+        }
+    )
+    assert _prefer_text_over_occluded_point([585, 556], leaked_pt, text_ok) is True
 
 
 def test_pick_place_slides_out_from_under_overhang_before_lifting():

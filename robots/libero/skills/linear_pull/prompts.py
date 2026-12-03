@@ -72,7 +72,10 @@ LINEAR_CLOSE = (
     + "\nPass panel_point=[row, col] directly on the open drawer's bar handle "
     "(or its handle-bearing front face adjacent to the handle — never a cabinet "
     "or drawer side wall), and omit face_point on the first call. Fits the "
-    "front plane and pushes straight inward with automatic overhang clearance."
+    "front plane and pushes straight inward with automatic overhang clearance. "
+    "If close_panel returns an approach error, re-click the drawer's bar handle "
+    "midpoint on the latest agentview frame and re-call close_panel directly "
+    "without back_project grid sweeps."
 )
 SEMANTIC_CLOSE = (
     CLOSE_PANEL_CAPABILITY
