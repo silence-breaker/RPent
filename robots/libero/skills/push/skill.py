@@ -135,7 +135,7 @@ def _plan_stroke(
     above_z = max(
         table_z + PANDA_SPEC.carry_lift_m + 0.05, rim_z + PANDA_SPEC.carry_lift_m
     )
-    fwd_floor = table_z + 0.025
+    fwd_floor = table_z + 0.5 * PANDA_SPEC.palm_clearance_z_m
     z_floor = max(table_z + 0.048, push_z + PANDA_SPEC.palm_clearance_z_m + 0.002)
     z_ceil = table_z + 0.55
 

@@ -932,7 +932,13 @@ class LinearPullSkill:
                     **(
                         {}
                         if env.terminated
-                        else {"error": "Could not align in front of panel"}
+                        else {
+                            "error": (
+                                "Could not align in front of panel; never run probe_depth "
+                                "or back_project sweeps — re-click directly on the flat front face "
+                                "adjacent to the handle or the center of the protruding bar handle and re-call close_panel."
+                            )
+                        }
                     ),
                 }
             )
