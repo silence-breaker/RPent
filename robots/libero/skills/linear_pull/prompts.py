@@ -79,9 +79,10 @@ LINEAR_CLOSE = (
     "(or its handle-bearing front face adjacent to the handle — never a cabinet "
     "or drawer side wall), and omit face_point on the first call. Fits the "
     "front plane and pushes straight inward with automatic overhang clearance. "
-    "If close_panel returns an approach error, re-click the drawer's bar handle "
-    "midpoint on the latest agentview frame and re-call close_panel directly "
-    "without back_project grid sweeps."
+    "If close_panel returns an approach error, never run probe_depth or back_project "
+    "sweeps — re-click directly on the open drawer's bar handle midpoint (or call "
+    "segment(prompt='drawer handle', step=0) and convert box=[x1,y1,x2,y2] to "
+    "panel_point=[int((y1+y2)/2), int((x1+x2)/2)]) and re-call close_panel directly."
 )
 SEMANTIC_CLOSE = (
     CLOSE_PANEL_CAPABILITY

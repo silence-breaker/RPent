@@ -1089,10 +1089,11 @@ class LinearPullSkill:
                         if env.terminated
                         else {
                             "error": (
-                                "Close approach did not converge; re-click directly on "
-                                "the open drawer's bar handle on the latest agentview "
-                                "frame and re-call close_panel (never click a cabinet "
-                                "side wall or run back_project sweeps)."
+                                "Close approach did not converge; never run probe_depth "
+                                "or back_project sweeps — re-click directly on the open "
+                                "drawer's bar handle (or call segment(prompt='drawer handle', "
+                                "step=0) and convert box=[x1,y1,x2,y2] to "
+                                "panel_point=[int((y1+y2)/2), int((x1+x2)/2)]) and re-call close_panel."
                             )
                         }
                     ),
