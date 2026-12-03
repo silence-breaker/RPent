@@ -180,3 +180,87 @@ def test_push_plan_stroke_ignores_bordering_rim_but_steers_around_low_obstacle()
     )
     assert esc_steer is False
     assert abs(dir_steer[0]) > 0.2 and dir_steer[1] > 0.7
+
+
+def test_push_rejects_raised_goal_point_without_moving(tmp_path):
+    from components.models.sam3.client import Sam3Result
+    from components.tools.rgbd.observation import RGBDFrameRef
+    from robots.libero.skills.base import SkillContext
+    from robots.libero.skills.push.skill import push
+    from rpent.session import EnvState
+
+    state = EnvState(tmp_path)
+    rows, cols = np.indices((24, 24))
+    body_mask = (cols >= 6) & (cols <= 10) & (rows >= 8) & (rows <= 12)
+    raised_goal = (cols >= 16) & (cols <= 20) & (rows >= 8) & (rows <= 12)
+    z_map = np.full((24, 24), 0.90, dtype=float)
+    z_map[body_mask] = 0.916
+    z_map[raised_goal] = 0.920
+    world = np.stack((0.2 + cols * 0.01, 0.1 + rows * 0.01, z_map), axis=2)
+
+    with state.record_step(
+        state={
+            "robot0_eef_quat": [1.0, 0.0, 0.0, 0.0],
+            "robot0_eef_pos": [0.2, 0.2, 1.0],
+        },
+        extras={"episode_id": "push-raised-goal"},
+    ):
+        state.save("agentview.png", np.zeros((24, 24, 3), dtype=np.uint8))
+        state.save("agentview_world.npz", world)
+
+    class FakeEnv:
+        terminated = False
+        truncated = False
+
+        def raw_obs(self):
+            return {
+                "robot0_eef_quat": [1.0, 0.0, 0.0, 0.0],
+                "robot0_eef_pos": [0.2, 0.2, 1.0],
+            }
+
+    called = []
+    sam3 = SimpleNamespace(
+        segment=lambda *a, **kw: Sam3Result(found=True, mask=body_mask)
+    )
+    primitives = LiberoPrimitives(
+        env=FakeEnv(),
+        model=None,
+        sam3_client=sam3,
+        check_cancelled=lambda: None,
+    )
+    primitives.set_gripper = lambda **kw: called.append("set_gripper")
+    ctx = SkillContext(
+        state=state,
+        primitives=primitives,
+        sam3_client=sam3,
+        check_cancelled=lambda: None,
+    )
+    obs = RGBDFrameRef(
+        episode="push-raised-goal", step=0, camera="agentview", resolution="low"
+    )
+    res = push(obs, body_point=[10, 8], goal_point=[10, 18], context=ctx)
+    assert res.data["phase"] == "localize"
+    assert "raised object/surface" in res.data["error"]
+    assert called == []
+
+
+def test_hovering_arm_mask_excludes_wrist_column_but_keeps_tabletop_obstacles():
+    from robots.libero.skills.push.skill import _hovering_arm_mask
+
+    rows, cols = np.mgrid[:64, :64]
+    xs = (rows - 32) * 0.01
+    ys = (cols - 32) * 0.01
+    zs = np.full((64, 64), 0.90, dtype=float)
+    # Hovering forearm/wrist directly above eef=[0.0, 0.0, 1.11] at z=1.12
+    wrist = np.hypot(xs, ys) <= 0.06
+    zs[wrist] = 1.12
+    # Nearby tabletop cabinet outside carry_hop_m (0.25m away) at z=1.08
+    cabinet = xs <= -0.25
+    zs[cabinet] = 1.08
+
+    world = np.stack((xs, ys, zs), axis=-1)
+    mask = _hovering_arm_mask(world, [0.0, 0.0, 1.11])
+    assert mask is not None
+    assert bool(mask[wrist].all())
+    assert not bool(mask[cabinet].any())
+    assert not bool(mask[(~wrist) & (~cabinet)].any())

@@ -79,6 +79,26 @@ def _rotate_2d(vec: np.ndarray, deg: float) -> np.ndarray:
     return np.array([c * vec[0] - s * vec[1], s * vec[0] + c * vec[1]], dtype=float)
 
 
+def _hovering_arm_mask(world: np.ndarray, eef_pos: Any) -> np.ndarray | None:
+    """Return mask of the robot's own hovering wrist/forearm column above `eef_pos`."""
+    if eef_pos is None:
+        return None
+    init_eef = np.asarray(eef_pos, dtype=float)
+    if init_eef.shape[0] < 3 or not np.isfinite(init_eef[:3]).all():
+        return None
+    return (
+        np.isfinite(world).all(axis=2)
+        & (world[..., 2] >= float(init_eef[2]) - 0.07)
+        & (
+            np.hypot(
+                world[..., 0] - float(init_eef[0]),
+                world[..., 1] - float(init_eef[1]),
+            )
+            <= PANDA_SPEC.carry_hop_m
+        )
+    )
+
+
 def _dilate_mask(mask: np.ndarray, radius: int) -> np.ndarray:
     if radius <= 0 or not mask.any():
         return mask
@@ -508,6 +528,18 @@ def push(
     static_world = world
     static_exclude = body_info["mask"]
     initial_table_z = float(body_info["table_z"])
+    if float(goal_xyz[2]) > initial_table_z + 0.010:
+        return error_result(
+            "localize",
+            f"Selected goal_point is on a raised object/surface "
+            f"(z={goal_xyz[2]:.3f}m vs support surface {initial_table_z:.3f}m); "
+            "pick a clear flat tabletop pixel next to or in front of the target and retry",
+        )
+    arm_self_mask = _hovering_arm_mask(
+        static_world, env.raw_obs().get("robot0_eef_pos")
+    )
+    if arm_self_mask is not None:
+        static_exclude = static_exclude | arm_self_mask
     initial_rim_z = float(body_info["rim_z"])
     initial_area = int(body_info["mask"].sum())
     strokes: list[dict[str, Any]] = []
