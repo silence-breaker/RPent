@@ -34,9 +34,10 @@ SKILL_SELECTION = (
     "segment, or wrist_high.png sweeps. "
     "A needs_continuation status with no error means the subgoal succeeded and the "
     "episode continues -- fall back to raw primitives ONLY if a skill returns an error twice. "
-    "Keep reasoning brief and act in cell 1: read pixel [row, col] directly from agentview "
+    "Keep reasoning brief (a few short lines) and act in cell 1: read pixel [row, col] directly from agentview "
     "(row increases downward / lower z; col increases rightward) and call the matching skill "
-    "immediately without probe_depth calibration grids."
+    "immediately -- do not spend turns second-guessing pixels with probe_depth grids, because a direct skill call "
+    "plus a visual retry is faster and more accurate than depth scanning."
 )
 
 CONTROL = """
@@ -87,13 +88,14 @@ next action is uncertain, report the blocking result and request a current image
 only when it helps resolve the decision.
 """
 
-DEPTH_PROBE = """
-When falling back to raw primitives (no matching skill), batch the named points or windows needed for the next action with
-`robo.probe_depth`, up to 32 entries. Use the frame reference from the
-overview or `robo.view_env_state` and keep the measurements in Python.
-When the measurements give a clear route, start the next action in the same
-cell. Request another frame when visibility or contact changes.
-"""
+DEPTH_PROBE = (
+    "ONLY after a matching skill has failed twice and you are writing raw "
+    "move_to/move_pose primitives: batch up to 32 named points or windows in "
+    "one `robo.probe_depth` call using the frame reference from the overview "
+    "or `robo.view_env_state`, keep measurements in Python, and execute motion "
+    "in the same cell. NEVER call `robo.probe_depth` or `robo.back_project` "
+    "before or between skill calls."
+)
 
 
 def system_prompt(
