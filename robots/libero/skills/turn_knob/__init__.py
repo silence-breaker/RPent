@@ -12,8 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""LIBERO rotary knob skill."""
+"""Rotary knob skill package."""
 
-from robots.libero.skills.turn_knob.tools import bind_turn_knob, turn_knob
+from robots.libero.skills.turn_knob.skill import bind_turn_knob, turn_knob
 
 __all__ = ["bind_turn_knob", "turn_knob"]

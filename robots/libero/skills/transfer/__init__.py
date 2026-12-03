@@ -12,4 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Tabletop transfer skill for LIBERO."""
+"""Top-down and overhang-aware tabletop transfer skill package."""
+
+from robots.libero.skills.transfer.skill import TransferSkill, bind_transfer
+
+__all__ = ["TransferSkill", "bind_transfer"]

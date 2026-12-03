@@ -22,18 +22,16 @@ import numpy as np
 from scipy.spatial.transform import Rotation
 
 from components.models.sam3.client import Sam3Result
-from components.tools.rgbd.observation import RGBDFrameRef
-from robots.libero.skills.common import (
-    PANDA_SPEC,
-    carry_hops,
+from components.tools.rgbd.geometry.manipulation import (
     choose_clear_yaw,
     corridor_obstacle_cells,
     corridor_palm_overlap,
     fit_vertical_plane,
-    is_top_down,
     overhead_obstacle_cells,
-    segment_body,
 )
+from components.tools.rgbd.observation import RGBDFrameRef
+from robots.libero.primitives import PANDA_SPEC, carry_hops, is_top_down
+from robots.libero.skills.base import segment_body
 from rpent.session import EnvState
 
 

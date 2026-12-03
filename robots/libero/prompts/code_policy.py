@@ -14,23 +14,17 @@
 
 """LIBERO operating knowledge for code policies."""
 
+from robots.libero.skills.registry import skill_selection_summary
 from rpent.prompt.utils import PromptNode
 
 SKILL_SELECTION = (
     "Match the task instruction to an available skill first and call it in the "
-    "first cell directly using the overview observation and pixel coordinates — when the "
+    "first cell directly using the overview observation and pixel coordinates 鈥?when the "
     "overview already shows the target/handle/destination, do NOT call "
     "view_env_state(step=0), view_camera_meta, request_image(..., 'wrist_high.png'), back_project, "
     "probe_depth, or segment beforehand, and NEVER write manual probe_depth + move_to "
     "scripts when a skill matches:\n"
-    "- pick and place (including tall bottles, bowls, plates, baskets, stoves, "
-    "cabinet tops, and open drawers): robo.transfer(observation, target=..., target_point=..., "
-    "destination=..., destination_point=..., relation='in'|'on') "
-    "(use short noun phrases like 'bowl' or 'open drawer' for target/destination)\n"
-    "- sliding drawers: robo.pull (open) / robo.close_panel (close)\n"
-    "- hinged doors (microwave, oven, fridge): robo.hinged_door\n"
-    "- stove or appliance knobs: robo.turn_knob\n"
-    "- slide or push a tabletop object without lifting: robo.push\n"
+    f"{skill_selection_summary()}\n"
     "For multi-step tasks (e.g. open/close then place, turn knob then place), "
     "chain skills directly: run skill 1, inspect the returned latest step (requesting "
     "agentview_high.png at most once if you need updated pixel coordinates), and if "

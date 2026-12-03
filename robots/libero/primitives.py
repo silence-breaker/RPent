@@ -36,7 +36,6 @@ from components.tools.rgbd.geometry.manipulation import GripperGeometry
 from robots.libero.env_client import LiberoEnvClient
 from robots.libero.perception import (
     _make_segment_overlay,
-    _mask_to_world,
     _metric_depth,
     _select_segment_artifacts,
     _world_from_depth,
@@ -1051,7 +1050,7 @@ class LiberoPrimitives:
                 "source_step": step,
                 "phase": phase,
                 "moves": moves,
-                "aperture_m": round(self._last_obs_gripper, 4),
+                "aperture_m": round(float(cur_grip()), 4),
                 "terminated": self.env.terminated,
                 "truncated": self.env.truncated,
             }
@@ -1084,7 +1083,7 @@ class LiberoPrimitives:
                 else (0.005 if phase == "descend" and target_yaw is not None else 0.009)
             )
             res = self.move_to(
-                xyz.tolist(),
+                xyz=xyz.tolist(),
                 gripper=gripper,
                 step_clip=step_clip,
                 tol=tol,
@@ -1110,7 +1109,17 @@ class LiberoPrimitives:
                 return outcome(f"Motion did not converge during {phase}")
             return None
 
-        high = max(clearance_z, float(self._last_obs_eef_pos[2]))
+        def cur_eef() -> np.ndarray:
+            if self._last_obs_eef_pos is not None:
+                return np.asarray(self._last_obs_eef_pos, dtype=float)
+            return np.asarray(self.env.raw_obs()["robot0_eef_pos"], dtype=float)
+
+        def cur_grip() -> float:
+            if self._last_obs_gripper is not None:
+                return float(self._last_obs_gripper)
+            return float(np.abs(self.env.raw_obs()["robot0_gripper_qpos"]).sum())
+
+        high = max(clearance_z, float(cur_eef()[2]))
         above_pick = np.array([pick[0], pick[1], high])
         if entry_dir is not None:
             entry_xy = place[:2] + float(entry_standoff_m) * entry_dir
@@ -1124,7 +1133,7 @@ class LiberoPrimitives:
         cur_quat = (
             self._last_obs.get("robot0_eef_quat")
             if isinstance(self._last_obs, dict)
-            else None
+            else self.env.raw_obs().get("robot0_eef_quat")
         )
         tilted_approach = False
         if entry_dir is None and tilt_away_xy is not None and target_yaw is not None:
@@ -1158,7 +1167,7 @@ class LiberoPrimitives:
         if not tilted_approach and not is_top_down(cur_quat):
             if (
                 entry_dir is None
-                and np.linalg.norm((above_pick - self._last_obs_eef_pos)[:2]) > 0.05
+                and np.linalg.norm((above_pick - cur_eef())[:2]) > 0.05
             ):
                 if stop := move(above_pick, -1.0, 0.025):
                     return stop
@@ -1236,7 +1245,7 @@ class LiberoPrimitives:
             else (
                 (
                     "approach",
-                    self._last_obs_eef_pos.copy(),
+                    cur_eef().copy(),
                     above_pick,
                     -1.0,
                     0.025,
@@ -1265,24 +1274,20 @@ class LiberoPrimitives:
         ):
             if phase == "lift" and not lifted:
                 lifted = True
-                open_aperture = self._last_obs_gripper
+                open_aperture = cur_grip()
                 self.set_gripper(
                     gripper=1.0, steps=16 if target_yaw is not None else 10
                 )
                 if self.env.terminated or self.env.truncated:
                     return outcome()
-                if (
-                    not min_aperture_m
-                    <= self._last_obs_gripper
-                    <= open_aperture - 0.004
-                ):
+                if not min_aperture_m <= cur_grip() <= open_aperture - 0.004:
                     return outcome("Grasp aperture does not show a held object")
                 if target_yaw is not None and entry_dir is None:
-                    probe = self._last_obs_eef_pos.copy()
+                    probe = cur_eef().copy()
                     probe[2] += 0.03
                     if stop := move(probe, 1.0, 0.008):
                         return stop
-                    if self._last_obs_gripper < min_aperture_m:
+                    if cur_grip() < min_aperture_m:
                         return outcome(
                             "Grasp aperture indicates a lost object during the lift check"
                         )
@@ -1299,11 +1304,7 @@ class LiberoPrimitives:
                     start + portion * (end - start), grip, clip, tol_override
                 ):
                     return stop
-                if (
-                    entry_dir is None
-                    and grip > 0
-                    and self._last_obs_gripper < min_aperture_m
-                ):
+                if entry_dir is None and grip > 0 and cur_grip() < min_aperture_m:
                     return outcome("Grasp aperture indicates a lost object")
         phase = "release"
         self.release(max_steps=15 if entry_dir is not None else 25)
@@ -1439,7 +1440,9 @@ class LiberoPrimitives:
                     "expected_world_artifact": world_name,
                 }
             else:
-                world_result = _mask_to_world(
+                from robots.libero import tools as _libero_tools
+
+                world_result = _libero_tools._mask_to_world(
                     mask,
                     world_map,
                     measure=measure,

@@ -1110,43 +1110,60 @@ def measure_knob_pedestal(
     knob_point: Sequence[int],
     *,
     gripper: GripperGeometry = DEFAULT_GRIPPER,
-) -> tuple[np.ndarray, float, float, float, float] | str:
-    """Measure knob top, surrounding pedestal base height, and adaptive grasp depth."""
+    min_deck_clearance_m: float = 0.008,
+) -> tuple[np.ndarray, float, float | None, float] | str:
+    """Measure knob top position, deck height, adaptive grasp Z, and optional ridge yaw."""
+    row, col = int(knob_point[0]), int(knob_point[1])
     h, w = world.shape[:2]
-    r0, c0 = int(knob_point[0]), int(knob_point[1])
-    if not (0 <= r0 < h and 0 <= c0 < w):
-        return "knob_point is outside the image"
-    r_knob = max(2, h // 128)
-    valid = finite_points(world_patch(world, [r0, c0], r_knob))
-    if not len(valid):
-        return "knob_point has no valid depth"
-    top_z = float(np.percentile(valid[:, 2], 95))
-    top_pts = valid[valid[:, 2] >= top_z - 0.005]
-    knob_xyz = np.median(top_pts if len(top_pts) else valid, axis=0)
+    if not (0 <= row < h and 0 <= col < w):
+        return "knob_point is outside the observation"
+    r = max(4, h // 64)
+    valid = finite_points(world_patch(world, [row, col], r))
+    if len(valid) < 8:
+        return "Selected knob_point has insufficient valid depth"
+    center_px = world[row, col].astype(np.float64)
+    if not (np.isfinite(center_px).all() and np.abs(center_px).sum() > 0):
+        center_px = np.median(valid, axis=0)
+    near = valid[np.linalg.norm(valid[:, :2] - center_px[:2], axis=1) < 0.04]
+    if len(near) < 6:
+        near = valid
+    knob_top_z = float(np.percentile(near[:, 2], 95))
+    rough_xy = np.median(near[:, :2], axis=0)
 
-    r_ring = max(12, h // 24)
-    r_inner = max(4, h // 96)
-    rr0, rr1 = max(0, r0 - r_ring), min(h, r0 + r_ring + 1)
-    cc0, cc1 = max(0, c0 - r_ring), min(w, c0 + r_ring + 1)
-    ring = world[rr0:rr1, cc0:cc1].copy()
-    ir0 = max(0, r0 - r_inner) - rr0
-    ir1 = min(h, r0 + r_inner + 1) - rr0
-    ic0 = max(0, c0 - r_inner) - cc0
-    ic1 = min(w, c0 + r_inner + 1) - cc0
-    ring[ir0:ir1, ic0:ic1] = np.nan
-    ring_pts = finite_points(ring.reshape(-1, 3))
-    ring_pts = ring_pts[np.linalg.norm(ring_pts[:, :2] - knob_xyz[:2], axis=1) < 0.06]
-    base_pts = ring_pts[ring_pts[:, 2] < top_z - 0.004]
-    pedestal_z = (
-        float(np.percentile(base_pts[:, 2], 25))
-        if len(base_pts) >= 12
-        else top_z - 0.025
+    ring_r = max(r * 3, h // 16)
+    ring_valid = finite_points(world_patch(world, [row, col], ring_r))
+    dxy_ring = np.linalg.norm(ring_valid[:, :2] - rough_xy, axis=1)
+    annulus = ring_valid[
+        (dxy_ring >= 0.03)
+        & (dxy_ring <= 0.08)
+        & (ring_valid[:, 2] > knob_top_z - 0.08)
+        & (ring_valid[:, 2] < knob_top_z - 0.004)
+    ]
+    if len(annulus) >= 10:
+        deck_z = float(np.median(annulus[:, 2]))
+        knob_height = max(0.006, knob_top_z - deck_z)
+    else:
+        deck_z = float(np.percentile(near[:, 2], 10))
+        knob_height = max(knob_top_z - deck_z, 2.0 * gripper.finger_engage_m)
+
+    elevated_mask = (dxy_ring < 0.04) & (ring_valid[:, 2] > deck_z + 0.004)
+    ridge = (
+        ring_valid[elevated_mask]
+        if int(np.count_nonzero(elevated_mask)) >= 6
+        else near[near[:, 2] >= max(deck_z + 0.004, knob_top_z - 0.5 * knob_height)]
     )
-    knob_height = max(0.008, top_z - pedestal_z)
-    engage = min(gripper.finger_engage_m, 0.55 * knob_height)
-    grasp_z = max(pedestal_z + 0.005, top_z - engage)
-    clearance_z = top_z + 0.08
-    return knob_xyz, pedestal_z, knob_height, grasp_z, clearance_z
+    bar_yaw: float | None = None
+    knob_xy = np.median(ridge[:, :2], axis=0) if len(ridge) >= 4 else rough_xy
+    if len(ridge) >= 6:
+        centered = ridge[:, :2] - ridge[:, :2].mean(axis=0)
+        _, svals, vh = np.linalg.svd(centered, full_matrices=False)
+        if svals[1] > 1e-6 and svals[0] / svals[1] >= 1.5:
+            bar_yaw = float(np.arctan2(vh[0, 1], vh[0, 0]))
+
+    knob_xyz = np.array([float(knob_xy[0]), float(knob_xy[1]), knob_top_z], dtype=float)
+    engage = min(0.5 * knob_height, gripper.finger_engage_m)
+    grasp_z = max(deck_z + min_deck_clearance_m, knob_top_z - engage)
+    return knob_xyz, grasp_z, bar_yaw, knob_height
 
 
 def measure_rim_or_support(

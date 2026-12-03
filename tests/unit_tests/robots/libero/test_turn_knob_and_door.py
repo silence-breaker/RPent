@@ -22,9 +22,9 @@ import numpy as np
 import pytest
 
 from robots.libero import toolkit
-from robots.libero.skills.hinged_door.tools import bind_hinged_door
+from robots.libero.skills.hinged_door.skill import bind_hinged_door
 from robots.libero.skills.registry import SkillContext
-from robots.libero.skills.turn_knob.tools import bind_turn_knob
+from robots.libero.skills.turn_knob.skill import bind_turn_knob
 from rpent.dashboard.events import NullDashboardEventSink
 from rpent.session import EnvState
 from rpent.tools import Toolkit, ToolResult

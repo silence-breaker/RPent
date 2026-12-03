@@ -12,14 +12,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Composed tabletop transfer tools over recorded LIBERO observations."""
+"""Composed tabletop transfer skill over recorded LIBERO observations."""
 
 from __future__ import annotations
 
 import re
 from collections.abc import Callable
-from dataclasses import replace
 from io import BytesIO
+from pathlib import Path
 from time import perf_counter
 from typing import TYPE_CHECKING, Annotated, Any, Literal
 from uuid import uuid4
@@ -28,21 +28,16 @@ import numpy as np
 from PIL import Image, ImageDraw
 from pydantic import Field
 
+from components.tools.rgbd.geometry.manipulation import overhead_obstacle_cells
 from components.tools.rgbd.observation import RGBDFrameRef
-from robots.libero import tools as libero_tools
-from robots.libero.skills.common import (
-    PANDA_SPEC,
-    is_top_down,
-    move_pose_clear,
-    overhead_obstacle_cells,
-)
-from robots.libero.skills.registry import SkillBinding, SkillContext
-from robots.libero.skills.transfer.prompts import (
-    PIXEL_TRANSFER_INPUT,
-    SEMANTIC_TRANSFER,
-    SEMANTIC_TRANSFER_INPUT,
-    TRANSFER_CAPABILITY,
-    TRANSFER_SKILL,
+from robots.libero.perception import recorded_rgbd_frame
+from robots.libero.primitives import PANDA_SPEC, LiberoPrimitives
+from robots.libero.skills.base import (
+    SkillBinding,
+    SkillContext,
+    bind_skill_tool,
+    error_result,
+    parse_skill_markdown,
 )
 from rpent.tools import ToolResult, tool
 from rpent.utils.rpc import RpcError
@@ -51,6 +46,8 @@ if TYPE_CHECKING:
     from components.models.sam3.client import Sam3Client
     from components.tools.rgbd.geometry.local_point_agent import VisualGrounder
     from rpent.session import EnvState
+
+_SKILL_SPEC = parse_skill_markdown(Path(__file__).with_name("SKILL.md"))
 
 
 def _prefer_text_over_occluded_point(
@@ -102,7 +99,7 @@ class TransferSkill:
         self,
         *,
         state: EnvState,
-        primitives: libero_tools.LiberoPrimitives,
+        primitives: LiberoPrimitives,
         sam3_client: Sam3Client,
         grounder: VisualGrounder | None,
         check_cancelled: Callable[[], None],
@@ -264,7 +261,7 @@ class TransferSkill:
                 capture_observation=False,
             )
         if (
-            libero_tools.recorded_rgbd_frame(
+            recorded_rgbd_frame(
                 self.state, record, observation.camera, observation.resolution
             )
             is None
@@ -275,10 +272,7 @@ class TransferSkill:
             )
         env = self._primitives.env
         if env.terminated or env.truncated:
-            return ToolResult(
-                data={"error": "Episode ended before transfer"},
-                capture_observation=False,
-            )
+            return error_result("localize", "Episode ended before transfer")
         return None
 
     def _overhead_ceiling(
@@ -323,7 +317,6 @@ class TransferSkill:
                 entry_dir = delta / norm
         except Exception:
             pass
-        # Probe outward along entry_dir to clear the actual overhang depth.
         standoff = round(1.5 * radius, 3)
         start = round(1.5 * radius, 3)
         for dist in np.arange(start, 0.251, 0.02):
@@ -335,169 +328,6 @@ class TransferSkill:
             if overhead_obstacle_cells(world, probe_xy, z_low, z_high, radius) < 4:
                 break
         return entry_dir, standoff
-
-    def _horizontal_entry_place(
-        self,
-        step: int,
-        poses: dict[str, list[float]],
-        pick: list[float],
-        place: list[float],
-        clearance_z: float,
-        target_yaw: float | None,
-        entry_dir: np.ndarray,
-        standoff_m: float = 0.14,
-    ) -> ToolResult:
-        env = self._primitives.env
-        moves: list[dict[str, Any]] = []
-        high = max(clearance_z, float(env.raw_obs()["robot0_eef_pos"][2]))
-        above_pick = [pick[0], pick[1], high]
-        min_ap = 0.0022 if target_yaw is not None else 0.006
-
-        def move_checked(
-            phase: str, xyz: list[float], gripper: float, step_clip: float, tol: float
-        ) -> ToolResult | None:
-            res = self._primitives.move_to(
-                xyz=xyz,
-                gripper=gripper,
-                step_clip=step_clip,
-                tol=tol,
-                max_steps=100,
-                target_yaw=target_yaw if phase == "approach" else None,
-            )
-            moves.append({"phase": phase, **res.data})
-            if env.terminated or env.truncated:
-                return ToolResult(
-                    data={
-                        "poses": poses,
-                        "horizontal_entry": True,
-                        "phase": phase,
-                        "moves": moves,
-                        "terminated": env.terminated,
-                        "truncated": env.truncated,
-                    }
-                )
-            if res.is_error or res.data["final_dist_m"] > max(tol, 0.015):
-                return ToolResult(
-                    data={
-                        "error": f"Motion did not converge during {phase}",
-                        "poses": poses,
-                        "horizontal_entry": True,
-                        "phase": phase,
-                        "moves": moves,
-                        "terminated": env.terminated,
-                        "truncated": env.truncated,
-                    }
-                )
-            return None
-
-        if not is_top_down(env.raw_obs().get("robot0_eef_quat")):
-            pose_res = move_pose_clear(
-                self._primitives,
-                above_pick,
-                float(target_yaw or 0.0),
-                gripper=-1.0,
-                tol=0.012,
-                ori_tol=PANDA_SPEC.ori_tol_rad,
-                step_clip=PANDA_SPEC.step_clip_fast_m,
-            )
-            moves.append({"phase": "approach", **pose_res})
-            if env.terminated or env.truncated:
-                return ToolResult(
-                    data={
-                        "poses": poses,
-                        "horizontal_entry": True,
-                        "phase": "approach",
-                        "moves": moves,
-                        "terminated": env.terminated,
-                        "truncated": env.truncated,
-                    }
-                )
-        elif stop := move_checked("approach", above_pick, -1.0, 0.025, 0.009):
-            return stop
-        desc_tol = 0.005 if target_yaw is not None else 0.009
-        if abs(high - float(pick[2])) > PANDA_SPEC.carry_hop_m:
-            mid_pick = [pick[0], pick[1], float(pick[2]) + PANDA_SPEC.carry_lift_m]
-            if stop := move_checked(
-                "descend", mid_pick, -1.0, PANDA_SPEC.step_clip_fast_m, 0.015
-            ):
-                return stop
-        if stop := move_checked("descend", pick, -1.0, 0.012, desc_tol):
-            return stop
-        open_ap = float(np.abs(env.raw_obs()["robot0_gripper_qpos"]).sum())
-        self._primitives.set_gripper(
-            gripper=1.0, steps=16 if target_yaw is not None else 10
-        )
-        if env.terminated or env.truncated:
-            return ToolResult(
-                data={
-                    "poses": poses,
-                    "horizontal_entry": True,
-                    "phase": "grasp",
-                    "moves": moves,
-                    "terminated": env.terminated,
-                    "truncated": env.truncated,
-                }
-            )
-        held_ap = float(np.abs(env.raw_obs()["robot0_gripper_qpos"]).sum())
-        if not min_ap <= held_ap <= open_ap - 0.004:
-            return ToolResult(
-                data={
-                    "error": "Grasp aperture does not show a held object",
-                    "poses": poses,
-                    "horizontal_entry": True,
-                    "phase": "grasp",
-                    "moves": moves,
-                    "terminated": env.terminated,
-                    "truncated": env.truncated,
-                }
-            )
-        if stop := move_checked("lift", above_pick, 1.0, 0.012, 0.009):
-            return stop
-
-        entry_xy = [
-            place[0] + standoff_m * float(entry_dir[0]),
-            place[1] + standoff_m * float(entry_dir[1]),
-        ]
-        delta_xy = np.subtract(entry_xy, above_pick[:2])
-        hops = max(
-            1, int(np.ceil(float(np.linalg.norm(delta_xy)) / PANDA_SPEC.carry_hop_m))
-        )
-        for frac in np.linspace(1.0 / hops, 1.0, hops):
-            wp = [
-                above_pick[0] + float(frac * delta_xy[0]),
-                above_pick[1] + float(frac * delta_xy[1]),
-                high,
-            ]
-            if stop := move_checked("transfer", wp, 1.0, 0.018, 0.012):
-                return stop
-        insert_z = place[2] + PANDA_SPEC.palm_clearance_z_m
-        if stop := move_checked(
-            "lower", [entry_xy[0], entry_xy[1], insert_z], 1.0, 0.012, 0.010
-        ):
-            return stop
-        if stop := move_checked(
-            "insert", [place[0], place[1], insert_z], 1.0, 0.012, 0.015
-        ):
-            return stop
-        self._primitives.release(max_steps=15)
-        if not (env.terminated or env.truncated):
-            self._primitives.move_to(
-                xyz=[entry_xy[0], entry_xy[1], insert_z],
-                gripper=-1.0,
-                step_clip=0.020,
-                tol=0.015,
-                max_steps=60,
-            )
-        return ToolResult(
-            data={
-                "poses": poses,
-                "horizontal_entry": True,
-                "phase": "release",
-                "moves": moves,
-                "terminated": env.terminated,
-                "truncated": env.truncated,
-            }
-        )
 
     def _execute_transfer(
         self,
@@ -518,41 +348,33 @@ class TransferSkill:
             else poses["container_opening"]
         )
         if np.linalg.norm(np.subtract(place[:2], pick[:2])) < 0.03:
-            return ToolResult(
-                data={"error": "Source and destination overlap"},
-                capture_observation=False,
-            )
+            return error_result("localize", "Source and destination overlap")
         if clearance_z is None:
-            clearance_z = max(pick[2], place[2]) + 0.08
-        self._check_cancelled()
-        if "container_opening" in poses and observation is not None:
+            clearance_z = round(max(pick[2], place[2]) + 0.14, 4)
+
+        horizontal_entry = None
+        standoff_m = 0.14
+        if observation is not None and "container_opening" in poses:
             ceiling = self._overhead_ceiling(observation, place, opening_radius_m)
             if ceiling is not None:
                 entry_dir, standoff_m = ceiling
-                return self._horizontal_entry_place(
-                    step,
-                    poses,
-                    pick,
-                    place,
-                    clearance_z,
-                    target_yaw,
-                    entry_dir,
-                    standoff_m=standoff_m,
-                )
-        transfer = self._primitives.pick_place(
+                horizontal_entry = entry_dir.tolist()
+
+        min_aperture_m = 0.0022 if (target_yaw is not None or narrow_source) else 0.006
+        result = self._primitives.pick_place(
             step=step,
             pick_xyz=pick,
             place_xyz=place,
             clearance_z=clearance_z,
-            **(
-                {"target_yaw": target_yaw, "min_aperture_m": 0.0022}
-                if target_yaw is not None
-                else ({"min_aperture_m": 0.0022} if narrow_source else {})
-            ),
-            **({"tilt_away_xy": tilt_away_xy} if tilt_away_xy is not None else {}),
+            target_yaw=target_yaw,
+            min_aperture_m=min_aperture_m,
+            tilt_away_xy=tilt_away_xy,
+            horizontal_entry=horizontal_entry,
+            entry_standoff_m=standoff_m,
         )
-        transfer.data["poses"] = poses
-        return transfer
+        if not result.is_error or "poses" not in result.data:
+            result.data["poses"] = poses
+        return result
 
     @tool(name="transfer")
     def transfer(
@@ -568,7 +390,7 @@ class TransferSkill:
         clearance_z: float | None = None,
         relation: Literal["in", "on"] = "in",
     ) -> ToolResult:
-        """Locate and move a tabletop object into a receptacle or onto a support.
+        """Move a visible object into a receptacle or onto a support in one call.
 
         Args:
             observation: Current calibrated RGB-D frame reference.
@@ -586,12 +408,9 @@ class TransferSkill:
             return error
         if self._grounder is None:
             if target_point is None:
-                return ToolResult(
-                    data={
-                        "error": "Provide target_point=[row, col] when Molmo is unavailable",
-                        "phase": "localize",
-                    },
-                    capture_observation=False,
+                return error_result(
+                    "localize",
+                    "Provide target_point=[row, col] when Molmo is unavailable",
                 )
             return self._transfer_from_pixels(
                 observation,
@@ -603,13 +422,7 @@ class TransferSkill:
                 target=target,
             )
         if target is None and target_point is None:
-            return ToolResult(
-                data={
-                    "error": "Provide target or target_point=[row, col]",
-                    "phase": "localize",
-                },
-                capture_observation=False,
-            )
+            return error_result("localize", "Provide target or target_point=[row, col]")
         return self._transfer_from_descriptions(
             observation,
             target,
@@ -672,13 +485,8 @@ class TransferSkill:
                     segment_prompt=segment_prompt,
                 )
             except (RpcError, TimeoutError) as exc:
-                return ToolResult(
-                    data={
-                        "error": f"{name} localization failed: {exc}",
-                        "phase": "localize",
-                        "step": step,
-                    },
-                    capture_observation=False,
+                return error_result(
+                    "localize", f"{name} localization failed: {exc}", step=step
                 )
             evidence[name] = {
                 "measurement": measure,
@@ -699,13 +507,12 @@ class TransferSkill:
         for name, details in evidence.items():
             for candidate in details["candidates"]:
                 row, col = candidate["point"]
-                label = f"{name} {candidate['source']}"
                 draw.ellipse(
                     (col - 5, row - 5, col + 5, row + 5), outline="yellow", width=3
                 )
                 draw.text(
                     (max(0, col - 60), max(0, row - 22)),
-                    label,
+                    f"{name} {candidate['source']}",
                     fill="yellow",
                     stroke_width=2,
                     stroke_fill="black",
@@ -738,6 +545,8 @@ class TransferSkill:
         segment_prompt: str | None,
     ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
         """Measure an agreed instance or return the candidate pixels for confirmation."""
+        from robots.libero import tools as _libero_tools
+
         height, width = world.shape[:2]
         if point is not None and not (0 <= point[0] < height and 0 <= point[1] < width):
             return {"error": "Confirmed pixel is outside the observation"}, []
@@ -801,7 +610,7 @@ class TransferSkill:
             candidates = [{"source": "confirmed", "point": point}]
         if not valid_mask or not mask[point[0], point[1]]:
             return {"error": "No usable mask at the confirmed pixel"}, candidates
-        details = libero_tools._mask_to_world(
+        details = _libero_tools._mask_to_world(
             mask,
             world,
             measure=measure,
@@ -824,11 +633,4 @@ def bind_transfer(context: SkillContext) -> SkillBinding | None:
         grounder=context.grounder,
         check_cancelled=context.check_cancelled,
     )
-    guide = TRANSFER_SKILL if context.grounder is None else SEMANTIC_TRANSFER
-    inputs = (
-        PIXEL_TRANSFER_INPUT if context.grounder is None else SEMANTIC_TRANSFER_INPUT
-    )
-    return SkillBinding(
-        replace(skill.transfer, description=guide.strip()),
-        f"{TRANSFER_CAPABILITY} {inputs}",
-    )
+    return bind_skill_tool(_SKILL_SPEC, skill.transfer, context)

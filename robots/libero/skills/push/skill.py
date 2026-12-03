@@ -16,9 +16,9 @@
 
 from __future__ import annotations
 
-from dataclasses import replace
 from functools import partial
 from io import BytesIO
+from pathlib import Path
 from time import monotonic
 from typing import Annotated, Any
 
@@ -26,72 +26,28 @@ import numpy as np
 from PIL import Image
 from pydantic import Field
 
+from components.tools.rgbd.geometry.manipulation import choose_clear_yaw
 from components.tools.rgbd.observation import RGBDFrameRef
-from robots.libero.skills.common import (
-    PANDA_SPEC,
-    carry_hops,
-    choose_clear_yaw,
-    move_pose_clear,
+from robots.libero.primitives import PANDA_SPEC, carry_hops, move_pose_clear
+from robots.libero.skills.base import (
+    SkillBinding,
+    SkillContext,
+    bind_skill_tool,
+    error_result,
+    parse_skill_markdown,
+    resolve_pixel_or_ground,
     segment_body,
     validate_active_frame,
 )
-from robots.libero.skills.registry import SkillBinding, SkillContext
 from rpent.tools import ToolResult, tool
-from rpent.utils.rpc import RpcError
 
-PUSH_CAPABILITY = (
-    "Push a loose tabletop object to a target region. Close-looped with "
-    "obstacle clearance and visual re-centering."
-)
-PIXEL_PUSH_INPUT = (
-    "Pass body_point=[row, col] and goal_point=[row, col] (plus optional "
-    "body='...' object name for robust re-tracking across strokes). Place "
-    "goal_point on the clear flat tabletop target region itself (for 'front "
-    "of X', click the tabletop area directly in front of X, not on top of "
-    "the raised appliance X). If status is needs_continuation, trust the "
-    "returned body_pixel / latest agentview frame and re-call push directly."
-)
-SEMANTIC_PUSH_INPUT = "Pass body and goal descriptions (or pixel points to override)."
+_SKILL_SPEC = parse_skill_markdown(Path(__file__).with_name("SKILL.md"))
 
 _REAR_ANGLES_DEG = (0, -15, 15, -30, 30, -45, 45)
 _ESCAPE_ANGLES_DEG = (-60, 60, -90, 90)
-# Resolution-independent 1cm^2 cell thresholds across corridor samples and forward lane.
 _CORRIDOR_CELL_M = 0.01
 _CORRIDOR_BLOCKED_CELLS = 18
 _FWD_BLOCKED_CELLS = 4
-
-
-def _error_result(
-    phase: str, error: str, *, capture: bool = False, **extra: Any
-) -> ToolResult:
-    return ToolResult(
-        data={"phase": phase, "error": error, **extra},
-        capture_observation=capture,
-    )
-
-
-def _ground_point(
-    context: SkillContext,
-    image_bytes: bytes,
-    size: tuple[int, int],
-    query: str,
-    role: str,
-) -> list[int] | str:
-    assert context.grounder is not None
-    try:
-        grounded = context.grounder.ground(image_bytes, query)
-    except (RpcError, TimeoutError) as exc:
-        return f"{role} localization failed: {exc}"
-    context.check_cancelled()
-    if (
-        not grounded.found
-        or grounded.point_xy is None
-        or grounded.image_size != size
-        or not np.isfinite(grounded.point_xy).all()
-    ):
-        return f"Confirm {role}_point=[row, col] on this frame and retry"
-    col, row = map(round, grounded.point_xy)
-    return [row, col]
 
 
 def _patch_body(world: np.ndarray, body_point: list[int]) -> dict[str, Any] | str:
@@ -179,7 +135,6 @@ def _plan_stroke(
     above_z = max(
         table_z + PANDA_SPEC.carry_lift_m + 0.05, rim_z + PANDA_SPEC.carry_lift_m
     )
-    # Panda palm sits above push_z; pushed body hits any object >=25 mm above table.
     fwd_floor = table_z + 0.025
     z_floor = max(table_z + 0.048, push_z + PANDA_SPEC.palm_clearance_z_m + 0.002)
     z_ceil = table_z + 0.55
@@ -192,7 +147,6 @@ def _plan_stroke(
         & (~static_exclude[::stride, ::stride])
     )
     scene_pts = sub[valid]
-
     lookahead = float(min(dist, PANDA_SPEC.carry_hop_m))
 
     def evaluate(angles: tuple[int, ...], is_escape: bool):
@@ -245,6 +199,7 @@ def _plan_stroke(
                     z_floor=z_floor,
                     z_ceil=z_ceil,
                     cell_m=_CORRIDOR_CELL_M,
+                    gripper=PANDA_SPEC,
                 )
                 score = (
                     overlap >= _CORRIDOR_BLOCKED_CELLS,
@@ -403,11 +358,6 @@ def push(
 ) -> ToolResult:
     """Push a visible tabletop object to a target region in a closed loop.
 
-    Use in the first cell when a loose object needs sliding across a surface.
-    Automatically picks a clear wrist yaw, clears nearby obstacles, and re-aims
-    between strokes using fresh RGB-D observations. If status is
-    needs_continuation, inspect remaining_xy and re-call on the latest frame.
-
     Args:
         observation: Current calibrated agentview RGB-D frame reference.
         body_point: Visible [row, col] inside the object to push.
@@ -420,27 +370,42 @@ def push(
     env = primitives.env
     validated = validate_active_frame(state, env, observation, cameras=("agentview",))
     if isinstance(validated, str):
-        return _error_result("localize", validated)
-    record, world = validated
+        return error_result("localize", validated)
+    _, world = validated
 
     suffix = "_high" if observation.resolution == "high" else ""
     image_bytes = state.load_bytes(
         f"{observation.camera}{suffix}.png", step=observation.step
     )
-    img_size = (world.shape[1], world.shape[0])
     if context.grounder is not None:
         if body_point is None and body is not None:
-            res = _ground_point(context, image_bytes, img_size, body, "body")
+            res = resolve_pixel_or_ground(
+                context,
+                observation,
+                world.shape[:2],
+                query=body,
+                point=None,
+                role="body",
+                image_bytes=image_bytes,
+            )
             if isinstance(res, str):
-                return _error_result("localize", res)
+                return error_result("localize", res)
             body_point = res
         if goal_point is None and goal is not None:
-            res = _ground_point(context, image_bytes, img_size, goal, "goal")
+            res = resolve_pixel_or_ground(
+                context,
+                observation,
+                world.shape[:2],
+                query=goal,
+                point=None,
+                role="goal",
+                image_bytes=image_bytes,
+            )
             if isinstance(res, str):
-                return _error_result("localize", res)
+                return error_result("localize", res)
             goal_point = res
     if body_point is None or goal_point is None:
-        return _error_result(
+        return error_result(
             "localize",
             "Provide body_point and goal_point"
             if context.grounder is None
@@ -450,52 +415,47 @@ def push(
     gr, gc = goal_point
     h, w = world.shape[:2]
     if not (0 <= gr < h and 0 <= gc < w):
-        return _error_result("localize", "goal_point is outside the image")
+        return error_result("localize", "goal_point is outside the image")
     g_patch = world[max(0, gr - 2) : gr + 3, max(0, gc - 2) : gc + 3].reshape(-1, 3)
     g_valid = g_patch[
         np.isfinite(g_patch).all(axis=1) & (np.abs(g_patch).sum(axis=1) > 0)
     ]
     if not g_valid.size:
-        return _error_result("localize", "goal_point has no valid depth")
+        return error_result("localize", "goal_point has no valid depth")
     goal_xyz = np.median(g_valid.astype(np.float64), axis=0)
 
-    body_info: dict[str, Any] | str
-    if context.sam3_client is not None:
-        body_info = segment_body(
-            context.sam3_client,
-            state,
-            observation,
-            world,
-            point=body_point,
-            image_bytes=image_bytes,
-            check_cancelled=context.check_cancelled,
-        )
-    else:
-        body_info = _patch_body(world, body_point)
-    if isinstance(body_info, str):
-        return _error_result("localize", body_info)
-    if float(body_info["rim_z"]) - float(body_info["table_z"]) < 0.004:
-        table_ref = float(body_info["table_z"])
-        retried: dict[str, Any] | str | None = None
-        if context.sam3_client is not None and body is not None:
-            retried = segment_body(
+    def _seg_or_patch(
+        pt: list[int] | None, *, prompt: str | None = None
+    ) -> dict[str, Any] | str:
+        if context.sam3_client is not None:
+            return segment_body(
                 context.sam3_client,
                 state,
                 observation,
                 world,
-                prompt=body,
+                point=pt,
+                prompt=prompt,
                 image_bytes=image_bytes,
                 check_cancelled=context.check_cancelled,
             )
+        assert pt is not None
+        return _patch_body(world, pt)
+
+    body_info = _seg_or_patch(body_point)
+    if isinstance(body_info, str):
+        return error_result("localize", body_info)
+    if float(body_info["rim_z"]) - float(body_info["table_z"]) < 0.004:
+        table_ref = float(body_info["table_z"])
+        retried: dict[str, Any] | str | None = None
+        if context.sam3_client is not None and body is not None:
+            retried = _seg_or_patch(None, prompt=body)
         if not (
             isinstance(retried, dict)
             and float(retried["rim_z"]) - float(retried["table_z"]) >= 0.004
         ):
             rad = max(6, int(0.025 * min(h, w)))
-            r0 = max(0, body_point[0] - rad)
-            r1 = min(h, body_point[0] + rad + 1)
-            c0 = max(0, body_point[1] - rad)
-            c1 = min(w, body_point[1] + rad + 1)
+            r0, r1 = max(0, body_point[0] - rad), min(h, body_point[0] + rad + 1)
+            c0, c1 = max(0, body_point[1] - rad), min(w, body_point[1] + rad + 1)
             sub = world[r0:r1, c0:c1]
             elev = (
                 np.isfinite(sub).all(axis=2)
@@ -507,26 +467,14 @@ def push(
                 dr = r0 + rr - body_point[0]
                 dc = c0 + cc - body_point[1]
                 k = int(np.argmin(dr * dr + dc * dc))
-                snap_pt = [int(r0 + rr[k]), int(c0 + cc[k])]
-                if context.sam3_client is not None:
-                    retried = segment_body(
-                        context.sam3_client,
-                        state,
-                        observation,
-                        world,
-                        point=snap_pt,
-                        image_bytes=image_bytes,
-                        check_cancelled=context.check_cancelled,
-                    )
-                else:
-                    retried = _patch_body(world, snap_pt)
+                retried = _seg_or_patch([int(r0 + rr[k]), int(c0 + cc[k])])
         if (
             isinstance(retried, dict)
             and float(retried["rim_z"]) - float(retried["table_z"]) >= 0.004
         ):
             body_info = retried
         else:
-            return _error_result(
+            return error_result(
                 "localize",
                 "Selected body_point is on the flat support surface; confirm [row, col] (row=y, col=x) on the object and retry",
             )
@@ -583,7 +531,6 @@ def push(
         prev_body_xy = body_xyz[:2].copy()
         prev_was_escape = is_escape
         phase = "approach"
-        # Translate in <=0.20 m hops at high carry height before descending or turning wrist.
         carry_z = max(float(cur_eef[2]), float(above[2]))
         if carry_hops(primitives, cur_eef, above[:2], carry_z, 1.0, None):
             break
@@ -660,10 +607,12 @@ def push(
             cur_eef[2] + 0.14,
             initial_table_z + PANDA_SPEC.wrist_clearance_height_m + 0.03,
         )
-        rx = float(cur_eef[0] - 0.10 * dir_xy[0])
-        ry = float(cur_eef[1] - 0.10 * dir_xy[1])
         primitives.move_to(
-            xyz=[rx, ry, retreat_z],
+            xyz=[
+                float(cur_eef[0] - 0.10 * dir_xy[0]),
+                float(cur_eef[1] - 0.10 * dir_xy[1]),
+                retreat_z,
+            ],
             gripper=1.0,
             tol=0.022,
             step_clip=0.030,
@@ -732,11 +681,8 @@ def push(
 
 def bind_push(context: SkillContext) -> SkillBinding:
     """Bind the closed-loop push skill to the session's robot tools."""
-    guide = PIXEL_PUSH_INPUT if context.grounder is None else SEMANTIC_PUSH_INPUT
-    return SkillBinding(
-        replace(
-            push.with_handler(partial(push, context=context)),
-            description=f"{guide}\n{push.description}",
-        ),
-        f"{PUSH_CAPABILITY} {guide}",
+    return bind_skill_tool(
+        _SKILL_SPEC,
+        push.with_handler(partial(push, context=context)),
+        context,
     )

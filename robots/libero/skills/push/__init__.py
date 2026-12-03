@@ -12,4 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Bounded horizontal pushing for LIBERO."""
+"""Closed-loop push skill package."""
+
+from robots.libero.skills.push.skill import bind_push, push
+
+__all__ = ["bind_push", "push"]

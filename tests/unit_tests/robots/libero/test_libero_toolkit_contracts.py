@@ -36,10 +36,10 @@ from robots.libero import robot_spec, toolkit
 from robots.libero.observations import LiberoGeometryObservations
 from robots.libero.prompts import evaluate
 from robots.libero.skills import registry
-from robots.libero.skills.linear_pull.tools import LinearPullSkill
-from robots.libero.skills.push.tools import bind_push
+from robots.libero.skills.linear_pull.skill import LinearPullSkill
+from robots.libero.skills.push.skill import bind_push
 from robots.libero.skills.registry import SkillBinding, SkillContext
-from robots.libero.skills.transfer.tools import TransferSkill
+from robots.libero.skills.transfer.skill import TransferSkill
 from rpent.cli.policy import configure_policy, planner_policy
 from rpent.dashboard.events import NullDashboardEventSink
 from rpent.memory import MemoryManager
@@ -1041,7 +1041,7 @@ def test_push_executes_closed_loop_strokes_and_rejects_stale_frames(tmp_path, se
 
 
 def test_push_picks_tangential_escape_when_rear_corridor_is_blocked(tmp_path):
-    from robots.libero.skills.push.tools import _plan_stroke
+    from robots.libero.skills.push.skill import _plan_stroke
 
     rows, cols = np.mgrid[-80:81, -80:81] * 0.003
     world = np.stack((cols, rows, np.full_like(rows, 0.80)), axis=-1)
@@ -1068,7 +1068,7 @@ def test_push_picks_tangential_escape_when_rear_corridor_is_blocked(tmp_path):
 
 
 def test_push_prefers_clear_forward_rear_over_blocked_escape():
-    from robots.libero.skills.push.tools import _plan_stroke
+    from robots.libero.skills.push.skill import _plan_stroke
 
     rows, cols = np.mgrid[-80:81, -80:81] * 0.003
     world = np.stack((cols, rows, np.full_like(rows, 0.80)), axis=-1)
@@ -1097,7 +1097,7 @@ def test_push_prefers_clear_forward_rear_over_blocked_escape():
 
 
 def test_push_refresh_rejects_elevated_arm_mask(tmp_path):
-    from robots.libero.skills.push.tools import _refresh_body
+    from robots.libero.skills.push.skill import _refresh_body
     from robots.libero.skills.registry import SkillContext
 
     state = EnvState(tmp_path)
@@ -1540,9 +1540,13 @@ def test_transfer_horizontal_entry_when_overhead_ceiling_present(tmp_path):
     robot._primitives = toolkit.libero_tools.LiberoPrimitives(
         env=env, model=None, sam3_client=sam3, check_cancelled=robot.raise_if_cancelled
     )
-    robot._primitives.pick_place = lambda **_kw: pytest.fail(
-        "Expected horizontal entry rather than vertical pick_place"
-    )
+    real_pick_place = robot._primitives.pick_place
+
+    def checked_pick_place(**kw):
+        assert kw.get("horizontal_entry") is not None
+        return real_pick_place(**kw)
+
+    robot._primitives.pick_place = checked_pick_place
     robot._primitives.move_to = move_to
     robot._primitives.set_gripper = set_gripper
     robot._primitives.release = lambda **_kw: set_gripper(gripper=-1.0)
@@ -1665,7 +1669,7 @@ def test_parallel_segments_preserve_artifacts_without_capturing_state(
 
 
 def test_push_forward_obstacles_scales_with_body_width():
-    from robots.libero.skills.push.tools import _forward_obstacles
+    from robots.libero.skills.push.skill import _forward_obstacles
 
     scene = np.array([[0.12, 0.05, 0.90]], dtype=float)
     narrow = _forward_obstacles(
@@ -1772,7 +1776,7 @@ def test_measure_transfer_pose_emits_tilt_away_only_when_rim_has_overlap():
 
 
 def test_prefer_text_over_occluded_point_disambiguates_foreground_occluder():
-    from robots.libero.skills.transfer.tools import _prefer_text_over_occluded_point
+    from robots.libero.skills.transfer.skill import _prefer_text_over_occluded_point
 
     text_ok = ToolResult(
         data={
@@ -1832,7 +1836,7 @@ def test_prefer_text_over_occluded_point_disambiguates_foreground_occluder():
 
 
 def test_pick_place_slides_out_from_under_overhang_before_lifting():
-    from robots.libero.skills.common import PANDA_SPEC
+    from robots.libero.primitives import PANDA_SPEC
 
     eef = np.array([-0.15, 0.0, 1.24], dtype=float)
     quat = np.array([1.0, 0.0, 0.0, 0.0], dtype=float)
@@ -1932,7 +1936,9 @@ def test_measure_transfer_pose_grasps_elongated_handle_perpendicularly():
 
 
 def test_hinged_door_fit_snaps_tabletop_edge_click_and_rejects_empty_table():
-    from robots.libero.skills.hinged_door.tools import _fit_door_plane
+    from components.tools.rgbd.geometry.manipulation import (
+        fit_hinged_door_plane as _fit_door_plane,
+    )
 
     rows, cols = np.indices((256, 256))
     world = np.stack(
@@ -1954,7 +1960,7 @@ def test_hinged_door_fit_snaps_tabletop_edge_click_and_rejects_empty_table():
 
 
 def test_push_plan_stroke_force_escape_selects_detour():
-    from robots.libero.skills.push.tools import _plan_stroke
+    from robots.libero.skills.push.skill import _plan_stroke
 
     world = np.zeros((32, 32, 3), dtype=float)
     exclude = np.zeros((32, 32), dtype=bool)
@@ -1974,7 +1980,9 @@ def test_push_plan_stroke_force_escape_selects_detour():
 
 
 def test_hinged_door_protrusion_fallback_ignores_tabletop():
-    from robots.libero.skills.hinged_door.tools import _fit_door_plane
+    from components.tools.rgbd.geometry.manipulation import (
+        fit_hinged_door_plane as _fit_door_plane,
+    )
 
     rows, cols = np.indices((256, 256))
     world = np.stack(
@@ -2019,7 +2027,7 @@ def test_measure_top_grasp_emits_minor_axis_yaw_for_elongated_objects():
 
 
 def test_fit_vertical_plane_rejects_off_plane_surface():
-    from robots.libero.skills.common import fit_vertical_plane
+    from components.tools.rgbd.geometry.manipulation import fit_vertical_plane
 
     h, w = 256, 256
     world = np.zeros((h, w, 3), dtype=np.float32)
@@ -2044,7 +2052,9 @@ def test_fit_vertical_plane_rejects_off_plane_surface():
 
 
 def test_measure_door_geometry_close_prefers_hinge_body_junction():
-    from robots.libero.skills.hinged_door.tools import _measure_door_geometry
+    from components.tools.rgbd.geometry.manipulation import (
+        measure_hinged_door_geometry as _measure_door_geometry,
+    )
 
     # Door stretches along +Y (t in [-0.15, +0.20]) at x=0, facing +X (cam_normal=[1,0,0])
     # Click is near door middle handle_xyz=[0, 0, 1.0], door_xyz is toward free tip y=-0.10.
@@ -2082,7 +2092,9 @@ def test_measure_door_geometry_close_prefers_hinge_body_junction():
 
 
 def test_fit_front_rejects_deep_cavity_wall_protrusion():
-    from robots.libero.skills.linear_pull.tools import _fit_front
+    from components.tools.rgbd.geometry.manipulation import (
+        fit_vertical_front as _fit_front,
+    )
 
     xs = np.linspace(-0.04, 0.04, 8)
     zs = np.linspace(0.92, 0.98, 8)
@@ -2103,10 +2115,8 @@ def test_fit_front_rejects_deep_cavity_wall_protrusion():
 
 def test_close_panel_preserves_handle_axis_past_camera_center():
 
-    from robots.libero.skills.linear_pull.tools import (
-        LinearPullSkill,
-        PullGeometry,
-    )
+    from components.tools.rgbd.geometry.manipulation import PullGeometry
+    from robots.libero.skills.linear_pull.skill import LinearPullSkill
 
     captured = {}
 
@@ -2151,7 +2161,7 @@ def test_close_panel_preserves_handle_axis_past_camera_center():
                 ]
             }
 
-    import robots.libero.skills.linear_pull.tools as lp
+    import robots.libero.skills.linear_pull.skill as lp
 
     skill = LinearPullSkill(
         state=_DummyState(),
@@ -2180,7 +2190,9 @@ def test_close_panel_preserves_handle_axis_past_camera_center():
 
 
 def test_measure_door_geometry_close_ignores_tabletop_mug_in_radius():
-    from robots.libero.skills.hinged_door.tools import _measure_door_geometry
+    from components.tools.rgbd.geometry.manipulation import (
+        measure_hinged_door_geometry as _measure_door_geometry,
+    )
 
     # Door along +Y (y in [0.0, 0.30]) at x=0, z in [0.92, 1.10], clicked at outer tip y=0.01.
     yy, zz = np.meshgrid(np.linspace(0.0, 0.30, 31), np.linspace(0.92, 1.10, 19))

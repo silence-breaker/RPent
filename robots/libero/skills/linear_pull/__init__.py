@@ -12,4 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Pull mechanisms with a visible handle and a linear travel axis."""
+"""Linear pull and panel closing skill package."""
+
+from robots.libero.skills.linear_pull.skill import (
+    LinearPullSkill,
+    bind_close_panel,
+    bind_pull,
+)
+
+__all__ = ["LinearPullSkill", "bind_close_panel", "bind_pull"]

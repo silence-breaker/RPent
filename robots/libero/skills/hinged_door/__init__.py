@@ -12,8 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""LIBERO hinged door skill."""
+"""Hinged door skill package."""
 
-from robots.libero.skills.hinged_door.tools import bind_hinged_door, hinged_door
+from robots.libero.skills.hinged_door.skill import bind_hinged_door, hinged_door
 
 __all__ = ["bind_hinged_door", "hinged_door"]

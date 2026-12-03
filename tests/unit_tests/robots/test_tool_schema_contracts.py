@@ -23,7 +23,7 @@ from robots.dual_franka.toolkit import DualFrankaToolkit
 from robots.franka import perception as franka_perception
 from robots.franka import tools as franka_tools
 from robots.libero import tools as libero_tools
-from robots.libero.skills.transfer.tools import TransferSkill
+from robots.libero.skills.transfer.skill import TransferSkill
 from robots.libero.toolkit import LiberoToolkit
 from robots.robocasa import tools as robocasa_tools
 from robots.robocasa.primitives import RoboCasaPrimitives
