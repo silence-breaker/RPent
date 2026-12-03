@@ -20,7 +20,7 @@ SKILL_SELECTION = (
     "Match the task instruction to an available skill first and call it in the "
     "first cell directly using the overview observation and pixel coordinates — when the "
     "overview already shows the target/handle/destination, do NOT call "
-    "view_env_state(step=0), request_image(..., 'wrist_high.png'), back_project, "
+    "view_env_state(step=0), view_camera_meta, request_image(..., 'wrist_high.png'), back_project, "
     "probe_depth, or segment beforehand, and NEVER write manual probe_depth + move_to "
     "scripts when a skill matches:\n"
     "- pick and place (including tall bottles, bowls, plates, baskets, stoves, "

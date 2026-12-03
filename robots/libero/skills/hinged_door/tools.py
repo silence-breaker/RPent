@@ -182,6 +182,8 @@ def _fit_door_plane(
             stride = max(1, min(h, w) // 512)
             sub = world[::stride, ::stride, :3].reshape(-1, 3).astype(np.float64)
             valid = sub[np.isfinite(sub).all(axis=1) & (np.abs(sub).sum(axis=1) > 0)]
+            if table_z is not None:
+                valid = valid[valid[:, 2] >= table_z + 0.035]
             near = valid[
                 (np.linalg.norm(valid[:, :2] - handle_xyz[:2], axis=1) < 0.14)
                 & (np.abs(valid[:, 2] - handle_xyz[2]) < 0.12)
@@ -206,6 +208,8 @@ def _fit_door_plane(
     if norm < 1e-4:
         return None
     axis /= norm
+    if table_z is not None and float(handle_xyz[2]) < table_z + 0.035:
+        return None
     if float((cam_pos[:2] - handle_xyz[:2]) @ axis[:2]) < 0:
         axis = -axis
     return handle_xyz, axis, door_xyz

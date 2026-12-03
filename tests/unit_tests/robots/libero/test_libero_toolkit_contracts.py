@@ -1950,3 +1950,27 @@ def test_push_plan_stroke_force_escape_selects_detour():
         world, exclude, body, goal_xyz, [1.0, 0.0, 0.0, 0.0], force_escape=True
     )
     assert is_escape is True
+
+
+def test_hinged_door_protrusion_fallback_ignores_tabletop():
+    from robots.libero.skills.hinged_door.tools import _fit_door_plane
+
+    rows, cols = np.indices((256, 256))
+    world = np.stack(
+        (cols * 0.004, rows * 0.004, np.full_like(rows, 0.90, dtype=float)), axis=-1
+    )
+    # Place protruding tabletop cells right in front of the door at z=0.90.
+    world[105:130, 110:155, 1] = 0.22
+    # Vertical door front at y=0.25 with raised handle protrusion at y=0.21, z=1.04.
+    door = (rows >= 70) & (rows <= 115) & (cols >= 120) & (cols <= 170)
+    world[door, 1] = 0.25
+    world[door, 2] = 0.96 + (115 - rows[door]) * 0.003
+    handle = (rows >= 85) & (rows <= 105) & (cols >= 122) & (cols <= 130)
+    world[handle, 1] = 0.21
+    world[handle, 2] = 1.04
+    cam_pos = np.array([0.5, 0.0, 1.3], dtype=float)
+
+    fitted = _fit_door_plane(world, [95, 145], None, cam_pos, require_protrusion=True)
+    assert fitted is not None
+    handle_xyz, _, _ = fitted
+    assert handle_xyz[2] > 1.0
