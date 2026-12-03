@@ -264,3 +264,18 @@ def test_hovering_arm_mask_excludes_wrist_column_but_keeps_tabletop_obstacles():
     assert bool(mask[wrist].all())
     assert not bool(mask[cabinet].any())
     assert not bool(mask[(~wrist) & (~cabinet)].any())
+
+
+def test_no_utf8_mojibake_in_libero_or_geometry_files():
+    bad_markers = ("\ufffd", "\u9225")
+    offenders = []
+    for root_str in ("robots/libero", "components/tools/rgbd/geometry"):
+        root = Path(root_str)
+        for path in sorted(root.rglob("*")):
+            if not path.is_file() or path.suffix not in (".py", ".md"):
+                continue
+            text = path.read_text(encoding="utf-8")
+            for lineno, line in enumerate(text.splitlines(), 1):
+                if any(marker in line for marker in bad_markers):
+                    offenders.append(f"{path}:{lineno}: {line.strip()}")
+    assert offenders == []

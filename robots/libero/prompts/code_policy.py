@@ -19,19 +19,21 @@ from rpent.prompt.utils import PromptNode
 
 SKILL_SELECTION = (
     "Match the task instruction to an available skill first and call it in the "
-    "first cell directly using the overview observation and pixel coordinates 鈥?when the "
-    "overview already shows the target/handle/destination, do NOT call "
-    "view_env_state(step=0), view_camera_meta, request_image(..., 'wrist_high.png'), back_project, "
-    "probe_depth, or segment beforehand, and NEVER write manual probe_depth + move_to "
-    "scripts when a skill matches:\n"
+    "first cell directly using the overview observation and pixel coordinates -- every "
+    "skill already measures 3D surface heights, normals, and grasp geometry internally "
+    "from the RGB-D frame, so when the overview already shows the target/handle/destination, "
+    "NEVER call view_env_state(step=0), view_camera_meta, request_image(..., 'wrist_high.png'), "
+    "back_project, probe_depth, or segment before calling a skill or between chained skills, "
+    "and NEVER write manual probe_depth + move_to scripts when a skill matches:\n"
     f"{skill_selection_summary()}\n"
     "For multi-step tasks (e.g. open/close then place, turn knob then place), "
     "chain skills directly: run skill 1, inspect the returned latest step (requesting "
     "agentview_high.png at most once if you need updated pixel coordinates), and if "
-    "there is no error immediately call skill 2 (e.g. robo.transfer on the new step "
-    "observation) with no back_project, probe_depth, or wrist_high.png sweeps. "
+    "there is no error immediately pass visual [row, col] points to skill 2 (e.g. "
+    "robo.transfer on the new step observation) with zero back_project, probe_depth, "
+    "segment, or wrist_high.png sweeps. "
     "A needs_continuation status with no error means the subgoal succeeded and the "
-    "episode continues — fall back to raw primitives ONLY if a skill returns an error twice. "
+    "episode continues -- fall back to raw primitives ONLY if a skill returns an error twice. "
     "Keep reasoning brief and act in cell 1: read pixel [row, col] directly from agentview "
     "(row increases downward / lower z; col increases rightward) and call the matching skill "
     "immediately without probe_depth calibration grids."
@@ -48,7 +50,7 @@ is +y and appears on the right of agentview. Use agentview to select the
 target and destination by appearance and relation; only inspect the wrist
 camera when falling back to raw primitives after a skill fails. `object_names` supplies no pose.
 
-Use the current image to select visible surfaces. If segmentation helps,
+When falling back to raw primitives (no matching skill), use the current image to select visible surfaces. If segmentation helps,
 pass a short name and a visible `fallback_point` to `segment`. After a
 failed text search on a frame, use `segment(point=...)` on a clear candidate
 or measure it directly. When a crucial surface is hidden, use another view.

@@ -14,17 +14,17 @@ tool_guides:
     pixel_input: Pass handle_point=[row, col] on the requested handle.
     semantic_input: Pass handle as a description of the requested handle and panel.
     body: >-
-      Count visible drawer bars from top to bottom and pass handle_point=[row, col]
-      at the midpoint of the requested bar handle directly in cell 1 (never run
-      probe_depth, back_project, or view_env_state first). If a single-step open task
-      returns terminated=False because an unintended drawer opened, NEVER run
-      probe_depth or back_project sweeps — inspect agentview_high.png once if needed,
-      close the opened drawer with robo.close_panel on its flat front face / bar handle,
-      and immediately call robo.pull on the next bar handle.
+      For stacked drawers (top/middle/bottom), count visible drawer bars from top
+      to bottom and pick the midpoint of the requested bar handle directly in cell 1
+      (never run probe_depth, back_project, segment, or view_env_state first). If a
+      single-step open task returns terminated=False because an unintended drawer opened,
+      NEVER run probe_depth or back_project sweeps -- inspect agentview_high.png once if
+      needed, close the opened drawer with robo.close_panel on its flat front face or
+      bar handle, and immediately call robo.pull on the next bar handle.
       Use the default travel unless the task calls for a partial pull.
 
       If log.result reports phase == "release" with no error and substantial
-      observed_travel_m on a multi-step task, the drawer is already open — proceed
+      observed_travel_m on a multi-step task, the drawer is already open -- proceed
       directly to the next skill (e.g. robo.transfer) using the latest agentview frame
       without running back_project, probe_depth, or wrist sweeps.
     semantic_body: >-
@@ -39,13 +39,15 @@ tool_guides:
       flat front face (never a cabinet side wall), omitting face_point on the first call.
     semantic_input: Pass panel as a description of the sliding panel or drawer.
     body: >-
-      Pass panel_point=[row, col] directly on the open drawer's bar handle
-      midpoint (or its flat handle-bearing front face — never a corner or side wall),
-      omitting face_point on the first call. If close_panel fails to approach/align,
-      never run probe_depth or back_project sweeps — re-click the flat front face
-      or bar handle midpoint directly and re-call close_panel. After closure on a
-      multi-step task, inspect agentview_high.png at most once if needed and call
-      the next skill (e.g. robo.transfer or robo.pull) directly without back_project/probe_depth loops.
+      If a drawer/panel is visibly open in agentview, call robo.close_panel immediately
+      in cell 1 on its visible bar handle midpoint or flat handle-bearing front face
+      (never a corner or side wall, omitting face_point on the first call) -- never run
+      probe_depth, back_project, or segment beforehand to verify drawer height or ordering.
+      If close_panel fails to approach/align, never run probe_depth or back_project sweeps --
+      re-click the flat front face or bar handle midpoint directly and re-call close_panel.
+      After closure on a multi-step task, inspect agentview_high.png at most once if needed
+      and call the next skill (e.g. robo.transfer or robo.pull) directly without
+      back_project/probe_depth/segment loops.
     semantic_body: >-
       Describe the panel, for example 'front of the top drawer'.
       Pass panel_point=[row, col] alone to retry.

@@ -9,7 +9,8 @@ pixel_input: >-
   goal_point on the clear flat tabletop target region itself (for 'front
   of X', click the tabletop area directly in front of X, not on top of
   the raised appliance X). If status is needs_continuation, do NOT run
-  probe_depth/back_project grids or manual move_to/move_pose retries 鈥?  immediately re-call robo.push on the latest agentview frame with the
+  probe_depth/back_project grids or manual move_to/move_pose retries --
+  immediately re-call robo.push on the latest agentview frame with the
   returned body_pixel.
 semantic_input: Pass body and goal descriptions (or pixel points to override).
 ---
