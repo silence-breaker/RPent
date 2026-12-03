@@ -787,9 +787,13 @@ class LinearPullSkill:
                 )
             if fit is not None:
                 surf, ax = fit
-                geometry = PullGeometry(
-                    surf, ref_xyz if ref_xyz is not None else surf, ax, 0.0
+                use_ref = (
+                    ref_xyz is not None
+                    and float(ref_xyz[2])
+                    >= float(surf[2]) - PANDA_SPEC.pos_tol_coarse_m
+                    and abs(float((ref_xyz[:2] - surf[:2]) @ ax[:2])) <= 0.04
                 )
+                geometry = PullGeometry(surf, ref_xyz if use_ref else surf, ax, 0.0)
         if geometry is None:
             return error_result(
                 "localize",
@@ -935,7 +939,7 @@ class LinearPullSkill:
                         else {
                             "error": (
                                 "Could not align in front of panel; never run probe_depth "
-                                "or back_project sweeps — re-click directly on the flat front face "
+                                "or back_project sweeps -- re-click directly on the flat front face "
                                 "adjacent to the handle or the center of the protruding bar handle and re-call close_panel."
                             )
                         }

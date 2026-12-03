@@ -279,3 +279,85 @@ def test_no_utf8_mojibake_in_libero_or_geometry_files():
                 if any(marker in line for marker in bad_markers):
                     offenders.append(f"{path}:{lineno}: {line.strip()}")
     assert offenders == []
+
+
+def test_close_panel_fallback_keeps_anchor_on_fitted_front_plane_above_tabletop(
+    tmp_path,
+):
+    from components.tools.rgbd.observation import RGBDFrameRef
+    from robots.libero.skills.linear_pull.skill import LinearPullSkill
+    from rpent.session import EnvState
+    from rpent.tools import ToolResult
+
+    rows, cols = np.mgrid[:128, :128]
+    xs = (cols - 64) * 0.004
+    ys = np.where(rows < 72, 0.06, 0.06 - (rows - 72) * 0.004)
+    zs = np.where(rows < 72, 0.95 + (72 - rows) * 0.004, 0.90)
+    world = np.stack((xs, ys, zs), axis=-1)
+
+    state = EnvState(tmp_path)
+    with state.record_step(
+        state={
+            "robot0_eef_pos": [0.0, -0.08, 1.15],
+            "robot0_eef_quat": [1.0, 0.0, 0.0, 0.0],
+        },
+        extras={"episode_id": "ep-close-fallback"},
+    ):
+        state.save("agentview.png", np.zeros((128, 128, 3), dtype=np.uint8))
+        state.save("agentview_world.npz", world)
+        state.save(
+            "agentview_metadata.json",
+            {
+                "extrinsic_cam2world": [
+                    [1, 0, 0, 0.0],
+                    [0, 1, 0, -0.45],
+                    [0, 0, 1, 1.35],
+                    [0, 0, 0, 1],
+                ]
+            },
+        )
+
+    captured: list[tuple[str, list[float]]] = []
+
+    class _DummyEnv:
+        terminated = False
+        truncated = False
+
+        def raw_obs(self):
+            return {
+                "robot0_eef_pos": np.array([0.0, -0.08, 1.15]),
+                "robot0_eef_quat": np.array([1.0, 0.0, 0.0, 0.0]),
+            }
+
+    class _DummyPrimitives:
+        env = _DummyEnv()
+
+        def set_gripper(self, **_kw):
+            return None
+
+        def move_pose(self, *, xyz, **_kw):
+            captured.append(("move_pose", [float(v) for v in xyz]))
+            return ToolResult(data={"final_dist_m": 0.004, "final_eef_pos": list(xyz)})
+
+        def move_to(self, *, xyz, **_kw):
+            captured.append(("move_to", [float(v) for v in xyz]))
+            return ToolResult(data={"final_dist_m": 0.004, "final_eef_pos": list(xyz)})
+
+        def camera_world_map(self, *_a):
+            return world, {}
+
+    skill = LinearPullSkill(
+        state=state,
+        primitives=_DummyPrimitives(),
+        grounder=None,
+    )
+    obs = RGBDFrameRef(
+        episode="ep-close-fallback", step=0, camera="agentview", resolution="low"
+    )
+    # Click on flat tabletop (row 80, z=0.90) adjacent to the vertical front plane (rows < 72).
+    res = skill.close_panel(obs, panel_point=[80, 64])
+    assert not res.data.get("error"), res.data
+    assert captured
+    # First move_to is align (pre_contact); its target Z must sit on the fitted front plane, not 0.90.
+    align_xyz = next(pos for kind, pos in captured if kind == "move_to")
+    assert align_xyz[2] >= 0.94
