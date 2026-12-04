@@ -260,3 +260,120 @@ def test_build_tabletop_som_grid_and_regions():
         pr, pc = r["point"]
         assert 0 <= pr < h and 0 <= pc < w
         assert world[pr, pc, 2] >= 0.49
+
+
+def test_transfer_local_flat_support_fallback_on_open_tabletop(tmp_path):
+    state = EnvState(tmp_path)
+    h, w = 128, 128
+    rows, cols = np.mgrid[:h, :w]
+    world = np.stack(
+        (cols * 0.005 - 0.30, rows * 0.005 - 0.30, np.full((h, w), 0.425)),
+        axis=-1,
+    ).astype(np.float32)
+
+    with state.record_step(
+        state={"robot0_eef_pos": [0.0, 0.0, 0.68], "object_names": ["chocolate_pudding_1", "plate_1"]},
+        extras={"episode_id": "ep3"},
+    ):
+        state.save("agentview_world_high.npz", world, step=0)
+
+    captured = []
+
+    class FakePrimitives:
+        def segment(self, *, measure=None, point=None, prompt=None, **kwargs):
+            if measure == "adaptive_grasp":
+                return ToolResult(
+                    data={
+                        "measurement": {
+                            "xyz": [-0.10, -0.05, 0.455],
+                            "center_xy": [-0.10, -0.05],
+                            "support_z": 0.425,
+                            "span_xy_m": [0.05, 0.05],
+                        }
+                    }
+                )
+            return ToolResult(
+                data={
+                    "error": None,
+                    "measurement": {
+                        "error": "Expected a visible rim or support with measurable width"
+                    },
+                }
+            )
+
+        def pick_place(self, **kwargs):
+            captured.append(kwargs)
+            return ToolResult(
+                data={"phase": "release", "terminated": True, "truncated": False}
+            )
+
+    skill = TransferSkill(
+        state=state,
+        primitives=FakePrimitives(),
+        sam3_client=object(),
+        grounder=None,
+        check_cancelled=lambda: None,
+    )
+    obs = RGBDFrameRef(episode="ep3", step=0, camera="agentview", resolution="high")
+    # Click open tabletop pixel (80, 90) -> world_xy = (90*0.005 - 0.30, 80*0.005 - 0.30) = (0.15, 0.10)
+    res = skill._transfer_from_pixels(
+        obs, [50, 40], "tabletop to the right of the plate", None, "on", [80, 90]
+    )
+    assert not res.is_error
+    assert len(captured) == 1
+    place_xyz = captured[0]["place_xyz"]
+    assert place_xyz[0] == pytest.approx(0.15, abs=0.005)
+    assert place_xyz[1] == pytest.approx(0.10, abs=0.005)
+    # 0.425 + (0.455 - 0.425) + 0.012 = 0.467
+    assert place_xyz[2] == pytest.approx(0.467, abs=0.005)
+
+
+def test_transfer_local_flat_support_rejects_steep_wall(tmp_path):
+    state = EnvState(tmp_path)
+    h, w = 128, 128
+    rows, cols = np.mgrid[:h, :w]
+    z = np.where(cols >= 90, 0.70, 0.425)
+    world = np.stack((cols * 0.005 - 0.30, rows * 0.005 - 0.30, z), axis=-1).astype(
+        np.float32
+    )
+
+    with state.record_step(
+        state={"robot0_eef_pos": [0.0, 0.0, 0.68], "object_names": ["chocolate_pudding_1"]},
+        extras={"episode_id": "ep4"},
+    ):
+        state.save("agentview_world_high.npz", world, step=0)
+
+    class FakePrimitives:
+        def segment(self, *, measure=None, **kwargs):
+            if measure == "adaptive_grasp":
+                return ToolResult(
+                    data={
+                        "measurement": {
+                            "xyz": [-0.10, -0.05, 0.455],
+                            "center_xy": [-0.10, -0.05],
+                            "support_z": 0.425,
+                            "span_xy_m": [0.05, 0.05],
+                        }
+                    }
+                )
+            return ToolResult(
+                data={
+                    "error": None,
+                    "measurement": {
+                        "error": "Expected a visible rim or support with measurable width"
+                    },
+                }
+            )
+
+    skill = TransferSkill(
+        state=state,
+        primitives=FakePrimitives(),
+        sam3_client=object(),
+        grounder=None,
+        check_cancelled=lambda: None,
+    )
+    obs = RGBDFrameRef(episode="ep4", step=0, camera="agentview", resolution="high")
+    err_res = skill._transfer_from_pixels(
+        obs, [50, 40], "wall edge", None, "on", [80, 90]
+    )
+    assert "support_surface measurement unavailable" in err_res.data["error"]

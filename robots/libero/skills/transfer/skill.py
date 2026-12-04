@@ -110,6 +110,59 @@ class TransferSkill:
         self._grounder = grounder
         self._check_cancelled = check_cancelled
 
+    def _measure_local_flat_support(
+        self, observation: RGBDFrameRef, point: list[int]
+    ) -> dict[str, Any]:
+        """Measure a local flat tabletop/support patch directly around ``point``."""
+        suffix = "_high" if observation.resolution == "high" else ""
+        world_name = f"{observation.camera}_world{suffix}.npz"
+        try:
+            world_map = self.state.load(world_name, step=observation.step)
+        except Exception as exc:
+            return {"error": f"World map not available: {exc}"}
+        if (
+            not isinstance(world_map, np.ndarray)
+            or world_map.ndim != 3
+            or world_map.shape[2] < 3
+        ):
+            return {"error": "Invalid world map shape for local support measurement"}
+        height, width = world_map.shape[:2]
+        row, col = int(point[0]), int(point[1])
+        if not (0 <= row < height and 0 <= col < width):
+            return {"error": "Destination pixel is outside the observation"}
+
+        def _valid_patch(r0: int, r1: int, c0: int, c1: int) -> np.ndarray:
+            patch = world_map[max(0, r0) : min(height, r1), max(0, c0) : min(width, c1)]
+            pts = patch.reshape(-1, world_map.shape[2])[:, :3]
+            mask = np.isfinite(pts).all(axis=1) & (np.abs(pts).sum(axis=1) > 0)
+            return pts[mask].astype(np.float64)
+
+        inner = _valid_patch(row - 5, row + 6, col - 5, col + 6)
+        if len(inner) < 10:
+            return {"error": "Too few valid depth pixels near destination_point"}
+        xy = np.median(inner[:, :2], axis=0)
+        z_center = float(np.median(inner[:, 2]))
+
+        r_px = max(8, int(round(0.025 * min(height, width))))
+        outer = _valid_patch(row - r_px, row + r_px + 1, col - r_px, col + r_px + 1)
+        near = outer[np.hypot(outer[:, 0] - xy[0], outer[:, 1] - xy[1]) <= 0.04]
+        if len(near) < 20:
+            return {"error": "Local destination support patch is too sparse"}
+
+        z_spread = float(np.ptp(np.percentile(near[:, 2], [20, 80])))
+        if z_spread > 0.015 or float(np.percentile(near[:, 2], 95)) - z_center > 0.025:
+            return {"error": "Local destination patch is not a clear flat support"}
+
+        spans = np.percentile(near[:, :2], 95, axis=0) - np.percentile(near[:, :2], 5, axis=0)
+        if np.any(spans < 0.015):
+            return {"error": "Local destination support patch is too narrow"}
+
+        return {
+            "xyz": [round(float(xy[0]), 4), round(float(xy[1]), 4), round(z_center, 4)],
+            "span_xy_m": [round(float(v), 4) for v in spans],
+            "local_surface_fallback": True,
+        }
+
     def _transfer_from_pixels(
         self,
         observation: RGBDFrameRef,
@@ -196,6 +249,18 @@ class TransferSkill:
                     ):
                         result = text_result
             measure = result.data.get("measurement") or {}
+            if (
+                role == destination_role
+                and destination_role == "support_surface"
+                and destination_point is not None
+                and (result.is_error or "xyz" not in measure)
+            ):
+                local_measure = self._measure_local_flat_support(
+                    observation, destination_point
+                )
+                if "xyz" in local_measure:
+                    measurements[role] = local_measure
+                    continue
             if result.is_error or "xyz" not in measure:
                 detail = (
                     measure.get("error")
@@ -445,10 +510,10 @@ class TransferSkill:
                 Requires Molmo when target_point is omitted.
             target_point: Confirmed [row, col] on the visible top of the target in
                 this frame. Required without Molmo and takes precedence over target.
-            destination_point: Confirmed [row, col] on the receiving object.
+            destination_point: Confirmed [row, col] on the receiving object or flat tabletop spot.
             clearance_z: Optional travel height in metres for the route.
             relation: Use "in" for containment in an open receptacle and "on"
-                for resting on a support such as a plate or shelf. Pass it explicitly.
+                for resting on a support such as a plate, shelf, or clear tabletop spot. Pass it explicitly.
         """
         if error := self._transfer_frame_error(observation):
             return error
@@ -534,6 +599,15 @@ class TransferSkill:
                 return error_result(
                     "localize", f"{name} localization failed: {exc}", step=step
                 )
+            if (
+                role == "support_surface"
+                and point is not None
+                and "xyz" not in measure
+            ):
+                local_measure = self._measure_local_flat_support(observation, point)
+                if "xyz" in local_measure:
+                    measure = local_measure
+                    candidates = [*candidates, {"source": "local_surface", "point": point}]
             evidence[name] = {
                 "measurement": measure,
                 "candidates": candidates,

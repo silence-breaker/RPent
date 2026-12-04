@@ -4,10 +4,10 @@ tools: [transfer]
 required_services: [sam3_client]
 description: >-
   Move a tabletop object (including tall bottles, cans, bowls, or boxes) into
-  an open receptacle/drawer or onto a visible support (plate, stove, cabinet top).
+  an open receptacle/drawer or onto a visible support or clear tabletop spot (plate, stove, cabinet top, or open table).
   Pass relation="on" for objects resting on top of a surface, and relation="in"
   for objects going inside an open container or drawer (automatic overhang horizontal entry).
-when_to_use: "pick and place (including tall bottles, bowls, plates, baskets, stoves, cabinet tops, and open drawers): robo.transfer(observation, target=..., target_point=..., destination=..., destination_point=..., relation='in'|'on') (use short noun phrases like 'bowl' or 'open drawer' for target/destination)"
+when_to_use: "pick and place (including tall bottles, bowls, plates, baskets, stoves, cabinet tops, open drawers, and open tabletop spots): robo.transfer(observation, target=..., target_point=..., destination=..., destination_point=..., relation='in'|'on') (use short noun phrases like 'bowl' or 'open drawer' for target/destination)"
 pixel_input: >-
   Pass target_point=[row, col] and destination (plus destination_point=[row, col]
   on the target surface or open drawer interior). Never run probe_depth, back_project,
@@ -19,10 +19,10 @@ tool_guides:
   transfer:
     body: >-
       Move a tabletop object (including tall bottles, cans, bowls, or boxes) into
-      an open receptacle/drawer or onto a visible support (plate, stove, cabinet top).
+      an open receptacle/drawer or onto a visible support or clear tabletop spot (plate, stove, cabinet top, or open table).
       Pass target_point=[row, col] on the target's visible surface in the supplied
       calibrated image, name the receiving object, and supply destination_point=[row, col]
-      directly on the intended support surface or inside the open drawer/container. The
+      directly on the intended support surface, clear tabletop spot, or inside the open drawer/container. The
       skill handles narrow grasps, tall descents, overhang clearance, and placement checks.
       Never run probe_depth, back_project, or segment grids to measure target or support
       heights before calling robo.transfer -- pass visual [row, col] points directly and
@@ -37,7 +37,7 @@ tool_guides:
       at a valid grasp; if held, keep gripper=1 and finish placement.
     semantic_body: >-
       Move a tabletop object (including tall bottles, cans, bowls, or boxes) into
-      an open receptacle/drawer or onto a visible support (plate, stove, cabinet top).
+      an open receptacle/drawer or onto a visible support or clear tabletop spot (plate, stove, cabinet top, or open table).
       Pass the current RGB-D observation and describe target and destination.
       Include appearance or spatial context needed to distinguish similar instances.
       The skill checks visual identity and measures the grasp and release using the
