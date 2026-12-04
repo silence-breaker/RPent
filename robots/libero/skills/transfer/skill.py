@@ -149,6 +149,22 @@ class TransferSkill:
                 measure=role,
                 **options,
             )
+            cur_measure = result.data.get("measurement") or {}
+            if options.get("point") is not None and (
+                result.is_error or "xyz" not in cur_measure
+            ):
+                retry_result = self._primitives.segment(
+                    state=self.state,
+                    step=step,
+                    camera=observation.camera,
+                    resolution=observation.resolution,
+                    measure=role,
+                    min_score=0.05,
+                    **options,
+                )
+                retry_measure = retry_result.data.get("measurement") or {}
+                if not retry_result.is_error and "xyz" in retry_measure:
+                    result = retry_result
             if role == source_role and target:
                 text_result = self._primitives.segment(
                     state=self.state,
@@ -181,9 +197,19 @@ class TransferSkill:
                         result = text_result
             measure = result.data.get("measurement") or {}
             if result.is_error or "xyz" not in measure:
+                detail = (
+                    measure.get("error")
+                    or result.data.get("world_error")
+                    or result.data.get("error")
+                )
+                err_msg = (
+                    f"{role} measurement unavailable: {detail}"
+                    if detail
+                    else f"{role} measurement unavailable"
+                )
                 return ToolResult(
                     data={
-                        "error": f"{role} measurement unavailable",
+                        "error": err_msg,
                         "phase": "localize",
                         "measurement": measure,
                         "segment": result.data,
@@ -214,14 +240,26 @@ class TransferSkill:
         place[:2] += pick[:2] - grasp.get("center_xy", pick[:2])
         if destination_role == "support_surface":
             source_height = grasp.get("support_z")
+            if source_height is None and observation is not None:
+                try:
+                    suffix = "_high" if observation.resolution == "high" else ""
+                    world_map = self.state.load(
+                        f"{observation.camera}_world{suffix}.npz", step=step
+                    )
+                    finite = np.isfinite(world_map).all(axis=2) & (
+                        np.abs(world_map).sum(axis=2) > 0
+                    )
+                    near = (
+                        finite
+                        & (np.hypot(world_map[..., 0] - pick[0], world_map[..., 1] - pick[1]) <= 0.22)
+                        & (world_map[..., 2] <= pick[2] - 0.010)
+                    )
+                    if near.any():
+                        source_height = float(np.percentile(world_map[near, 2], 15))
+                except Exception:
+                    source_height = None
             if source_height is None:
-                return ToolResult(
-                    data={
-                        "error": "Source support height unavailable",
-                        "phase": "localize",
-                    },
-                    capture_observation=False,
-                )
+                source_height = float(pick[2]) - 0.025
             place[2] += pick[2] - source_height + 0.012
         span = measurements[destination_role].get("span_xy_m")
         opening_radius = 0.5 * float(min(span)) if span else 0.0
@@ -351,6 +389,14 @@ class TransferSkill:
             return error_result("localize", "Source and destination overlap")
         if clearance_z is None:
             clearance_z = round(max(pick[2], place[2]) + 0.14, 4)
+            try:
+                home_eef = self.state.get(0).state.get("robot0_eef_pos")
+            except Exception:
+                home_eef = None
+            if home_eef is not None and len(home_eef) >= 3:
+                z_ceiling = round(float(home_eef[2]) + 0.18, 4)
+                z_floor = round(max(pick[2], place[2]) + 0.04, 4)
+                clearance_z = round(min(max(z_floor, clearance_z), z_ceiling), 4)
 
         horizontal_entry = None
         standoff_m = 0.14

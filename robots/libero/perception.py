@@ -280,6 +280,18 @@ def _save_observation_artifacts(
             world_hi,
             step=step_idx,
         )
+        try:
+            from robots.libero.som import build_tabletop_som
+
+            som_rgb, som_meta = build_tabletop_som(
+                np.asarray(rgb_hi)[::-1],
+                world_hi,
+                eef_pos=raw.get("robot0_eef_pos"),
+            )
+            env_state.save("agentview_som.png", som_rgb, step=step_idx)
+            env_state.save("agentview_som.json", som_meta, step=step_idx)
+        except Exception as som_exc:
+            logger.warning("agentview SoM overlay generation failed: %s", som_exc)
     except Exception as e:
         logger.warning("agentview high-res dump failed: %s", e)
 
@@ -345,6 +357,14 @@ def view_env_state(
         "artifacts": sorted(record.artifacts),
     }
     out["task_language"] = extras.get("task_language")
+    if "agentview_som.json" in record.artifacts:
+        try:
+            som_data = state.load("agentview_som.json", step=nn)
+            if isinstance(som_data, dict):
+                out["som_table_z"] = som_data.get("table_z")
+                out["som_regions"] = som_data.get("regions", [])
+        except Exception:
+            pass
     if extras.get("episode_id"):
         out["observations"] = [
             ref.model_dump()

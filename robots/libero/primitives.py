@@ -1087,19 +1087,32 @@ class LiberoPrimitives:
                 gripper=gripper,
                 step_clip=step_clip,
                 tol=tol,
-                max_steps=100,
+                max_steps=180,
                 target_yaw=target_yaw if phase == "approach" else None,
             )
             moves.append({"phase": phase, **res.data})
             if self.env.terminated or self.env.truncated:
                 return outcome()
-            if phase == "descend" and target_yaw is not None and not res.is_error:
+            if not res.is_error and "final_eef_pos" in res.data:
                 actual = np.asarray(res.data["final_eef_pos"])
-                if (
-                    np.linalg.norm(actual[:2] - xyz[:2]) <= 0.008
-                    and 0 <= actual[2] - xyz[2] <= 0.012
-                ):
-                    return None
+                dxy = float(np.linalg.norm(actual[:2] - xyz[:2]))
+                dz = float(actual[2] - xyz[2])
+                if phase == "descend" and target_yaw is not None:
+                    if dxy <= 0.008 and 0 <= dz <= 0.012:
+                        return None
+                if phase == "lower" and entry_dir is None:
+                    if (
+                        dxy <= 0.020
+                        and 0.0 <= dz <= 0.050
+                        and (res.data.get("stalled") or dz <= 0.020)
+                    ):
+                        return None
+                if phase == "descend":
+                    if dxy <= 0.010 and 0.0 <= dz <= 0.015 and res.data.get("stalled"):
+                        return None
+                if phase == "lift":
+                    if dxy <= 0.015 and 0.0 <= -dz <= 0.025 and res.data.get("stalled"):
+                        return None
             max_err = max(tol, 0.015) if entry_dir is not None else tol
             if (
                 res.is_error
@@ -1483,6 +1496,11 @@ class LiberoPrimitives:
         }
         if point is None:
             segment_blob["prompt"] = prompt
+            if not data.found:
+                segment_blob["hint"] = (
+                    "Text segmentation scored below threshold; retry with "
+                    "point=[row, col] using som_regions / agentview_som.png."
+                )
         else:
             segment_blob["point"] = point
         if rejected_text is not None:

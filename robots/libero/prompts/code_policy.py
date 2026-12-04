@@ -37,7 +37,11 @@ SKILL_SELECTION = (
     "Keep reasoning brief (a few short lines) and act in cell 1: read pixel [row, col] directly from agentview "
     "(row increases downward / lower z; col increases rightward) and call the matching skill "
     "immediately -- do not spend turns second-guessing pixels with probe_depth grids, because a direct skill call "
-    "plus a visual retry is faster and more accurate than depth scanning."
+    "plus a visual retry is faster and more accurate than depth scanning. "
+    "When `agentview_som.png` and `som_regions` are present, pick each numbered region's `[row, col]` "
+    "(or read coordinates from the 100px grid) directly as `target_point` / `destination_point` for "
+    "`robo.transfer` / `robo.push` / `robo.pull`, and prefer `segment(point=[row, col])` over text-prompt "
+    "`segment(prompt=...)` whenever text segmentation scores low."
 )
 
 CONTROL = """

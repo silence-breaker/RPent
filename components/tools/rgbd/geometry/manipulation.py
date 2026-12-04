@@ -1193,15 +1193,31 @@ def measure_rim_or_support(
         return {"xyz": [*center.tolist(), z], "span_xy_m": span.tolist()}
 
     rim_z = float(np.percentile(points[:, 2], 97))
-    if (
-        support_z is None
-        or rim_z - support_z < 0.018
-        or rim_z - float(np.median(interior[:, 2])) < 0.012
-        or approach_xyz is None
-    ):
+    interior_z = float(np.median(interior[:, 2]))
+    strict_hollow = (
+        support_z is not None
+        and rim_z - support_z >= 0.018
+        and rim_z - interior_z >= 0.012
+        and approach_xyz is not None
+    )
+    shallow_rim = (
+        not strict_hollow
+        and measure == "adaptive_grasp"
+        and support_z is not None
+        and approach_xyz is not None
+        and float(min(span)) > gripper.gripper_max_open_m * 0.90
+        and rim_z - support_z >= 0.008
+        and rim_z - interior_z >= 0.004
+    )
+    if not (strict_hollow or shallow_rim):
         return {"error": "No supported hollow rim with visible inside depth"}
-    rim = points[(points[:, 2] >= rim_z - 0.008) & (distance > 0.32)]
-    if len(rim) < 30:
+    if shallow_rim:
+        rim = points[(points[:, 2] >= rim_z - 0.010) & (distance > 0.35)]
+        min_rim_pts = 25
+    else:
+        rim = points[(points[:, 2] >= rim_z - 0.008) & (distance > 0.32)]
+        min_rim_pts = 30
+    if len(rim) < min_rim_pts:
         return {"error": "Too few visible points on the rim"}
 
     rim_xy = rim[:, :2].astype(float)
@@ -1303,7 +1319,11 @@ def measure_rim_or_support(
     yaw = (radial_angle % np.pi) - np.pi / 2
     contact = center + (contact - center) * 0.82
     tilt_away_xy = None
-    grasp_z = max(support_z + 0.018, rim_z - 0.015)
+    grasp_z = (
+        max(support_z + 0.008, rim_z - 0.010)
+        if shallow_rim
+        else max(support_z + 0.018, rim_z - 0.015)
+    )
     if world_map is not None and len(cells_xy):
         inside = palm_inside_mask(cells_xy - contact, yaw, gripper)
         if inside.any():
@@ -1373,26 +1393,38 @@ def measure_transfer_pose(
         return {"error": "Too few valid surface pixels"}
     xy_bounds = np.percentile(surface[:, :2], [5, 95], axis=0)
     spans = xy_bounds[1] - xy_bounds[0]
-    min_span, max_span = (0.008, 0.10) if measure == "top_grasp" else (0.04, 0.50)
-    if np.any(spans < min_span) or np.any(spans > max_span):
-        return {
-            "error": "Surface dimensions are outside the expected range",
-            "span_xy_m": spans.round(4).tolist(),
-        }
-    xy = xy_bounds.mean(axis=0)
     top_yaw: dict[str, float] = {}
-    if measure == "top_grasp" and (support_z is None or top_z - support_z > 0.035):
+    if measure == "top_grasp":
         surf_xy = surface[:, :2].astype(float)
         cov = np.cov((surf_xy - surf_xy.mean(axis=0)).T)
         _, evecs = np.linalg.eigh(cov)
         minor_dir, major_dir = evecs[:, 0], evecs[:, 1]
         minor_span = float(np.ptp(np.percentile(surf_xy @ minor_dir, [5, 95])))
         major_span = float(np.ptp(np.percentile(surf_xy @ major_dir, [5, 95])))
-        if minor_span < gripper.gripper_max_open_m * 0.65 and major_span >= max(
-            0.035, 1.8 * minor_span
+        max_minor = max(0.10, gripper.gripper_max_open_m * 1.25)
+        if (
+            minor_span < 0.008
+            or minor_span > max_minor
+            or major_span < 0.008
+            or major_span > 0.35
+        ):
+            return {
+                "error": "Surface dimensions are outside the expected range",
+                "span_xy_m": spans.round(4).tolist(),
+            }
+        if (
+            (support_z is None or top_z - support_z > 0.035)
+            and minor_span < gripper.gripper_max_open_m * 0.80
+            and major_span >= max(0.035, 1.4 * minor_span)
         ):
             jaw_angle = float(np.arctan2(minor_dir[1], minor_dir[0]))
             top_yaw["yaw"] = round(float((jaw_angle % np.pi) - np.pi / 2), 4)
+    elif np.any(spans < 0.04) or np.any(spans > 0.50):
+        return {
+            "error": "Surface dimensions are outside the expected range",
+            "span_xy_m": spans.round(4).tolist(),
+        }
+    xy = xy_bounds.mean(axis=0)
     return {
         "xyz": [round(float(xy[0]), 4), round(float(xy[1]), 4), round(float(z), 4)],
         "span_xy_m": spans.round(4).tolist(),

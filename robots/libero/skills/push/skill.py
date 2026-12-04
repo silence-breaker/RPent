@@ -23,12 +23,14 @@ from time import monotonic
 from typing import Annotated, Any
 
 import numpy as np
+from scipy.ndimage import label
 from PIL import Image
 from pydantic import Field
 
 from components.tools.rgbd.geometry.manipulation import choose_clear_yaw
 from components.tools.rgbd.observation import RGBDFrameRef
 from robots.libero.primitives import PANDA_SPEC, carry_hops, move_pose_clear
+from components.tools.rgbd.geometry.manipulation import extract_mask_body
 from robots.libero.skills.base import (
     SkillBinding,
     SkillContext,
@@ -79,24 +81,12 @@ def _rotate_2d(vec: np.ndarray, deg: float) -> np.ndarray:
     return np.array([c * vec[0] - s * vec[1], s * vec[0] + c * vec[1]], dtype=float)
 
 
+from robots.libero.som import hovering_arm_mask as _som_hovering_arm_mask
+
+
 def _hovering_arm_mask(world: np.ndarray, eef_pos: Any) -> np.ndarray | None:
     """Return mask of the robot's own hovering wrist/forearm column above `eef_pos`."""
-    if eef_pos is None:
-        return None
-    init_eef = np.asarray(eef_pos, dtype=float)
-    if init_eef.shape[0] < 3 or not np.isfinite(init_eef[:3]).all():
-        return None
-    return (
-        np.isfinite(world).all(axis=2)
-        & (world[..., 2] >= float(init_eef[2]) - 0.07)
-        & (
-            np.hypot(
-                world[..., 0] - float(init_eef[0]),
-                world[..., 1] - float(init_eef[1]),
-            )
-            <= PANDA_SPEC.carry_hop_m
-        )
-    )
+    return _som_hovering_arm_mask(world, eef_pos, radius_m=PANDA_SPEC.carry_hop_m)
 
 
 def _dilate_mask(mask: np.ndarray, radius: int) -> np.ndarray:
@@ -381,11 +371,59 @@ def _refresh_body(
             observation,
             world,
             prompt=body_desc,
+            min_score=0.10,
             image_bytes=image_bytes,
             check_cancelled=context.check_cancelled,
         )
         if isinstance(res, dict) and _valid_object(res):
             return world, res
+
+    # Fallback: track moved body directly from RGB-D foreground height cluster.
+    finite = np.isfinite(world).all(axis=2) & (np.abs(world).sum(axis=2) > 0)
+    fg = (
+        finite
+        & (world[..., 2] >= init_table_z + 0.005)
+        & (world[..., 2] <= init_rim_z + 0.030)
+        & (
+            np.hypot(
+                world[..., 0] - float(predicted_xyz[0]),
+                world[..., 1] - float(predicted_xyz[1]),
+            )
+            <= max_step_jump + 0.05
+        )
+    )
+    try:
+        arm_mask = _hovering_arm_mask(world, primitives.env.raw_obs().get("robot0_eef_pos"))
+    except Exception:
+        arm_mask = None
+    if arm_mask is not None:
+        fg = fg & ~arm_mask
+    if fg.any():
+        labeled, n_comp = label(fg)
+        best_res: dict[str, Any] | None = None
+        best_err = float("inf")
+        for cid in range(1, n_comp + 1):
+            comp_mask = labeled == cid
+            area = int(comp_mask.sum())
+            if not (0.25 * init_area <= area <= 2.8 * init_area):
+                continue
+            cand = extract_mask_body(comp_mask, world)
+            if cand is None:
+                continue
+            body_xy = cand["body_xyz"][:2]
+            jump_xy = float(np.linalg.norm(body_xy - prev_xyz[:2]))
+            pred_err = float(np.linalg.norm(body_xy - predicted_xyz[:2]))
+            rim_z = float(cand["rim_z"])
+            if (
+                init_table_z + 0.005 <= rim_z <= init_rim_z + 0.030
+                and jump_xy <= max_step_jump
+                and min(jump_xy, pred_err) <= 0.12
+                and pred_err < best_err
+            ):
+                best_err = pred_err
+                best_res = cand
+        if best_res is not None:
+            return world, best_res
     return None
 
 
@@ -662,20 +700,32 @@ def push(
         if float(pushed_xy @ dir_xy) > 0:
             predicted[:2] += pushed_xy
         retreat_z = max(
-            cur_eef[2] + 0.14,
-            initial_table_z + PANDA_SPEC.wrist_clearance_height_m + 0.03,
+            cur_eef[2] + 0.18,
+            initial_table_z + PANDA_SPEC.wrist_clearance_height_m + 0.06,
         )
+        try:
+            home_eef = state.get(0).state.get("robot0_eef_pos")
+        except Exception:
+            home_eef = None
+        if home_eef is not None and len(home_eef) >= 3:
+            retreat_z = min(retreat_z, float(home_eef[2]) + 0.16)
         primitives.move_to(
-            xyz=[
-                float(cur_eef[0] - 0.10 * dir_xy[0]),
-                float(cur_eef[1] - 0.10 * dir_xy[1]),
-                retreat_z,
-            ],
+            xyz=[float(cur_eef[0]), float(cur_eef[1]), float(retreat_z)],
             gripper=1.0,
             tol=0.022,
             step_clip=0.030,
-            max_steps=35,
+            max_steps=50,
         )
+        if not (env.terminated or env.truncated):
+            rx = float(np.clip(cur_eef[0] - 0.12 * dir_xy[0], -0.28, 0.28))
+            ry = float(np.clip(cur_eef[1] - 0.12 * dir_xy[1], -0.28, 0.28))
+            primitives.move_to(
+                xyz=[rx, ry, float(retreat_z)],
+                gripper=1.0,
+                tol=0.022,
+                step_clip=0.030,
+                max_steps=50,
+            )
         if env.terminated or env.truncated:
             break
         if context.sam3_client is not None:

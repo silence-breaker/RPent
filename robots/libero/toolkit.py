@@ -383,6 +383,27 @@ class LiberoToolkit(Toolkit):
                         width, height = png.size
                 except OSError:
                     continue
+                images_out = [image]
+                som_extra: dict[str, Any] = {}
+                if "agentview_som.png" in record.artifacts:
+                    try:
+                        som_image = self.state.load_bytes(
+                            "agentview_som.png", step=record.step_idx
+                        )
+                        images_out.append(som_image)
+                        som_extra["som_artifact"] = "agentview_som.png"
+                    except FileNotFoundError:
+                        pass
+                if "agentview_som.json" in record.artifacts:
+                    try:
+                        som_meta = self.state.load(
+                            "agentview_som.json", step=record.step_idx
+                        )
+                        if isinstance(som_meta, dict):
+                            som_extra["som_table_z"] = som_meta.get("table_z")
+                            som_extra["som_regions"] = som_meta.get("regions", [])
+                    except Exception:
+                        pass
                 skills = {
                     f"robo.{name}": description
                     for name, description in self._skill_summaries.items()
@@ -400,6 +421,7 @@ class LiberoToolkit(Toolkit):
                         "eef_xyz": record.state.get("robot0_eef_pos"),
                         "gripper_qpos": record.state.get("robot0_gripper_qpos"),
                         "object_names": record.state.get("object_names"),
+                        **som_extra,
                         **(
                             {
                                 "skill_guidance": SKILL_SELECTION,
@@ -409,7 +431,7 @@ class LiberoToolkit(Toolkit):
                             else {}
                         ),
                     },
-                    images=[image],
+                    images=images_out,
                 )
         return None
 

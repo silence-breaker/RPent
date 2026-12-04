@@ -245,6 +245,7 @@ def segment_body(
     *,
     point: list[int] | None = None,
     prompt: str | None = None,
+    min_score: float = 0.2,
     image_bytes: bytes | None = None,
     check_cancelled: Callable[[], None] = lambda: None,
 ) -> dict[str, Any] | str:
@@ -256,7 +257,10 @@ def segment_body(
         )
     try:
         result = sam3_client.segment(
-            image_bytes, text_prompt=prompt if point is None else None, point=point
+            image_bytes,
+            text_prompt=prompt if point is None else None,
+            point=point,
+            min_score=min_score,
         )
     except (RpcError, TimeoutError) as exc:
         return f"Body segmentation failed: {exc}"
