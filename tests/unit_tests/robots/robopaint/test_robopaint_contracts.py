@@ -346,6 +346,7 @@ def test_robopaint_package_init_and_prompts_are_strictly_lazy() -> None:
         },
     )
     assert "robo.move_pose" in sys_msg and '"max_cells": 80' in sys_msg
+    assert "1024x1024" in sys_msg
     assert sys_msg.count(STATELESS_RULES.strip()) == 1
     with pytest.raises(ValueError, match="pointing_mode"):
         bundle.render("system", {"pointing_mode": "bad"})
@@ -1022,11 +1023,16 @@ def test_video_stopped_slice_and_cli_validation(
 ) -> None:
     target = _bind(tmp_path, monkeypatch)
     spec, args = _parse_cli(
-        target, pointing_mode="none", micro_slice_steps=6, video_fps=12
+        target,
+        pointing_mode="none",
+        micro_slice_steps=6,
+        video_fps=12,
+        prefer_video_stream=False,
     )
     cfg = spec.parse_config(args)
     assert cfg.task_desc["micro_slice_steps"] == 6
     assert cfg.task_desc["video_fps"] == 12
+    assert cfg.task_desc["video_mode"] == "none"
     for kw in ({"micro_slice_steps": 0}, {"video_fps": 0}):
         _, bad_args = _parse_cli(target, pointing_mode="none", **kw)
         with pytest.raises(ValueError):
@@ -1078,3 +1084,43 @@ def test_video_stopped_slice_and_cli_validation(
     assert newest.image_metas[0]["camera"] == "target"
     assert newest.state["observation_id"] == res["result"]["observation_id"]
     tk.close()
+
+    # video_mode="none" streaming image slices push 5-image ObsFrames per intermediate slice.
+    img_cli = _FakeRcbClient()
+    slice_rgb = np.full((8, 8, 3), 210, np.uint8)
+
+    def _img_submit(rows):
+        r_arr = np.asarray(rows, float)
+        img_cli.steps += len(r_arr)
+        img_cli.tcp = [float(v) for v in r_arr[-1]]
+        return SimpleNamespace(
+            stopped=None,
+            meta={
+                "executed_rows": len(r_arr),
+                "control_steps_chunk": len(r_arr) * 2,
+                "proprio": {"now": img_cli.joints + img_cli.tcp},
+            },
+            last=dict.fromkeys(_CAMS, slice_rgb),
+        )
+
+    img_cli.submit_hook = _img_submit
+    tk_img = LentoRoboPaintToolkit(
+        env=RoboPaintEnvClient(client=img_cli),
+        target_image=target,
+        dashboard_events=NullDashboardEventSink(),
+        pointing_mode="none",
+        state_output_dir=tmp_path / "img_slice_tk",
+        micro_slice_steps=4,
+        video_mode="none",
+    )
+    res_img = _act(tk_img, "move_delta", dxyz=(0.01, 0.0, 0.0), max_steps=10)
+    assert res_img["result"]["status"] == "completed"
+    frames_img = tk_img.observation_ring.latest(5)
+    assert len(frames_img) == 3
+    mid_f = frames_img[1]
+    assert len(mid_f.images) == 5 and mid_f.videos == ()
+    assert (
+        "target_eef" in mid_f.motion_cursor
+        and "wall_remaining_s" in mid_f.motion_cursor
+    )
+    tk_img.close()

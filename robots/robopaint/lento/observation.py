@@ -250,7 +250,11 @@ def execute_ee_pose_motion_with_result(
         if idx > 0 and check_cancel is not None:
             check_cancel()
         is_last = idx == len(slices) - 1
-        req_cams = tuple(cameras) if is_last else tuple(video_cameras)
+        req_cams = (
+            tuple(cameras)
+            if (is_last or video_mode == "none")
+            else tuple(video_cameras)
+        )
         req_depth = "last" if is_last else "none"
         req_video = "both" if len(sub) == 1 and video_mode == "mp4" else video_mode
         res = env.submit(
@@ -275,6 +279,7 @@ def execute_ee_pose_motion_with_result(
             on_slice(
                 {
                     "videos": dict(getattr(res, "video", None) or {}),
+                    "last_rgbs": dict(getattr(res, "last", None) or {}),
                     "proprio_now": (meta.get("proprio") or {}).get("now"),
                     "slice_index": idx,
                     "slice_count": len(slices),

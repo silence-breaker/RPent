@@ -542,13 +542,18 @@ def build_planner(
         evict = (
             inf_ctx.config.evict_on_turn_end if inf_ctx else inf_cfg.evict_on_turn_end
         )
+        eff_early = (
+            early_done_threshold
+            if (early_done_threshold is not None and early_done_threshold > 0.0)
+            else None
+        )
         cfg = SilkyLoopConfig(
             max_turns=max_cells if max_cells is not None else 20,
             max_seconds=t_s,
             max_tokens=max_tokens,
             stream_statements=stream_statements,
             enable_thinking=enable_thinking,
-            early_done_threshold=early_done_threshold,
+            early_done_threshold=eff_early,
             evict_on_turn_end=evict,
             prefer_video_stream=prefer_video_stream,
             tail_preplan=tail_preplan,

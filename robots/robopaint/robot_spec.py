@@ -112,6 +112,7 @@ def get_toolkit(
                 td.get("micro_slice_steps", DEFAULT_MICRO_SLICE_STEPS)
             ),
             video_fps=int(td.get("video_fps", DEFAULT_VIDEO_FPS)),
+            video_mode="none" if td.get("video_mode") == "none" else "mp4",
         )
     except BaseException:
         _close_quietly("owned InferenceContext", owned_ctx)
@@ -216,6 +217,9 @@ def _parse_config(args: argparse.Namespace) -> RunConfig:
                 "micro_slice_steps", DEFAULT_MICRO_SLICE_STEPS
             ),
             "video_fps": vars(args).get("video_fps", DEFAULT_VIDEO_FPS),
+            "video_mode": "mp4"
+            if vars(args).get("prefer_video_stream", True)
+            else "none",
             "collect_python": _expand_python(args.robopaint_collect_python),
         },
         use_memory=False,

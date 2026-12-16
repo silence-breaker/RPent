@@ -929,7 +929,9 @@ class LentoRoboPaintToolkit(Toolkit):
             if rem <= 0 or stopped is not None:
                 return
             clips = self._build_video_clips(chunk.get("videos"), **cmeta)
-            if not clips:
+            last_rgbs = chunk.get("last_rgbs") or {}
+            has_all_rgbs = all(c in last_rgbs for c in ROBOPAINT_CAMERAS)
+            if not clips and not has_all_rgbs:
                 return
             prop = chunk.get("proprio_now")
             eef: tuple[float, ...] | None = None
@@ -951,11 +953,24 @@ class LentoRoboPaintToolkit(Toolkit):
             st = self._build_state_dict(
                 obs_id=rec.state["observation_id"], robot=robot_slice, refs=refs
             )
+            if clips:
+                s_imgs: tuple[bytes, ...] = (self._target_png,)
+                s_metas: tuple[dict[str, Any], ...] = (dict(self._target_meta),)
+            else:
+                s_rec = replace(rec, state={**rec.state, "robot": robot_slice})
+                s_frame = obs_mod.PaintFrame(
+                    s_rec,
+                    {c: np.asarray(last_rgbs[c], np.uint8) for c in ROBOPAINT_CAMERAS},
+                    self._target_rgb,
+                    target_png=self._target_png,
+                )
+                m_list, p_list = s_frame.images()
+                s_imgs, s_metas = tuple(p_list), tuple(m_list)
             self._obs_ring.push(
                 ObsFrame(
                     t=t_now,
-                    images=(self._target_png,),
-                    image_metas=(dict(self._target_meta),),
+                    images=s_imgs,
+                    image_metas=s_metas,
                     state=st,
                     eef_pos=eef,
                     joint_pos=jnt,
