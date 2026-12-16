@@ -28,6 +28,10 @@ from robots.robopaint.env_client import (
     RoboPaintEnvClient,
     validate_grading_args,
 )
+from robots.robopaint.lento.observation import (
+    DEFAULT_MICRO_SLICE_STEPS,
+    DEFAULT_VIDEO_FPS,
+)
 from robots.robopaint.lento.prompts import build_robopaint_prompt_bundle
 from robots.robopaint.result import finalize_robopaint_result
 from rpent.dashboard.events import DashboardEventSink
@@ -104,6 +108,10 @@ def get_toolkit(
             observation_ring=runtime_kwargs.get("observation_ring"),
             session_clock=runtime_kwargs.get("session_clock"),
             owned_inference_context=owned_ctx,
+            micro_slice_steps=int(
+                td.get("micro_slice_steps", DEFAULT_MICRO_SLICE_STEPS)
+            ),
+            video_fps=int(td.get("video_fps", DEFAULT_VIDEO_FPS)),
         )
     except BaseException:
         _close_quietly("owned InferenceContext", owned_ctx)
@@ -120,6 +128,8 @@ def _add_cli_args(parser: argparse.ArgumentParser, use_dashboard: bool) -> None:
     add("--task-instruction", default="", help="Override /spec task_text.")
     add("--task-name", default=None, help="Task label for output dir.")
     add("--pointing-mode", choices=["molmo", "none"], default="molmo")
+    add("--micro-slice-steps", type=int, default=DEFAULT_MICRO_SLICE_STEPS)
+    add("--video-fps", type=int, default=DEFAULT_VIDEO_FPS)
     add("--robopaint-collect-script", type=Path, default=None)
     add("--robopaint-data-dir", type=Path, default=None)
     add("--robopaint-collect-timeout", type=int, default=DEFAULT_COLLECT_TIMEOUT_S)
@@ -143,6 +153,12 @@ def _validate_args(args: argparse.Namespace) -> None:
         raise ValueError(
             f"RoboPaint only supports --planner stateless, got {planner!r}"
         )
+    ms = vars(args).get("micro_slice_steps", DEFAULT_MICRO_SLICE_STEPS)
+    if type(ms) is not int or ms < 1:
+        raise ValueError(f"--micro-slice-steps must be >= 1, got {ms!r}")
+    vfps = vars(args).get("video_fps", DEFAULT_VIDEO_FPS)
+    if type(vfps) is not int or vfps < 1:
+        raise ValueError(f"--video-fps must be >= 1, got {vfps!r}")
     inf = inference_config_from_args(args)
     has_g = bool(inf.grounder and inf.grounder.url)
     if args.pointing_mode == "molmo" and not (inf.ruainfer_url or has_g):
@@ -196,6 +212,10 @@ def _parse_config(args: argparse.Namespace) -> RunConfig:
             "max_cells": ROBOPAINT_DEFAULT_MAX_CELLS
             if max_cells is None
             else max_cells,
+            "micro_slice_steps": vars(args).get(
+                "micro_slice_steps", DEFAULT_MICRO_SLICE_STEPS
+            ),
+            "video_fps": vars(args).get("video_fps", DEFAULT_VIDEO_FPS),
             "collect_python": _expand_python(args.robopaint_collect_python),
         },
         use_memory=False,

@@ -12,13 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""EnvState-backed RGB-D capture, 20 Hz motion streaming, and image helpers for RoboPaint."""
+"""EnvState-backed RGB-D capture, micro-sliced 20 Hz motion, and lazy image helpers."""
 
 from __future__ import annotations
 
 import hashlib
 import math
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from functools import cached_property
 from pathlib import Path
@@ -41,6 +41,9 @@ TARGET_IMAGE_LABEL = "RoboPaint target reference image; not a current simulator 
 CONTROL_HZ = 20
 MAX_ROWS = 200
 DEFAULT_MAX_STEPS = 20
+DEFAULT_MICRO_SLICE_STEPS = 8
+DEFAULT_VIDEO_FPS = 10
+DEFAULT_VIDEO_CAMERAS = ("canvas_cam", "scene_cam")
 DEFAULT_SURFACE_Z_M = 0.02
 DEFAULT_BRUSH_PLUNGE_M = 0.025
 PLUNGE_MARGIN_M = 0.005
@@ -205,27 +208,90 @@ def build_ee_pose_trajectory(
     return np.concatenate([pos, rots.as_quat()[:, [3, 0, 1, 2]]], axis=1)
 
 
-def execute_ee_pose_motion(
-    env: Any, *, primitive: str, path: np.ndarray, cameras: Sequence[str]
-) -> tuple[str, dict[str, Any], dict[str, Any]]:
-    """Stream an interpolated brush-tip ``ee_pose`` chunk to an ``eai-standard`` server."""
+def slice_ee_pose_trajectory(
+    path: np.ndarray, micro_slice_steps: int = DEFAULT_MICRO_SLICE_STEPS
+) -> list[np.ndarray]:
+    """Split ``path`` into micro-slices, merging final tails ``< 4`` rows when possible."""
+    if type(micro_slice_steps) is not int or micro_slice_steps < 1:
+        raise ValueError(f"micro_slice_steps must be >= 1, got {micro_slice_steps!r}")
+    slices = [
+        path[i : i + micro_slice_steps] for i in range(0, len(path), micro_slice_steps)
+    ]
+    if len(slices) >= 2 and len(slices[-1]) < 4 and len(path) >= 4:
+        slices[-2] = np.concatenate([slices[-2], slices[-1]], axis=0)
+        slices.pop()
+    return slices
+
+
+def execute_ee_pose_motion_with_result(
+    env: Any,
+    *,
+    primitive: str,
+    path: np.ndarray,
+    cameras: Sequence[str],
+    micro_slice_steps: int = DEFAULT_MICRO_SLICE_STEPS,
+    video_mode: str = "mp4",
+    video_fps: int = DEFAULT_VIDEO_FPS,
+    video_cameras: Sequence[str] = DEFAULT_VIDEO_CAMERAS,
+    on_slice: Callable[[dict[str, Any]], None] | None = None,
+    check_cancel: Callable[[], None] | None = None,
+) -> tuple[str, dict[str, Any], dict[str, Any], Any]:
+    """Stream micro-sliced ``ee_pose`` chunks and return ``(primitive, args, info, final_res)``."""
     from scipy.spatial.transform import Rotation
 
     dt = 1.0 / CONTROL_HZ
-    res = env.submit(
-        "ee_pose",
-        path,
-        dt=dt,
-        interpolate="linear",
-        cameras=tuple(cameras),
-        video="none",
-        depth="none",
-        note=f"lento {primitive}",
-    )
-    ex = int(res.meta.get("executed_rows", 0))
+    slices = slice_ee_pose_trajectory(path, micro_slice_steps=micro_slice_steps)
+    total_executed = 0
+    total_control_steps = 0
+    remaining = len(path)
+    last_res: Any = None
+    last_stopped: Any = None
+    for idx, sub in enumerate(slices):
+        if idx > 0 and check_cancel is not None:
+            check_cancel()
+        is_last = idx == len(slices) - 1
+        req_cams = tuple(cameras) if is_last else tuple(video_cameras)
+        req_depth = "last" if is_last else "none"
+        req_video = "both" if len(sub) == 1 and video_mode == "mp4" else video_mode
+        res = env.submit(
+            "ee_pose",
+            sub,
+            dt=dt,
+            interpolate="linear",
+            cameras=req_cams,
+            video=req_video,
+            video_fps=video_fps,
+            depth=req_depth,
+            note=f"lento {primitive} {idx + 1}/{len(slices)}",
+        )
+        last_res = res
+        meta = getattr(res, "meta", {}) or {}
+        ex = int(meta.get("executed_rows", 0))
+        total_executed += ex
+        total_control_steps += int(meta.get("control_steps_chunk", 0))
+        last_stopped = getattr(res, "stopped", None)
+        remaining = 0 if last_stopped is not None else max(0, remaining - len(sub))
+        if on_slice is not None:
+            on_slice(
+                {
+                    "videos": dict(getattr(res, "video", None) or {}),
+                    "proprio_now": (meta.get("proprio") or {}).get("now"),
+                    "slice_index": idx,
+                    "slice_count": len(slices),
+                    "slice_rows": len(sub),
+                    "executed_rows": ex,
+                    "total_executed_rows": total_executed,
+                    "remaining_rows": remaining,
+                    "fps": video_fps,
+                    "stopped": last_stopped,
+                }
+            )
+        if last_stopped is not None:
+            break
+
     end = path[-1, :3]
     idx, cnt = env.spec()["proprio_groups"]["tcp_pose"][:2]
-    act = np.asarray(res.meta["proprio"]["now"], float)[idx : idx + cnt]
+    act = np.asarray(last_res.meta["proprio"]["now"], float)[idx : idx + cnt]
     qt = Rotation.from_quat(path[-1, 3:][[1, 2, 3, 0]])
     qa = Rotation.from_quat(act[[4, 5, 6, 3]])
     args = {
@@ -235,16 +301,46 @@ def execute_ee_pose_motion(
         "target_position_world_m": end.tolist(),
     }
     info = {
-        "ok": res.stopped is None and ex == len(path),
-        "executed_rows": ex,
+        "ok": last_stopped is None and total_executed == len(path),
+        "executed_rows": total_executed,
         "requested_rows": len(path),
-        "stopped": res.stopped,
-        "control_steps": int(res.meta.get("control_steps_chunk", 0)),
+        "stopped": last_stopped,
+        "control_steps": total_control_steps,
+        "slice_count": len(slices),
         "final_dist_m": float(np.linalg.norm(end - act[:3])),
         "orientation_error_rad": float((qt * qa.inv()).magnitude()),
         "controller": "eai-standard-2.x-ee_pose",
     }
-    return primitive, args, info
+    return primitive, args, info, last_res
+
+
+def execute_ee_pose_motion(
+    env: Any,
+    *,
+    primitive: str,
+    path: np.ndarray,
+    cameras: Sequence[str],
+    micro_slice_steps: int = DEFAULT_MICRO_SLICE_STEPS,
+    video_mode: str = "mp4",
+    video_fps: int = DEFAULT_VIDEO_FPS,
+    video_cameras: Sequence[str] = DEFAULT_VIDEO_CAMERAS,
+    on_slice: Callable[[dict[str, Any]], None] | None = None,
+    check_cancel: Callable[[], None] | None = None,
+) -> tuple[str, dict[str, Any], dict[str, Any]]:
+    """Stream micro-sliced ``ee_pose`` chunks to an ``eai-standard`` server."""
+    prim, args, info, _ = execute_ee_pose_motion_with_result(
+        env,
+        primitive=primitive,
+        path=path,
+        cameras=cameras,
+        micro_slice_steps=micro_slice_steps,
+        video_mode=video_mode,
+        video_fps=video_fps,
+        video_cameras=video_cameras,
+        on_slice=on_slice,
+        check_cancel=check_cancel,
+    )
+    return prim, args, info
 
 
 def load_target_image(target_image: Path | str) -> tuple[Path, str, np.ndarray]:
@@ -297,14 +393,9 @@ def _resolve_cal(
     return np.asarray(raw_k, float), invert_transform(ext)
 
 
-def prepare_step_capture(
-    env: Any, *, task_id: str, validate_depth: bool = False
+def _prepare_from_obs_like(
+    spec: dict[str, Any], obs: Any, *, task_id: str, validate_depth: bool = False
 ) -> dict[str, Any]:
-    """Fetch 4-camera RGB-D + proprio from ``env`` and validate before opening a StepRecord."""
-    from PIL import Image
-
-    spec = env.spec()
-    obs = env.get_obs(cameras=ROBOPAINT_CAMERAS, depth=True, video="none")
     meta = obs.meta
     prop = np.asarray(meta["proprio"]["now"], float)
     ts, tc = spec["proprio_groups"]["tcp_pose"][:2]
@@ -317,8 +408,7 @@ def prepare_step_capture(
     cam_meta = meta.get("cameras", {})
     last_depth = getattr(obs, "last_depth", None) or {}
     res_ext = getattr(obs, "extrinsic_cv", None) or {}
-    arrays, resized, sizes = {}, {}, {}
-    sz = (ROBOPAINT_MODEL_IMAGE_SIZE, ROBOPAINT_MODEL_IMAGE_SIZE)
+    arrays, raw_rgbs, sizes = {}, {}, {}
     for cam in ROBOPAINT_CAMERAS:
         rgb = np.array(obs.last[cam], np.uint8, order="C", copy=True)
         if rgb.ndim != 3 or rgb.shape[-1] != 3:
@@ -346,9 +436,7 @@ def prepare_step_capture(
             "world_from_camera": np.ascontiguousarray(wfc).copy(),
         }
         sizes[cam] = [int(rgb.shape[1]), int(rgb.shape[0])]
-        resized[cam] = np.asarray(
-            Image.fromarray(rgb).resize(sz, Image.Resampling.LANCZOS), np.uint8
-        )
+        raw_rgbs[cam] = rgb
     state = {
         "episode_id": str(meta.get("episode", task_id or "robopaint")),
         "observation_id": f"robopaint:{meta.get('calls', 0)}:{steps}",
@@ -362,20 +450,78 @@ def prepare_step_capture(
         },
         "native_sizes": sizes,
     }
-    return {"state": state, "resized": resized, "arrays": arrays}
+    return {"state": state, "raw_rgbs": raw_rgbs, "arrays": arrays}
+
+
+def prepare_step_capture(
+    env: Any, *, task_id: str, validate_depth: bool = False
+) -> dict[str, Any]:
+    """Fetch 4-camera RGB-D + proprio from ``env`` and validate before opening a StepRecord."""
+    obs = env.get_obs(cameras=ROBOPAINT_CAMERAS, depth=True, video="none")
+    return _prepare_from_obs_like(
+        env.spec(), obs, task_id=task_id, validate_depth=validate_depth
+    )
+
+
+def prepare_step_from_result(
+    env: Any, res: Any, *, task_id: str, validate_depth: bool = False
+) -> dict[str, Any] | None:
+    """Build step payload directly from a ``submit()`` result when all 4 RGB-D frames are present."""
+    if res is None:
+        return None
+    meta = getattr(res, "meta", None)
+    last = getattr(res, "last", None)
+    last_depth = getattr(res, "last_depth", None)
+    if not (
+        isinstance(meta, Mapping)
+        and isinstance(last, Mapping)
+        and isinstance(last_depth, Mapping)
+    ):
+        return None
+    if (
+        "control_steps" not in meta
+        or not isinstance(meta.get("proprio"), Mapping)
+        or "now" not in meta["proprio"]
+    ):
+        return None
+    if not all(c in last and c in last_depth for c in ROBOPAINT_CAMERAS):
+        return None
+    return _prepare_from_obs_like(
+        env.spec(), res, task_id=task_id, validate_depth=validate_depth
+    )
 
 
 @dataclass(frozen=True)
 class PaintFrame:
-    """The committed observation and its five planner views, published together."""
+    """The committed observation and its five planner views, lazily resized and encoded."""
 
     record: StepRecord
-    resized: dict[str, np.ndarray]
+    raw_rgbs: dict[str, np.ndarray]
     target: np.ndarray
+    target_png: bytes | None = None
+
+    @cached_property
+    def resized(self) -> dict[str, np.ndarray]:
+        """Lazily resize native camera frames to ``512x512`` model previews."""
+        from PIL import Image
+
+        sz = (ROBOPAINT_MODEL_IMAGE_SIZE, ROBOPAINT_MODEL_IMAGE_SIZE)
+        return {
+            cam: np.asarray(
+                Image.fromarray(rgb).resize(sz, Image.Resampling.LANCZOS), np.uint8
+            )
+            for cam, rgb in self.raw_rgbs.items()
+        }
 
     @cached_property
     def _pngs(self) -> tuple[bytes, ...]:
-        return tuple(encode_png_bytes(i) for i in (*self.resized.values(), self.target))
+        cam_pngs = tuple(encode_png_bytes(img) for img in self.resized.values())
+        tgt_png = (
+            self.target_png
+            if self.target_png is not None
+            else encode_png_bytes(self.target)
+        )
+        return (*cam_pngs, tgt_png)
 
     def images(self) -> tuple[list[dict[str, Any]], list[bytes]]:
         """Return ordered image metadata dicts and PNG payloads for the four cameras and target."""
@@ -393,7 +539,7 @@ class PaintFrame:
                 if c == "canvas_cam"
                 else f"Current camera: {c}",
             }
-            for c in self.resized
+            for c in self.raw_rgbs
         ]
         metas.append(
             {

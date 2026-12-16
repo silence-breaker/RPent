@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import threading
 import time
+from collections.abc import Mapping
 from copy import deepcopy
 from dataclasses import replace
 from pathlib import Path
@@ -30,7 +31,14 @@ from components.tools.lento import state_format as sf
 from robots.robopaint.env_client import RoboPaintEnvClient
 from robots.robopaint.lento import observation as obs_mod
 from rpent.dashboard.events import DashboardEventSink
-from rpent.session import EnvState, ObservationRing, ObsFrame, SessionClock, StepRecord
+from rpent.session import (
+    EnvState,
+    ObservationRing,
+    ObsFrame,
+    SessionClock,
+    StepRecord,
+    VideoClip,
+)
 from rpent.tools import Toolkit, ToolResult, tool
 from rpent.tools.toolkit import ToolCancelled, ToolLimitExceeded
 from rpent.utils.logging import get_logger, get_output_dir
@@ -86,16 +94,36 @@ class LentoRoboPaintToolkit(Toolkit):
         observation_ring: ObservationRing | None = None,
         session_clock: SessionClock | None = None,
         owned_inference_context: Any = None,
+        micro_slice_steps: int = obs_mod.DEFAULT_MICRO_SLICE_STEPS,
+        video_fps: int = obs_mod.DEFAULT_VIDEO_FPS,
+        video_mode: Literal["mp4", "frames", "none"] = "mp4",
     ) -> None:
         if pointing_mode not in {"molmo", "none"}:
             raise ValueError(f"unsupported pointing_mode: {pointing_mode!r}")
         if pointing_mode == "molmo" and molmo_client is None:
             raise ValueError("pointing_mode='molmo' requires a molmo_client")
+        if type(micro_slice_steps) is not int or micro_slice_steps < 1:
+            raise ValueError("micro_slice_steps must be a positive integer")
+        if type(video_fps) is not int or video_fps < 1:
+            raise ValueError("video_fps must be a positive integer")
+        if video_mode not in {"mp4", "frames", "none"}:
+            raise ValueError(f"unsupported video_mode: {video_mode!r}")
         obs_mod.validate_service_cameras(env.spec())
         tpath, tsha, trgb = obs_mod.load_target_image(target_image)
         self._target_path = tpath
         self._target_sha256 = tsha
         self._target_rgb = trgb
+        self._target_png = sf.encode_png_bytes(trgb)
+        self._target_meta = {
+            "camera": "target",
+            "observation_id": obs_mod.ROBOPAINT_TARGET_OBSERVATION_ID,
+            "width": int(trgb.shape[1]),
+            "height": int(trgb.shape[0]),
+            "label": obs_mod.TARGET_IMAGE_LABEL,
+        }
+        self._micro_slice_steps = micro_slice_steps
+        self._video_fps = video_fps
+        self._video_mode = video_mode
         self._env = env
         self._task_id = task_id
         self._pointing_mode = pointing_mode
@@ -262,6 +290,34 @@ class LentoRoboPaintToolkit(Toolkit):
             st["step_idx"] = rec.step_idx
         return st
 
+    def _build_video_clips(
+        self,
+        videos: Mapping[str, Any] | None,
+        *,
+        fps: int,
+        num_frames: int = 0,
+        start_step: int = 0,
+        end_step: int = 0,
+        t_start: float = 0.0,
+        t_end: float = 0.0,
+    ) -> tuple[VideoClip, ...]:
+        if not videos:
+            return ()
+        return tuple(
+            VideoClip(
+                camera=str(cam),
+                mp4_bytes=bytes(raw),
+                fps=fps,
+                num_frames=num_frames,
+                start_step=start_step,
+                end_step=end_step,
+                t_start=t_start,
+                t_end=t_end,
+            )
+            for cam, raw in videos.items()
+            if isinstance(raw, (bytes, bytearray, memoryview)) and raw
+        )
+
     def _commit_prepared(
         self,
         prep: dict[str, Any],
@@ -269,8 +325,16 @@ class LentoRoboPaintToolkit(Toolkit):
         command: dict[str, Any],
         result: dict[str, Any] | None = None,
         elapsed_s: float = 0.0,
+        videos: Mapping[str, Any] | None = None,
+        clip_meta: Mapping[str, Any] | None = None,
+        motion_cursor: Mapping[str, Any] | None = None,
     ) -> StepRecord:
         arrays = prep["arrays"]
+        mp4_items = {
+            str(cam): bytes(raw)
+            for cam, raw in (videos or {}).items()
+            if isinstance(raw, (bytes, bytearray, memoryview)) and raw
+        }
         with self._state_lock:
             if result is not None:
                 self._refs.check_capacity(
@@ -283,16 +347,26 @@ class LentoRoboPaintToolkit(Toolkit):
                 elapsed_s=round(elapsed_s, 4),
                 extras={"task": self._task_instruction},
             ) as step:
-                for cam, img in prep["resized"].items():
-                    if self.state.save(f"{cam}.png", img) is None:
-                        raise OSError(f"failed to save {cam}.png")
+                if mp4_items:
+                    for cam, raw in mp4_items.items():
+                        if self.state.save(f"{cam}.mp4", raw) is None:
+                            raise OSError(f"failed to save {cam}.mp4")
+                else:
+                    for cam, rgb in prep["raw_rgbs"].items():
+                        if self.state.save(f"{cam}.png", rgb) is None:
+                            raise OSError(f"failed to save {cam}.png")
             rec = self.state.get(step)
             self._refs.clear(keep_step=step)
             self._refs.put_step(step, arrays)
             refs = self._refs.refs_for_step(
                 rec, ROBOPAINT_CAMERAS, extra_items=self._target_extra
             )
-            frame = obs_mod.PaintFrame(rec, prep["resized"], self._target_rgb)
+            frame = obs_mod.PaintFrame(
+                rec,
+                prep["raw_rgbs"],
+                self._target_rgb,
+                target_png=self._target_png,
+            )
             self._frame = frame
             robot = deepcopy(rec.state["robot"])
             if self._safety_bounds is None:
@@ -300,20 +374,37 @@ class LentoRoboPaintToolkit(Toolkit):
                 self._safety_bounds = obs_mod.derive_safety_bounds(
                     self._env.spec(), arrays, start_z_m=sz
                 )
-            metas, pngs = frame.images()
             st = self._build_state_dict(
                 obs_id=rec.state["observation_id"], robot=robot, refs=refs, rec=rec
             )
             eef = tuple(float(v) for v in robot["eef_position_world_m"])
             jnt = tuple(float(v) for v in robot["joint_positions_rad"])
+            cmeta = dict(clip_meta or {})
+            clips = self._build_video_clips(
+                mp4_items,
+                fps=int(cmeta.get("fps", self._video_fps)),
+                num_frames=int(cmeta.get("num_frames", 0)),
+                start_step=int(cmeta.get("start_step", 0)),
+                end_step=int(cmeta.get("end_step", 0)),
+                t_start=float(cmeta.get("t_start", 0.0)),
+                t_end=float(cmeta.get("t_end", 0.0)),
+            )
+            if clips:
+                imgs: tuple[bytes, ...] = (self._target_png,)
+                metas: tuple[dict[str, Any], ...] = (dict(self._target_meta),)
+            else:
+                meta_list, png_list = frame.images()
+                imgs, metas = tuple(png_list), tuple(meta_list)
             obs_frame = ObsFrame(
                 t=self._clock.now(),
-                images=tuple(pngs),
-                image_metas=tuple(metas),
+                images=imgs,
+                image_metas=metas,
                 state=st,
                 eef_pos=eef,
                 joint_pos=jnt,
                 frame_ref=None,
+                videos=clips,
+                motion_cursor=dict(motion_cursor or {}),
                 changed=True,
             )
             self._obs_ring.push(obs_frame, apply_gate=False)
@@ -491,6 +582,9 @@ class LentoRoboPaintToolkit(Toolkit):
         motion = dict(result["_motion"])
         status: dict[str, Any] | None = None
         started = motion.pop("_started")
+        last_res = motion.pop("_submit_result", None)
+        clip_meta = motion.pop("_clip_meta", None)
+        cursor = motion.pop("_motion_cursor", None)
         prev = self._frame.record.state["observation_id"]
         interrupted = motion["status"] == "interrupted"
         if not interrupted:
@@ -502,11 +596,17 @@ class LentoRoboPaintToolkit(Toolkit):
             motion.update(status="infrastructure_error", error=err)
 
         try:
-            prep = obs_mod.prepare_step_capture(
+            val_depth = self._pointing_mode == "molmo"
+            prep = obs_mod.prepare_step_from_result(
                 self._env,
+                last_res,
                 task_id=self._task_id,
-                validate_depth=self._pointing_mode == "molmo",
+                validate_depth=val_depth,
             )
+            if prep is None:
+                prep = obs_mod.prepare_step_capture(
+                    self._env, task_id=self._task_id, validate_depth=val_depth
+                )
             motion.update(
                 observation_id=prep["state"]["observation_id"],
                 elapsed_s=time.perf_counter() - started,
@@ -522,7 +622,13 @@ class LentoRoboPaintToolkit(Toolkit):
                         f"post-motion status query failed: {type(exc).__name__}: {exc}"
                     )
             self._commit_prepared(
-                prep, command=command, result=motion, elapsed_s=elapsed_s
+                prep,
+                command=command,
+                result=motion,
+                elapsed_s=elapsed_s,
+                videos=getattr(last_res, "video", None),
+                clip_meta=clip_meta,
+                motion_cursor=cursor,
             )
         except Exception as exc:
             motion["observation_id"] = prev
@@ -559,7 +665,10 @@ class LentoRoboPaintToolkit(Toolkit):
         with self._state_lock:
             if self._ring_cache_valid:
                 snap = self._obs_ring.snapshot(now_t=self._clock.now())
-                if snap is not None and snap.frame.images:
+                if (
+                    snap is not None
+                    and len(snap.frame.images) == len(ROBOPAINT_CAMERAS) + 1
+                ):
                     return list(snap.frame.image_metas), list(snap.frame.images)
             return self._frame.images()
 
@@ -768,9 +877,104 @@ class LentoRoboPaintToolkit(Toolkit):
         if point is not None:
             payload["grounding"] = point
         self._ring_cache_valid = False
+        groups = self._env.spec()["proprio_groups"]
+        ts, tc = int(groups["tcp_pose"][0]), int(groups["tcp_pose"][1])
+        js, jc = int(groups["joint_pos"][0]), int(groups["joint_pos"][1])
+        slice_t0 = [self._clock.now()]
+        cum_rows = [0]
+        final_clip_meta: list[dict[str, Any]] = [{}]
+        last_cursor: list[dict[str, Any]] = [{}]
+
+        def _on_slice(chunk: dict[str, Any]) -> None:
+            t_now = self._clock.now()
+            t_start = slice_t0[0]
+            slice_t0[0] = t_now
+            s_rows = int(chunk.get("slice_rows", 0))
+            ex_rows = int(chunk.get("executed_rows", s_rows))
+            start_step = cum_rows[0]
+            end_step = int(chunk.get("total_executed_rows", start_step + ex_rows))
+            cum_rows[0] = end_step
+            stopped = chunk.get("stopped")
+            rem = 0 if stopped is not None else int(chunk.get("remaining_rows", 0))
+            cursor = {
+                "action": action,
+                "slice_index": int(chunk.get("slice_index", 0)),
+                "slice_count": int(chunk.get("slice_count", 1)),
+                "executed_rows": end_step,
+                "remaining_rows": rem,
+                "remaining_s": round(rem / obs_mod.CONTROL_HZ, 4),
+                "stopped": stopped,
+            }
+            last_cursor[0] = cursor
+            fps = int(chunk.get("fps", self._video_fps))
+            frame_rows = ex_rows if stopped is not None else s_rows
+            nframes = (
+                max(1, round(frame_rows * fps / obs_mod.CONTROL_HZ))
+                if frame_rows
+                else 0
+            )
+            cmeta = {
+                "fps": fps,
+                "num_frames": nframes,
+                "start_step": start_step,
+                "end_step": end_step,
+                "t_start": t_start,
+                "t_end": t_now,
+            }
+            final_clip_meta[0] = cmeta
+            if rem <= 0 or stopped is not None:
+                return
+            clips = self._build_video_clips(chunk.get("videos"), **cmeta)
+            if not clips:
+                return
+            prop = chunk.get("proprio_now")
+            eef: tuple[float, ...] | None = None
+            jnt: tuple[float, ...] | None = None
+            rec = self._frame.record
+            robot_slice = deepcopy(rec.state["robot"])
+            if prop is not None and len(prop) >= max(ts + tc, js + jc):
+                tcp = prop[ts : ts + tc]
+                eef = tuple(float(v) for v in tcp[:3])
+                jnt = tuple(float(v) for v in prop[js : js + jc])
+                robot_slice["eef_position_world_m"] = list(eef)
+                robot_slice["eef_quaternion_xyzw"] = [
+                    float(tcp[v]) for v in (4, 5, 6, 3)
+                ]
+                robot_slice["joint_positions_rad"] = list(jnt)
+            refs = self._refs.refs_for_step(
+                rec, ROBOPAINT_CAMERAS, extra_items=self._target_extra
+            )
+            st = self._build_state_dict(
+                obs_id=rec.state["observation_id"], robot=robot_slice, refs=refs
+            )
+            self._obs_ring.push(
+                ObsFrame(
+                    t=t_now,
+                    images=(self._target_png,),
+                    image_metas=(dict(self._target_meta),),
+                    state=st,
+                    eef_pos=eef,
+                    joint_pos=jnt,
+                    videos=clips,
+                    motion_cursor=cursor,
+                    changed=True,
+                ),
+                apply_gate=False,
+            )
+
         try:
-            prim, native_args, ex = obs_mod.execute_ee_pose_motion(
-                self._env, primitive=action, path=path, cameras=ROBOPAINT_CAMERAS
+            prim, native_args, ex, last_res = (
+                obs_mod.execute_ee_pose_motion_with_result(
+                    self._env,
+                    primitive=action,
+                    path=path,
+                    cameras=ROBOPAINT_CAMERAS,
+                    micro_slice_steps=self._micro_slice_steps,
+                    video_mode=self._video_mode,
+                    video_fps=self._video_fps,
+                    on_slice=_on_slice,
+                    check_cancel=self.raise_if_cancelled,
+                )
             )
             if self.has_act_step_observer:
                 ev = {
@@ -785,9 +989,17 @@ class LentoRoboPaintToolkit(Toolkit):
                 native_tool=prim,
                 native_arguments=native_args,
                 execution=ex,
+                _submit_result=last_res,
+                _clip_meta=final_clip_meta[0],
+                _motion_cursor=last_cursor[0],
             )
         except ToolCancelled as exc:
-            payload.update(status="interrupted", error=str(exc))
+            payload.update(
+                status="interrupted",
+                error=str(exc),
+                _clip_meta=final_clip_meta[0],
+                _motion_cursor=last_cursor[0],
+            )
         except Exception as exc:
             payload.update(
                 status="infrastructure_error", error=f"{type(exc).__name__}: {exc}"

@@ -49,7 +49,7 @@ from rpent.inference import GrounderClient, InferenceConfig, build_inference_con
 from rpent.prompt.stateless_code import STATELESS_RULES
 from rpent.robots import get_robot_spec
 from rpent.robots.robot_spec import RunConfig
-from rpent.session import ObservationRing, SessionClock
+from rpent.session import ObservationRing, SessionClock, VideoClip
 from rpent.stateless import (
     FULL_FEEDBACK_LAYOUT,
     ApiStatelessBackend,
@@ -58,7 +58,7 @@ from rpent.stateless import (
     StatelessCodeLoop,
     WorkspaceBounds,
 )
-from rpent.tools.toolkit import ToolCancelled
+from rpent.tools.toolkit import ToolCancelled, current_tool_operation
 from rpent.utils import logging as rpent_logging
 
 _CAMS = obs_mod.ROBOPAINT_CAMERAS
@@ -865,3 +865,214 @@ def test_remaining_grading_rollback_and_edge_branches(
         json.loads((out / "result.json").read_text())["termination_reason"]
         == "cancelled"
     )
+
+
+def test_micro_slice_video_streaming_zero_rpc_and_mid_stroke_cancel(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path_rows = obs_mod.build_ee_pose_trajectory(
+        start_xyz=[0.22, 0.0, 0.15],
+        start_quaternion_xyzw=[0.0, 0.0, 0.0, 1.0],
+        primitive="move_delta",
+        dxyz=(0.02, 0.0, 0.0),
+        max_steps=10,
+    )
+    assert len(path_rows) == 10
+    merged = obs_mod.slice_ee_pose_trajectory(path_rows, micro_slice_steps=8)
+    assert [len(s) for s in merged] == [10]
+    split = obs_mod.slice_ee_pose_trajectory(path_rows, micro_slice_steps=4)
+    assert [len(s) for s in split] == [4, 6]
+    assert [
+        len(s)
+        for s in obs_mod.slice_ee_pose_trajectory(path_rows[:3], micro_slice_steps=8)
+    ] == [3]
+    with pytest.raises(ValueError, match="micro_slice_steps"):
+        obs_mod.slice_ee_pose_trajectory(path_rows, micro_slice_steps=0)
+
+    class _VideoFakeRcb(_FakeRcbClient):
+        def __init__(self) -> None:
+            super().__init__()
+            self.submit_calls: list[dict[str, Any]] = []
+            self.cancel_hook: Any = None
+
+        def submit(self, action_type: str, actions: Any, **kw: Any) -> SimpleNamespace:
+            assert action_type == "ee_pose"
+            rows = np.asarray(actions, float)
+            self.submit_calls.append(
+                {
+                    "rows": len(rows),
+                    "cameras": tuple(kw.get("cameras") or ()),
+                    "video": kw.get("video"),
+                    "video_fps": kw.get("video_fps"),
+                    "depth": kw.get("depth"),
+                }
+            )
+            if self.cancel_hook is not None:
+                self.cancel_hook(len(self.submit_calls))
+            self.steps += len(rows)
+            self.tcp = [float(v) for v in rows[-1]]
+            cams = tuple(kw.get("cameras") or _CAMS)
+            rgb = np.full((8, 8, 3), 210, np.uint8)
+            depth = np.full((8, 8), 0.30, np.float32)
+            meta = {
+                "episode": "ep-test",
+                "calls": len(self.submit_calls) + self.obs_calls,
+                "control_steps": self.steps,
+                "executed_rows": len(rows),
+                "control_steps_chunk": len(rows) * 2,
+                "proprio": {"now": self.joints + self.tcp},
+                "cameras": {},
+            }
+            vids = {
+                c: f"mp4-{c}-{len(rows)}".encode()
+                for c in cams
+                if c in obs_mod.DEFAULT_VIDEO_CAMERAS
+            }
+            return SimpleNamespace(
+                stopped=None,
+                meta=meta,
+                last=dict.fromkeys(cams, rgb),
+                last_depth=dict.fromkeys(cams, depth)
+                if kw.get("depth") == "last"
+                else {},
+                video=vids,
+            )
+
+    target = _bind(tmp_path / "run1", monkeypatch)
+    vclient = _VideoFakeRcb()
+    tk = LentoRoboPaintToolkit(
+        env=RoboPaintEnvClient(client=vclient),
+        target_image=target,
+        dashboard_events=NullDashboardEventSink(),
+        pointing_mode="none",
+        state_output_dir=tmp_path / "tk1",
+        micro_slice_steps=4,
+        video_fps=10,
+    )
+    assert vclient.obs_calls == 1
+    res = _act(tk, "move_delta", dxyz=(0.01, 0.0, 0.0), max_steps=10)
+    assert res["result"]["status"] == "completed"
+    # Full 4-cam RGB-D + control_steps in last slice skips post-motion get_obs() RPC.
+    assert vclient.obs_calls == 1
+    assert len(vclient.submit_calls) == 2
+    assert vclient.submit_calls[0]["cameras"] == ("canvas_cam", "scene_cam")
+    assert vclient.submit_calls[0]["depth"] == "none"
+    assert vclient.submit_calls[0]["video"] == "mp4"
+    assert vclient.submit_calls[0]["video_fps"] == 10
+    assert vclient.submit_calls[1]["cameras"] == obs_mod.ROBOPAINT_CAMERAS
+    assert vclient.submit_calls[1]["depth"] == "last"
+    frames = tk.observation_ring.latest(2)
+    assert len(frames) == 2
+    assert all(isinstance(c, VideoClip) for f in frames for c in f.videos)
+    assert all(
+        f.images == (tk._target_png,) and f.image_metas[0]["camera"] == "target"
+        for f in frames
+    )
+    assert frames[0].motion_cursor["executed_rows"] == 4
+    assert frames[0].motion_cursor["remaining_rows"] == 6
+    assert frames[1].motion_cursor["executed_rows"] == 10
+    assert frames[1].motion_cursor["remaining_rows"] == 0
+    assert frames[1].state["observation_id"] == res["result"]["observation_id"]
+    assert frames[1].state["actions_executed"] == 1
+    assert "robot" in frames[1].state and len(frames[1].state["observation_refs"]) >= 1
+    assert any((tmp_path / "tk1").rglob("canvas_cam.mp4"))
+    # PaintFrame defers 512x512 PIL resize and PNG encoding until observe()/snapshot.
+    assert "resized" not in tk._frame.__dict__
+    snaps, snap_bytes = tk.snapshot_observation_images()
+    assert snaps[0]["camera"] == "canvas_cam" and len(snap_bytes) == 5
+    assert tk._frame._pngs[-1] is tk._target_png
+    assert "resized" in tk._frame.__dict__
+
+    # Single-row slice upgrades video='mp4' to 'both' so decoder stays valid.
+    res_one = _act(tk, "move_delta", dxyz=(0.005, 0.0, 0.0), max_steps=1)
+    assert res_one["result"]["status"] == "completed"
+    assert vclient.submit_calls[-1]["video"] == "both"
+
+    # Mid-stroke ToolCancelled fires before second slice via check_cancel.
+    vclient2 = _VideoFakeRcb()
+    tk2 = LentoRoboPaintToolkit(
+        env=RoboPaintEnvClient(client=vclient2),
+        target_image=target,
+        dashboard_events=NullDashboardEventSink(),
+        pointing_mode="none",
+        state_output_dir=tmp_path / "tk2",
+        micro_slice_steps=4,
+    )
+
+    def _cancel_on_first(call_idx: int) -> None:
+        if call_idx == 1:
+            op = current_tool_operation()
+            assert op is not None
+            op.cancel_event.set()
+
+    vclient2.cancel_hook = _cancel_on_first
+    cancel_res = tk2.execute_tool(
+        "move_delta", {"dxyz": (0.01, 0.0, 0.0), "max_steps": 10}
+    )
+    assert cancel_res.data["code"] == "tool_cancelled"
+    assert cancel_res.execution_uncertain is False
+    assert len(vclient2.submit_calls) == 1
+    assert not tk2.is_state_unknown
+    tk.close()
+    tk2.close()
+
+
+def test_video_stopped_slice_and_cli_validation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = _bind(tmp_path, monkeypatch)
+    spec, args = _parse_cli(
+        target, pointing_mode="none", micro_slice_steps=6, video_fps=12
+    )
+    cfg = spec.parse_config(args)
+    assert cfg.task_desc["micro_slice_steps"] == 6
+    assert cfg.task_desc["video_fps"] == 12
+    for kw in ({"micro_slice_steps": 0}, {"video_fps": 0}):
+        _, bad_args = _parse_cli(target, pointing_mode="none", **kw)
+        with pytest.raises(ValueError):
+            spec.validate_args(bad_args)
+    for idx, bad_tk_kw in enumerate(
+        ({"micro_slice_steps": 0}, {"video_fps": 0}, {"video_mode": "invalid"})
+    ):
+        with pytest.raises(ValueError):
+            LentoRoboPaintToolkit(
+                env=RoboPaintEnvClient(client=_FakeRcbClient()),
+                target_image=target,
+                dashboard_events=NullDashboardEventSink(),
+                pointing_mode="none",
+                state_output_dir=tmp_path / f"bad_{idx}",
+                **bad_tk_kw,
+            )
+
+    stopped_cli = _FakeRcbClient()
+    stopped_cli.submit_hook = lambda rows: SimpleNamespace(
+        stopped="collision",
+        meta={
+            "executed_rows": 1,
+            "control_steps_chunk": 2,
+            "proprio": {"now": stopped_cli.joints + stopped_cli.tcp},
+        },
+        video={"canvas_cam": b"clip"},
+    )
+    tk = LentoRoboPaintToolkit(
+        env=RoboPaintEnvClient(client=stopped_cli),
+        target_image=target,
+        dashboard_events=NullDashboardEventSink(),
+        pointing_mode="none",
+        state_output_dir=tmp_path / "stop_tk",
+        micro_slice_steps=4,
+    )
+    res = _act(tk, "move_delta", dxyz=(0.01, 0.0, 0.0), max_steps=10)
+    assert res["result"]["status"] == "execution_failed"
+    assert res["result"]["execution"]["stopped"] == "collision"
+    ring_frames = tk.observation_ring.latest(4)
+    assert len(ring_frames) == 2
+    newest = ring_frames[-1]
+    assert newest.motion_cursor["stopped"] == "collision"
+    assert newest.motion_cursor["executed_rows"] == 1
+    assert newest.motion_cursor["remaining_rows"] == 0
+    assert newest.motion_cursor["remaining_s"] == 0.0
+    assert newest.images == (tk._target_png,)
+    assert newest.image_metas[0]["camera"] == "target"
+    assert newest.state["observation_id"] == res["result"]["observation_id"]
+    tk.close()

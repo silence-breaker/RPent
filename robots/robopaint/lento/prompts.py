@@ -31,11 +31,13 @@ _BASE_BODY = (
     + "\n\nRobot backend: RoboPaint Franka Panda with a fixed brush/pen tool.\n"
     "Stream brush-tip poses with move_pose/move_delta via eai-standard /submit ee_pose "
     "at 20 Hz (world meters, xyzw rotations; the service receives wxyz). Each motion "
-    "linearly interpolates position and SLERPs orientation for max_steps (<= 200, 10 s). "
-    "There is no gripper, native success signal, or collision checker; finish ends the "
-    "agent phase for episode grading. Probe contact on practice_cam first because the "
-    "main sheet is irreversible. Lift between strokes and avoid hatching fills.\n"
-    "Public 512x512 RGB views: canvas_cam, scene_cam, side_cam, practice_cam, plus "
+    "linearly interpolates position and SLERPs orientation for max_steps (<= 200, 10 s), "
+    "streamed in micro-sliced MP4 video chunks (canvas_cam, scene_cam) alongside the "
+    "static target reference image. There is no gripper, native success signal, or "
+    "collision checker; finish ends the agent phase for episode grading. Probe contact "
+    "on practice_cam first because the main sheet is irreversible. Lift between strokes "
+    "and avoid hatching fills.\n"
+    "Public 512x512 views: canvas_cam, scene_cam, side_cam, practice_cam, plus "
     "target (original PNG; native arrays via data.read())."
 )
 
