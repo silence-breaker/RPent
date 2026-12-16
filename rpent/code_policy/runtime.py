@@ -35,9 +35,9 @@ MAX_STARTUP_DIAGNOSTIC_BYTES = 4096
 class _State(enum.Enum):
     IDLE = "idle"
     RUNNING = "running"
-    # Interrupted while a cell runs; becomes STOPPED once ``execute`` drains it.
+    # Hard-interrupted while a cell runs; becomes STOPPED once ``execute`` drains it.
     STOPPING = "stopping"
-    # Interrupted and drained; ``resume`` starts a fresh namespace.
+    # Hard-interrupted and drained; ``resume`` starts a fresh namespace.
     STOPPED = "stopped"
     CLOSED = "closed"
 
@@ -45,11 +45,13 @@ class _State(enum.Enum):
 class CodeSession:
     """Own a Python namespace in a separate, cancellable process.
 
-    Dispatch runs synchronously in ``execute``'s caller. Every interruption kills
-    Python and calls ``on_interrupt`` once outside the session lock; the callback
-    may wait for host operations to drain. ``execute`` returns only after the
-    in-flight dispatch finishes. Killing Python does not stop a physical robot.
-    Dispatch returns None to end the cell and reap the worker after task finish.
+    Dispatch runs synchronously in ``execute``'s caller. Hard interruptions
+    (``cancel`` / cell timeout) kill Python and call ``on_interrupt`` once
+    outside the session lock. Soft observer replanning
+    (``interrupt_cell_for_replan``) fires ``on_interrupt`` out-of-band and
+    delivers an in-band ``ObserverInterrupt`` over the worker protocol so the
+    worker preserves its persistent namespace unless a CPU-wedged cell fails
+    to drain within ``grace_timeout_s``.
     """
 
     def __init__(
@@ -59,8 +61,19 @@ class CodeSession:
         dispatch: Callable[[str, dict[str, Any]], dict[str, Any] | None],
         workspace: Path,
         on_interrupt: Callable[[], None] | None = None,
+        data_tools: dict[str, list[str]] | None = None,
+        data_prefix: str = "data_",
+        finish_any_tool: bool = False,
     ) -> None:
         self._tools = frozenset(tools)
+        self._data_tools = {
+            str(key): list(params) for key, params in (data_tools or {}).items()
+        }
+        self._data_prefix = data_prefix
+        self._data_tool_names = frozenset(
+            f"{self._data_prefix}{name}" for name in self._data_tools
+        )
+        self._finish_any_tool = bool(finish_any_tool)
         self._dispatch = dispatch
         self._workspace = Path(workspace).resolve()
         self._on_interrupt = on_interrupt
@@ -69,7 +82,13 @@ class CodeSession:
         self._process: subprocess.Popen[bytes] | None = None
         self._interruption: str | None = None
         self._timed_out = False
+        self._observer_interrupted = False
+        self._soft_interrupt_reason: str | None = None
+        self._grace_timer: threading.Timer | None = None
+        self._cell_completing = False
         self._cell = 0
+        self._control_epoch = 0
+        self._namespace_epoch = 0
         self._draining = False
         self._drain_thread: int | None = None
         self._drain_error: BaseException | None = None
@@ -79,6 +98,27 @@ class CodeSession:
         """Return the current cell number used by source and result artifacts."""
         with self._condition:
             return self._cell
+
+    @property
+    def control_epoch(self) -> int:
+        """Return the monotonically increasing control generation counter."""
+        with self._condition:
+            return self._control_epoch
+
+    @property
+    def namespace_epoch(self) -> int:
+        """Return how many times the worker namespace has been reset."""
+        with self._condition:
+            return self._namespace_epoch
+
+    @property
+    def soft_interrupted(self) -> bool:
+        """Whether an in-band observer interrupt is active for the running cell."""
+        with self._condition:
+            return (
+                self._state is _State.RUNNING
+                and self._soft_interrupt_reason is not None
+            )
 
     def _start(self, diagnostics_path: Path) -> tuple[subprocess.Popen[bytes], int]:
         # Called under the state lock so cancel cannot miss a newly started worker.
@@ -98,38 +138,11 @@ class CodeSession:
         self._process = process
         return process, offset
 
-    def _interrupt(
-        self,
-        reason: str,
-        *,
-        timeout: bool = False,
-        cell: int | None = None,
-        raise_error: bool = False,
-    ) -> None:
-        with self._condition:
-            if timeout and (self._state is not _State.RUNNING or cell != self._cell):
-                return
-            if self._state is _State.RUNNING:
-                self._state = _State.STOPPING
-            elif self._state is _State.IDLE:
-                self._state = _State.STOPPED
-            else:
-                if not timeout and self._drain_thread != threading.get_ident():
-                    self._condition.wait_for(lambda: not self._draining)
-                    if raise_error and self._drain_error is not None:
-                        raise self._drain_error
-                return
-            self._interruption = reason
-            self._timed_out = timeout
-            if self._process is not None and self._process.poll() is None:
-                self._process.kill()
-            if self._on_interrupt is None:
-                return
-            self._draining = True
-            self._drain_thread = threading.get_ident()
-            self._drain_error = None
+    def _run_on_interrupt(self, *, raise_error: bool) -> None:
+        """Invoke ``self._on_interrupt`` outside the lock with drain tracking."""
         error: BaseException | None = None
         try:
+            assert self._on_interrupt is not None
             self._on_interrupt()
         except BaseException as exc:
             error = exc
@@ -142,20 +155,135 @@ class CodeSession:
                 self._drain_thread = None
                 self._condition.notify_all()
 
+    def _interrupt(
+        self,
+        reason: str,
+        *,
+        timeout: bool = False,
+        cell: int | None = None,
+        raise_error: bool = False,
+    ) -> None:
+        grace_timer: threading.Timer | None = None
+        with self._condition:
+            if timeout and (self._state is not _State.RUNNING or cell != self._cell):
+                return
+            if self._state is _State.RUNNING:
+                self._state = _State.STOPPING
+                self._control_epoch += 1
+            elif self._state is _State.IDLE:
+                self._state = _State.STOPPED
+                self._control_epoch += 1
+                if self._process is not None:
+                    self._namespace_epoch += 1
+            else:
+                if not timeout and self._drain_thread != threading.get_ident():
+                    self._condition.wait_for(lambda: not self._draining)
+                    if raise_error and self._drain_error is not None:
+                        raise self._drain_error
+                return
+            self._interruption = reason
+            self._timed_out = timeout
+            self._observer_interrupted = False
+            self._soft_interrupt_reason = None
+            grace_timer = self._grace_timer
+            self._grace_timer = None
+            if self._process is not None and self._process.poll() is None:
+                self._process.kill()
+            if self._on_interrupt is None:
+                if grace_timer is not None:
+                    grace_timer.cancel()
+                return
+            if self._draining and self._drain_thread != threading.get_ident():
+                self._condition.wait_for(lambda: not self._draining)
+            self._draining = True
+            self._drain_thread = threading.get_ident()
+            self._drain_error = None
+        if grace_timer is not None:
+            grace_timer.cancel()
+        self._run_on_interrupt(raise_error=raise_error)
+
+    def _escalate_soft_interrupt(self, cell: int, reason: str) -> None:
+        """Hard-kill a CPU-wedged worker that failed to drain a soft interrupt."""
+        with self._condition:
+            if self._state is not _State.RUNNING or self._cell != cell:
+                return
+            if self._soft_interrupt_reason is None:
+                return
+            self._state = _State.STOPPING
+            self._interruption, self._timed_out = reason, False
+            self._observer_interrupted, self._grace_timer = True, None
+            if self._process is not None and self._process.poll() is None:
+                self._process.kill()
+            self._condition.notify_all()
+
+    def interrupt_cell_for_replan(
+        self,
+        reason: str,
+        *,
+        cell: int | None = None,
+        epoch: int | None = None,
+        grace_timeout_s: float = 1.0,
+    ) -> bool:
+        """Request a lossless in-band ``ObserverInterrupt`` on the active cell.
+
+        Fires ``on_interrupt`` out-of-band, then delivers an in-band interrupt
+        so the REPL namespace survives unless CPU-wedged past ``grace_timeout_s``.
+        """
+        if not math.isfinite(grace_timeout_s) or grace_timeout_s <= 0:
+            raise ValueError("grace_timeout_s must be positive and finite")
+        run_cb = False
+        with self._condition:
+            stale = (
+                self._state is not _State.RUNNING
+                or self._cell_completing
+                or self._soft_interrupt_reason is not None
+                or (cell is not None and cell != self._cell)
+                or (epoch is not None and epoch != self._control_epoch)
+            )
+            if stale:
+                return False
+            target_cell = self._cell
+            self._soft_interrupt_reason = self._interruption = reason
+            self._observer_interrupted = True
+            self._control_epoch += 1
+            if self._on_interrupt is not None:
+                self._draining = run_cb = True
+                self._drain_thread, self._drain_error = threading.get_ident(), None
+        if run_cb:
+            self._run_on_interrupt(raise_error=False)
+        with self._condition:
+            still_running = (
+                self._state is _State.RUNNING
+                and not self._cell_completing
+                and self._cell == target_cell
+                and self._soft_interrupt_reason is not None
+            )
+            if still_running:
+                t = threading.Timer(
+                    grace_timeout_s,
+                    self._escalate_soft_interrupt,
+                    (target_cell, reason),
+                )
+                t.daemon = True
+                self._grace_timer = t
+                t.start()
+        return True
+
     def _raise_if_interrupted(self) -> None:
         with self._condition:
             if self._state is not _State.RUNNING:
                 raise RuntimeError(self._interruption)
 
     def execute(self, code: str, *, timeout_s: float) -> dict[str, Any]:
-        """Execute a cell, retaining variables until cancellation or closure.
+        """Execute a cell, retaining variables until hard cancellation or closure.
 
         Args:
             code: Python source, limited to 64 KiB of UTF-8.
             timeout_s: Positive wall-clock budget including host tool calls.
 
         Returns:
-            Captured output, exception details and elapsed time.
+            Captured output, exception details, interrupt flags, epochs, and
+            elapsed time.
         """
         if not isinstance(code, str) or len(code.encode("utf-8")) > MAX_SOURCE_BYTES:
             raise ValueError("Python source must be a string no larger than 64 KiB")
@@ -176,7 +304,12 @@ class CodeSession:
             if process is None:
                 process, startup_offset = self._start(diagnostics_path)
             self._state = _State.RUNNING
+            self._cell_completing = False
+            self._observer_interrupted = False
+            self._soft_interrupt_reason = None
+            self._grace_timer = None
             self._cell += 1
+            self._control_epoch += 1
             cell = self._cell
         filename = f"cell_{cell:06d}.py"
         timer = threading.Timer(
@@ -187,7 +320,14 @@ class CodeSession:
         )
         timer.daemon = True
         timer.start()
-        result: dict[str, Any] = {"stdout": "", "stderr": "", "exception": None}
+        result: dict[str, Any] = {
+            "stdout": "",
+            "stderr": "",
+            "exception": None,
+            "interrupted": False,
+            "observer_interrupted": False,
+            "reason": None,
+        }
         finished = False
         try:
             (self._workspace / filename).write_text(code, encoding="utf-8")
@@ -209,16 +349,18 @@ class CodeSession:
                     raise RuntimeError(message) from exc
                 if ready.get("kind") != "ready":
                     raise ValueError("Expected Python worker startup confirmation")
-            process.stdin.write(
-                encode_message(
-                    {
-                        "kind": "execute",
-                        "code": code,
-                        "filename": filename,
-                        "tools": sorted(self._tools),
-                    }
-                )
-            )
+            execute_payload: dict[str, Any] = {
+                "kind": "execute",
+                "code": code,
+                "filename": filename,
+                "tools": sorted(self._tools),
+            }
+            if self._data_tools:
+                execute_payload["data_tools"] = self._data_tools
+                execute_payload["data_prefix"] = self._data_prefix
+            if self._finish_any_tool:
+                execute_payload["finish_any_tool"] = True
+            process.stdin.write(encode_message(execute_payload))
             process.stdin.flush()
             while True:
                 message = read_message(process.stdout)
@@ -231,7 +373,10 @@ class CodeSession:
                 response = self._call(message)
                 if response is None:
                     finished = True
-                    result.update(stdout=message["stdout"], stderr=message["stderr"])
+                    result.update(
+                        stdout=message.get("stdout", ""),
+                        stderr=message.get("stderr", ""),
+                    )
                     break
                 process.stdin.write(response)
                 process.stdin.flush()
@@ -246,42 +391,92 @@ class CodeSession:
             self._interrupt("Python worker failed; namespace was discarded")
             raise
         finally:
+            with self._condition:
+                self._cell_completing = True
+                grace_timer = self._grace_timer
+                self._grace_timer = None
             timer.cancel()
             timer.join()
+            if grace_timer is not None:
+                grace_timer.cancel()
+                grace_timer.join()
+            with self._condition:
+                if self._draining and self._drain_thread != threading.get_ident():
+                    self._condition.wait_for(lambda: not self._draining)
             if finished:
                 process.kill()
                 self._reap(process)
             with self._condition:
-                interrupted = self._state is _State.STOPPING
+                hard_interrupted = self._state is _State.STOPPING
                 interruption, timed_out = self._interruption, self._timed_out
-                if not interrupted:
+                obs_int, soft_reason = (
+                    self._observer_interrupted,
+                    self._soft_interrupt_reason,
+                )
+                self._soft_interrupt_reason = None
+                if not hard_interrupted:
                     self._state = _State.IDLE
+                    self._cell_completing = self._observer_interrupted = False
+                    self._interruption = None
                     self._condition.notify_all()
-            if interrupted:
-                if timed_out or interruption.startswith("Python execution cancelled"):
+            if hard_interrupted:
+                is_cancel = interruption is not None and interruption.startswith(
+                    "Python execution cancelled"
+                )
+                if obs_int:
                     result["exception"] = {
-                        "type": "TimeoutError" if timed_out else "InterruptedError",
+                        "type": "ObserverInterrupt",
+                        "message": interruption,
+                        "traceback": "",
+                    }
+                elif timed_out or is_cancel:
+                    etype = "TimeoutError" if timed_out else "InterruptedError"
+                    result["exception"] = {
+                        "type": etype,
                         "message": interruption,
                         "traceback": "",
                     }
                 if not finished:
                     self._reap(process)
                 with self._condition:
-                    self._state = _State.STOPPED
+                    self._state, self._cell_completing = _State.STOPPED, False
+                    self._namespace_epoch += 1
                     self._condition.notify_all()
+            with self._condition:
+                c_ep, ns_ep = self._control_epoch, self._namespace_epoch
+            soft_int = (not hard_interrupted) and (
+                soft_reason is not None or bool(result.get("observer_interrupted"))
+            )
+            interrupted = hard_interrupted or soft_int
+            is_obs = (hard_interrupted and obs_int) or soft_int
+            reason_out = (
+                interruption
+                if hard_interrupted
+                else (soft_reason or result.get("reason"))
+            )
             result.update(
                 interrupted=interrupted,
-                timed_out=interrupted and timed_out,
-                namespace_reset=interrupted,
+                observer_interrupted=is_obs,
+                timed_out=hard_interrupted and timed_out,
+                namespace_reset=hard_interrupted,
+                reason=reason_out,
                 cell=cell,
+                control_epoch=c_ep,
+                namespace_epoch=ns_ep,
                 source_file=filename,
                 elapsed_s=time.monotonic() - started,
             )
         return result
 
     def _call(self, message: dict[str, Any]) -> bytes | None:
+        with self._condition:
+            soft_reason = self._soft_interrupt_reason
+        if soft_reason is not None:
+            self._raise_if_interrupted()
+            return encode_message({"kind": "interrupt", "reason": soft_reason})
+
         name, arguments = message.get("name"), message.get("arguments")
-        if name not in self._tools:
+        if name not in self._tools and name not in self._data_tool_names:
             raise ValueError(f"Unregistered Python tool: {name}")
         if not isinstance(arguments, dict):
             raise ValueError("Python tool arguments must be an object")
@@ -297,6 +492,10 @@ class CodeSession:
                 {"kind": "return", "error": f"{type(exc).__name__}: {exc}"}
             )
         self._raise_if_interrupted()
+        with self._condition:
+            soft_reason = self._soft_interrupt_reason
+        if soft_reason is not None:
+            return encode_message({"kind": "interrupt", "reason": soft_reason})
         return response
 
     def cancel(self) -> None:
@@ -320,7 +519,7 @@ class CodeSession:
                 self._process = None
 
     def resume(self) -> None:
-        """Start a fresh namespace after a drained interruption."""
+        """Start a fresh namespace after a drained hard interruption."""
         with self._condition:
             if self._draining or self._state in (
                 _State.RUNNING,
@@ -338,6 +537,8 @@ class CodeSession:
                 self._state = _State.IDLE
                 self._interruption = None
                 self._timed_out = False
+                self._observer_interrupted = False
+                self._soft_interrupt_reason = None
                 self._drain_error = None
 
     def close(self) -> None:
@@ -346,6 +547,8 @@ class CodeSession:
             self.cancel()
         finally:
             with self._condition:
+                grace_timer = self._grace_timer
+                self._grace_timer = None
                 self._condition.wait_for(
                     lambda: (
                         not self._draining
@@ -354,5 +557,7 @@ class CodeSession:
                 )
                 self._state = _State.CLOSED
                 process = self._process
+            if grace_timer is not None:
+                grace_timer.cancel()
             if process is not None:
                 self._reap(process)

@@ -44,7 +44,7 @@ logger = get_logger("toolkit")
 
 if TYPE_CHECKING:
     from rpent.memory.manager import MemoryManager
-    from rpent.session import EnvState, StepRecord
+    from rpent.session import EnvState, ObservationRing, SessionClock, StepRecord
     from rpent.utils.mcp_servers import McpServerSpec
 
 
@@ -213,6 +213,7 @@ class Toolkit:
         self._memory = memory
         self._action_model_available = action_model_available
         self._scheduler = _Scheduler()
+        self._act_step_observer: Callable[[Mapping[str, Any]], None] | None = None
         self._register_common_tools()
 
     # ------------------------------------------------------------------
@@ -367,9 +368,13 @@ class Toolkit:
             )
 
     @contextmanager
-    def tool_operation(self, *, readonly: bool) -> Iterator[None]:
+    def tool_operation(
+        self, *, readonly: bool, count_tool_call: bool = True
+    ) -> Iterator[None]:
         """Schedule an adapter-owned tool under the same budget and cancellation."""
-        operation = self._scheduler.acquire(readonly=readonly)
+        operation = self._scheduler.acquire(
+            readonly=readonly, count_tool_call=count_tool_call
+        )
         token = _current_operation.set(operation)
         try:
             yield
@@ -578,6 +583,47 @@ class Toolkit:
     ) -> ToolResult:
         """Capture and return the observation produced by a stateful tool."""
         raise NotImplementedError
+
+    def snapshot_observation_images(self) -> tuple[list[dict[str, Any]], list[bytes]]:
+        """Return metadata and PNG bytes for the latest cached observation."""
+        return [], []
+
+    def capture_live_observation_images(
+        self,
+    ) -> tuple[list[dict[str, Any]], list[bytes]]:
+        """Capture live RGB camera PNGs for monitoring without mutating refs."""
+        return self.snapshot_observation_images()
+
+    @property
+    def observation_ring(self) -> ObservationRing | None:
+        """Return the toolkit-owned ``ObservationRing``, if configured."""
+        return None
+
+    @property
+    def session_clock(self) -> SessionClock | None:
+        """Return the toolkit-owned ``SessionClock``, if configured."""
+        return None
+
+    def workspace_safety_bounds(self) -> Mapping[str, Any] | None:
+        """Return optional workspace/Z-plunge safety bounds for streaming execution."""
+        return None
+
+    @property
+    def has_act_step_observer(self) -> bool:
+        """Whether a per-step observer callback is currently registered."""
+        return self._act_step_observer is not None
+
+    def set_act_step_observer(
+        self, callback: Callable[[Mapping[str, Any]], None] | None
+    ) -> None:
+        """Register an optional per-step callback invoked during motion primitives."""
+        self._act_step_observer = callback
+
+    def notify_act_step(self, step_payload: Mapping[str, Any]) -> None:
+        """Report one control/environment step to the registered step observer."""
+        observer = self._act_step_observer
+        if observer is not None:
+            observer(step_payload)
 
     # ------------------------------------------------------------------
     # Server lifecycle hooks (overridden by robot toolkits)

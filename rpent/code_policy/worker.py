@@ -30,6 +30,20 @@ from typing import Any, BinaryIO
 
 MAX_MESSAGE_BYTES = 16 * 1024 * 1024
 MAX_OUTPUT_BYTES = 24 * 1024
+_ALLOWED_NDARRAY_KINDS = frozenset({"b", "i", "u", "f"})
+
+
+class ObserverInterrupt(BaseException):
+    """In-band interruption raised by the host observer without killing the worker.
+
+    Inherits from ``BaseException`` rather than ``Exception`` so policy cells
+    using ``try ... except Exception:`` cannot swallow an observer replan signal
+    while the persistent REPL namespace remains intact.
+    """
+
+    def __init__(self, reason: str) -> None:
+        self.reason = reason
+        super().__init__(reason)
 
 
 class _SeccompComparison(ctypes.Structure):
@@ -194,17 +208,83 @@ class _Channel:
         self.output.write(encode_message(message, default=_json_value))
         self.output.flush()
 
-    def call(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+    def call(
+        self, name: str, arguments: dict[str, Any], *, include_output: bool = False
+    ) -> Any:
         message = {"kind": "call", "name": name, "arguments": arguments}
-        if name == "finish":
+        if name == "finish" or include_output:
             message.update(stdout=self.stdout.getvalue(), stderr=self.stderr.getvalue())
         self.send(message)
         response = read_message(self.input)
-        if response.get("kind") != "return":
+        kind = response.get("kind")
+        if kind == "interrupt":
+            reason = str(response.get("reason", "Observer interrupted execution"))
+            raise ObserverInterrupt(reason)
+        if kind != "return":
             raise RuntimeError("Unexpected host response")
         if "error" in response:
             raise RuntimeError(response["error"])
-        return response["data"]
+        return _decode_ndarray_markers(response["data"])
+
+
+def _decode_ndarray_markers(value: Any) -> Any:
+    """Decode ``{"__ndarray__": {"dtype", "shape", "b64"}}`` IPC markers to NumPy."""
+    if isinstance(value, dict):
+        if len(value) == 1 and "__ndarray__" in value:
+            spec = value["__ndarray__"]
+            if (
+                not isinstance(spec, dict)
+                or not isinstance(spec.get("dtype"), str)
+                or not isinstance(spec.get("shape"), list)
+                or not isinstance(spec.get("b64"), str)
+            ):
+                raise ValueError("Invalid __ndarray__ wire marker")
+
+            import base64
+            import binascii
+            import math
+
+            import numpy as np
+
+            try:
+                dtype = np.dtype(spec["dtype"])
+            except (TypeError, ValueError) as exc:
+                raise ValueError(
+                    f"Unsupported ndarray dtype: {spec['dtype']!r}"
+                ) from exc
+            if (
+                dtype.kind not in _ALLOWED_NDARRAY_KINDS
+                or dtype.hasobject
+                or dtype.fields is not None
+                or dtype.itemsize <= 0
+            ):
+                raise ValueError(f"Disallowed ndarray dtype: {spec['dtype']!r}")
+
+            shape_raw = spec["shape"]
+            if not all(type(dim) is int and dim >= 0 for dim in shape_raw):
+                raise ValueError(f"Invalid ndarray shape: {shape_raw!r}")
+            shape = tuple(shape_raw)
+            expected_bytes = math.prod(shape) * dtype.itemsize
+            if expected_bytes > MAX_MESSAGE_BYTES:
+                raise ValueError(
+                    f"ndarray byte size {expected_bytes} exceeds limit {MAX_MESSAGE_BYTES}"
+                )
+
+            try:
+                raw = base64.b64decode(spec["b64"], validate=True)
+            except (binascii.Error, ValueError) as exc:
+                raise ValueError(
+                    "Invalid base64 payload in __ndarray__ marker"
+                ) from exc
+            if len(raw) != expected_bytes:
+                raise ValueError(
+                    f"ndarray byte length mismatch: expected {expected_bytes}, got {len(raw)}"
+                )
+            return np.frombuffer(raw, dtype=dtype).reshape(shape).copy()
+        return {key: _decode_ndarray_markers(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_decode_ndarray_markers(item) for item in value]
+    return value
 
 
 def _json_value(value: Any) -> Any:
@@ -221,21 +301,74 @@ def _json_value(value: Any) -> Any:
 class _Robot:
     """Resolve registered tool names without robot-specific wrappers."""
 
-    def __init__(self, channel: _Channel, names: list[str]) -> None:
+    def __init__(
+        self,
+        channel: _Channel,
+        names: list[str],
+        *,
+        finish_any_tool: bool = False,
+    ) -> None:
         self._channel = channel
         self._names = frozenset(names)
+        self._finish_any_tool = finish_any_tool
 
     def __getattr__(self, name: str) -> Any:
         if name not in self._names or name.startswith("_"):
             raise AttributeError(f"No Python robot tool {name!r}")
 
-        def call(**arguments: Any) -> dict[str, Any]:
-            return self._channel.call(name, arguments)
+        def call(**arguments: Any) -> Any:
+            return self._channel.call(
+                name, arguments, include_output=self._finish_any_tool
+            )
 
         return call
 
     def __dir__(self) -> list[str]:
         return sorted(self._names)
+
+
+class _Data:
+    """Resolve registered read-only data helper tools as ``data.<name>(...)``."""
+
+    def __init__(
+        self,
+        channel: _Channel,
+        tool_params: dict[str, list[str]],
+        *,
+        prefix: str = "data_",
+    ) -> None:
+        self._channel = channel
+        self._tool_params = {
+            str(key): [str(param) for param in params]
+            for key, params in tool_params.items()
+        }
+        self._prefix = prefix
+
+    def __getattr__(self, name: str) -> Any:
+        if name not in self._tool_params or name.startswith("_"):
+            raise AttributeError(f"No Python data tool {name!r}")
+        param_names = self._tool_params[name]
+        full_name = f"{self._prefix}{name}"
+
+        def call(*args: Any, **kwargs: Any) -> Any:
+            if len(args) > len(param_names):
+                raise TypeError(
+                    f"data.{name}() takes at most {len(param_names)} positional "
+                    f"argument(s) ({len(args)} given)"
+                )
+            bound = dict(kwargs)
+            for param_name, arg_value in zip(param_names, args):
+                if param_name in bound:
+                    raise TypeError(
+                        f"data.{name}() got multiple values for argument {param_name!r}"
+                    )
+                bound[param_name] = arg_value
+            return self._channel.call(full_name, bound)
+
+        return call
+
+    def __dir__(self) -> list[str]:
+        return sorted(self._tool_params)
 
 
 def main() -> None:
@@ -258,8 +391,26 @@ def main() -> None:
         if message.get("kind") != "execute":
             raise ValueError("Expected a Python execution request")
         channel.stdout, channel.stderr = _Output(), _Output()
-        namespace["robo"] = _Robot(channel, message["tools"])
-        result: dict[str, Any] = {"exception": None}
+        namespace["robo"] = _Robot(
+            channel,
+            message["tools"],
+            finish_any_tool=bool(message.get("finish_any_tool", False)),
+        )
+        data_tools = message.get("data_tools")
+        if isinstance(data_tools, dict) and data_tools:
+            namespace["data"] = _Data(
+                channel,
+                data_tools,
+                prefix=str(message.get("data_prefix", "data_")),
+            )
+        else:
+            namespace.pop("data", None)
+        result: dict[str, Any] = {
+            "exception": None,
+            "interrupted": False,
+            "observer_interrupted": False,
+            "reason": None,
+        }
         with (
             contextlib.redirect_stdout(channel.stdout),
             contextlib.redirect_stderr(channel.stderr),
@@ -267,6 +418,15 @@ def main() -> None:
             try:
                 filename = message["filename"]
                 exec(compile(message["code"], filename, "exec"), namespace)
+            except ObserverInterrupt as exc:
+                result["interrupted"] = True
+                result["observer_interrupted"] = True
+                result["reason"] = exc.reason
+                result["exception"] = {
+                    "type": type(exc).__name__,
+                    "message": str(exc)[:8000],
+                    "traceback": traceback.format_exc(limit=12)[-16000:],
+                }
             except BaseException as exc:
                 result["exception"] = {
                     "type": type(exc).__name__,
@@ -276,7 +436,15 @@ def main() -> None:
         result.update(
             stdout=channel.stdout.getvalue(), stderr=channel.stderr.getvalue()
         )
-        channel.send({"kind": "result", "result": result})
+        channel.send(
+            {
+                "kind": "result",
+                "result": result,
+                "interrupted": result["interrupted"],
+                "observer_interrupted": result["observer_interrupted"],
+                "reason": result["reason"],
+            }
+        )
 
 
 if __name__ == "__main__":
