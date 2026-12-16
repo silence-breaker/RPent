@@ -42,8 +42,9 @@ _BASE_BODY = (
     "API contract: every robo.* call returns {'result': {...}, 'state': {...}} "
     "(never a top-level 'success' or 'world_xyz'). Check "
     "r['result']['status'] == 'completed', read grounded coordinates at "
-    "r['result']['world_xyz'], and read the current brush XYZ from "
-    "data.state()['robot']['eef_position_world_m']."
+    "r['result']['world_xyz'], read brush XYZ via "
+    "data.state()['robot']['eef_position_world_m'], and use "
+    "world_from_camera[:3, :2] @ [dx_m, dy_m] + [0, 0, dz_m] for 2D offsets."
 )
 
 _MOLMO_GUIDANCE = (

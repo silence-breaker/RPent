@@ -390,6 +390,12 @@ def test_tier0_proprioceptive_and_composite_decider_fallback():
         )
         assert (
             _parse_answer(
+                needs_replan(), {"name": "needs_replan", "yes_no": 0.0}, 1.0, "b"
+            ).probability
+            == 0.0
+        )
+        assert (
+            _parse_answer(
                 contact_risk(levels=5), {"name": "contact_risk", "score": "2"}, 1.0, "b"
             ).score
             == 2.0

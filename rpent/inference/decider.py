@@ -270,7 +270,7 @@ def _coerce_num(val: Any) -> float | None:
 def _coerce_prob(item: Mapping[str, Any]) -> float | None:
     if (num := _coerce_num(item.get("probability"))) is not None:
         return num
-    for key in ("answer", "value"):
+    for key in ("prob", "yes_no", "yes", "answer", "value", "result"):
         val = item.get(key)
         if isinstance(val, bool):
             return 1.0 if val else 0.0
