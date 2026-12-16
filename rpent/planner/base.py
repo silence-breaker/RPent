@@ -214,13 +214,46 @@ class PlannerCancellation:
         self._lock = Lock()
         self._requested = False
         self._cancel: Callable[[], None] | None = None
+        self._callbacks: list[Callable[[], None]] = []
+
+    @property
+    def cancelled(self) -> bool:
+        """Return whether cancellation has been requested."""
+        with self._lock:
+            return self._requested
+
+    def register(self, callback: Callable[[], None]) -> Callable[[], None]:
+        """Register a cancellation hook, invoking immediately if already cancelled."""
+        with self._lock:
+            already = self._requested
+            if not already:
+                self._callbacks.append(callback)
+        if already:
+            callback()
+            return lambda: None
+
+        def unregister() -> None:
+            with self._lock:
+                try:
+                    self._callbacks.remove(callback)
+                except ValueError:
+                    pass
+
+        return unregister
 
     def cancel(self) -> None:
         """Request cancellation before or during the planner loop."""
         with self._lock:
-            if not self._requested and self._cancel is not None:
-                self._cancel()
+            if self._requested:
+                return
             self._requested = True
+            cancel_async = self._cancel
+            callbacks = list(self._callbacks)
+            self._callbacks.clear()
+        if cancel_async is not None:
+            cancel_async()
+        for callback in callbacks:
+            callback()
 
     async def _run(self, solve: Coroutine[Any, Any, PlannerResult]) -> PlannerResult:
         loop, task = asyncio.get_running_loop(), asyncio.current_task()
@@ -364,6 +397,12 @@ def build_planner(
     dashboard_events: DashboardEventSink,
     no_images: bool = False,
     interactive: bool = False,
+    ruainfer_url: str | None = None,
+    stream_statements: bool = True,
+    enable_thinking: bool = False,
+    early_done_threshold: float | None = 0.8,
+    max_cells: int | None = None,
+    inference_context: Any | None = None,
 ) -> Planner:
     """Build a planner for the given backend, resolving credentials from env vars."""
     # Imports are deferred to avoid a circular import: api_loop / claude_code /
@@ -456,6 +495,65 @@ def build_planner(
             output_path=Path(output_dir) / f"{prefix}_{recipe_tag}.txt",
             dashboard_events=dashboard_events,
             reasoning_effort=reasoning_effort,
+        )
+    if planner_type == "stateless":
+        from rpent.inference import InferenceConfig, build_inference_context
+        from rpent.stateless import (
+            ApiStatelessBackend,
+            SilkyLoopConfig,
+            StatelessCodeLoop,
+        )
+
+        raw = {"ruainfer_url": ruainfer_url, "base_url": base_url, "model": model}
+        inf_cfg = InferenceConfig.from_args(raw)
+        owns = inference_context is None and inf_cfg.has_any_endpoint()
+        inf_ctx = (
+            inference_context
+            if inference_context is not None
+            else (build_inference_context(inf_cfg) if owns else None)
+        )
+        ep = inf_ctx.planner if inf_ctx is not None else None
+        url = (
+            (ep.url if ep else None)
+            or base_url
+            or os.environ.get("OPENAI_BASE_URL", "")
+        )
+        mid = (
+            (ep.model_id if ep else None)
+            or model
+            or os.environ.get("OPENAI_MODEL", "default")
+        )
+        key = (ep.api_key if ep else None) or os.environ.get("OPENAI_API_KEY")
+        t_s = float(
+            planner_timeout_s
+            if planner_timeout_s is not None
+            else int(os.environ.get("CELL_TIMEOUT_S", "1200"))
+        )
+        be = ApiStatelessBackend(
+            base_url=url,
+            model=mid,
+            api_key=key,
+            enable_thinking=enable_thinking,
+            timeout_s=min(t_s, 120.0),
+        )
+        evict = (
+            inf_ctx.config.evict_on_turn_end if inf_ctx else inf_cfg.evict_on_turn_end
+        )
+        cfg = SilkyLoopConfig(
+            max_turns=max_cells if max_cells is not None else 20,
+            max_seconds=t_s,
+            max_tokens=max_tokens,
+            stream_statements=stream_statements,
+            enable_thinking=enable_thinking,
+            early_done_threshold=early_done_threshold,
+            evict_on_turn_end=evict,
+        )
+        return StatelessCodeLoop(
+            backend=be,
+            output_dir=output_dir,
+            config=cfg,
+            inference_ctx=inf_ctx,
+            owns_inference_ctx=owns,
         )
     if planner_type == "flash":
         from rpent.planner.flash import FlashPlanner

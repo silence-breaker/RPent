@@ -122,6 +122,7 @@ def test_every_status_is_declared_in_the_public_tuple() -> None:
 def test_diagnostic_timeouts_never_inherit_the_run_default() -> None:
     assert DEFAULT_TIMEOUT_S == {
         "api": 30,
+        "stateless": 30,
         "claude_code": 90,
         "codex": 90,
         "gemini_cli": 90,

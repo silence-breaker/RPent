@@ -14,6 +14,9 @@
 
 """Policy setup shared by the CLI and Dashboard."""
 
+from __future__ import annotations
+
+import json
 from argparse import Namespace
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -27,13 +30,17 @@ from rpent.robots.robot_spec import RobotSpec, RunConfig
 from rpent.tools import Toolkit
 
 
+def _is_stateless(args: Namespace) -> bool:
+    return vars(args).get("planner") == "stateless"
+
+
 def validate_policy_options(args: Namespace, robot: RobotSpec) -> None:
     """Check policy capabilities before starting robot services."""
-    if args.policy_mode == "code":
+    if args.policy_mode == "code" or _is_stateless(args):
         nono()
     if not args.no_am:
         return
-    if args.policy_mode != "code":
+    if args.policy_mode != "code" and not _is_stateless(args):
         raise ValueError("--no-am requires --policy-mode code")
     if not robot.supports_no_am:
         raise ValueError(f"--no-am is not supported for robot {robot.name!r}")
@@ -41,16 +48,19 @@ def validate_policy_options(args: Namespace, robot: RobotSpec) -> None:
 
 def configure_policy(config: RunConfig, args: Namespace) -> RunConfig:
     """Select the policy prompts and memory configuration."""
-    if args.policy_mode != "code":
+    st = _is_stateless(args)
+    if args.policy_mode != "code" and not st:
         return config
-    prompt_vars = {
+    pv: dict[str, Any] = {
         **config.prompt_vars,
         "policy_mode": "code",
         "no_am": args.no_am,
     }
+    if st:
+        pv["planner"] = "stateless"
     for name in ("memory_dir", "memory_inbox"):
-        prompt_vars.pop(name, None)
-    return replace(config, prompt_vars=prompt_vars, use_memory=False)
+        pv.pop(name, None)
+    return replace(config, prompt_vars=pv, use_memory=False)
 
 
 @contextmanager
@@ -61,11 +71,12 @@ def planner_policy(
     prompt_vars: dict[str, Any],
 ) -> Iterator[tuple[Toolkit, dict[str, Any]]]:
     """Lend a robot toolkit to a planner, wrapping it in Python mode if selected."""
-    if args.policy_mode != "code":
+    st = _is_stateless(args)
+    if args.policy_mode != "code" and not st:
         yield toolkit, prompt_vars
         return
 
-    from rpent.code_policy.toolkit import CodePolicyTools
+    from rpent.code_policy import CodePolicyTools
 
     policy = CodePolicyTools(
         toolkit,
@@ -73,14 +84,30 @@ def planner_policy(
         timeout_s=args.code_timeout_s,
         max_calls=args.code_max_calls,
         include_images=not args.no_images,
+        exclude_tools=("observe",) if st else (),
+        data_tool_prefix="data_" if st else None,
+        finish_any_tool=st,
     )
     try:
-        yield (
-            policy,
-            {
-                **prompt_vars,
-                "code_policy_api": code_policy_api_reference(policy.robot_tools()),
-            },
-        )
+        if st:
+            from rpent.prompt.stateless_code import stateless_code_api_reference
+            from rpent.stateless.contracts import DEFAULT_MAX_CELLS, StatelessLimits
+
+            pfx = policy.data_tool_prefix or "data_"
+            api_ref = stateless_code_api_reference(
+                policy.robot_tools(), policy.data_tools(), data_prefix=pfx
+            )
+            lims = StatelessLimits(
+                args.code_timeout_s,
+                args.code_max_calls,
+                vars(args).get("max_cells") or DEFAULT_MAX_CELLS,
+            )
+            extra = {
+                "code_policy_api": api_ref,
+                "execution_limits": json.dumps(lims.to_dict(), ensure_ascii=False),
+            }
+        else:
+            extra = {"code_policy_api": code_policy_api_reference(policy.robot_tools())}
+        yield policy, {**prompt_vars, **extra}
     finally:
         policy.close()

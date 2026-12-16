@@ -47,6 +47,11 @@ from dataclasses import replace
 from importlib.util import find_spec
 from pathlib import Path
 
+from rpent.cli.inference import (
+    add_inference_cli_args,
+    resolve_cli_inference,
+    sanitize_cli_args,
+)
 from rpent.cli.policy import configure_policy, planner_policy, validate_policy_options
 from rpent.dashboard.events import (
     NullDashboardEventSink,
@@ -210,7 +215,7 @@ def _build_argparser() -> argparse.ArgumentParser:
         "--base-url",
         default=None,
         help=(
-            "API base URL, for the 'api' planner only. Overrides "
+            "API base URL, for the 'api' and 'stateless' planners. Overrides "
             "ANTHROPIC_BASE_URL / GEMINI_BASE_URL / OPENAI_BASE_URL. Other planners use "
             "their existing backend configuration; passing this flag with "
             "one of them is an error rather than a silent no-op."
@@ -223,6 +228,31 @@ def _build_argparser() -> argparse.ArgumentParser:
         help="RPent tool-call budget for the whole task; follow-up input does not reset it.",
     )
     ap.add_argument("--max-tokens", type=int, default=8192)
+    add_inference_cli_args(ap)
+    ap.add_argument(
+        "--stream-statements",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Stream and execute Python statements incrementally in stateless mode.",
+    )
+    ap.add_argument(
+        "--enable-thinking",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Enable model thinking tokens in stateless mode (default: disabled).",
+    )
+    ap.add_argument(
+        "--early-done-threshold",
+        type=float,
+        default=0.8,
+        help="Speculative step_done threshold for early stop (stateless planner).",
+    )
+    ap.add_argument(
+        "--max-cells",
+        type=int,
+        default=None,
+        help="Maximum stateless turns/cells for --planner stateless.",
+    )
     ap.add_argument(
         "--context-window",
         type=int,
@@ -441,6 +471,12 @@ def _start_continuation_session(
         dashboard_events=dashboard_events,
         no_images=args.no_images,
         interactive=args.tui,
+        ruainfer_url=args.ruainfer_url,
+        stream_statements=args.stream_statements,
+        enable_thinking=args.enable_thinking,
+        early_done_threshold=args.early_done_threshold,
+        max_cells=args.max_cells,
+        inference_context=vars(args).get("inference_context"),
     )
     session_message = _handoff_message(
         output_dir,
@@ -525,6 +561,8 @@ def main() -> int:
     )
     args = parser.parse_args()
     args.robot_name = early.robot_name
+    if args.planner == "stateless" and args.policy_mode == "tools":
+        args.policy_mode = "code"
     try:
         validate_policy_options(args, robot_spec)
     except ValueError as exc:
@@ -678,25 +716,6 @@ def main() -> int:
 
     dashboard_events = NullDashboardEventSink()
 
-    planner = build_planner(
-        args.planner,
-        output_dir=output_dir,
-        recipe_tag=recipe_tag,
-        robot_name=robot_name,
-        memory_dir=prompt_vars.get("memory_dir"),
-        use_memory=run_config.use_memory,
-        base_url=args.base_url,
-        model=args.model,
-        max_tokens=args.max_tokens,
-        context_window=args.context_window,
-        planner_timeout_s=args.planner_timeout_s,
-        reasoning_effort=args.reasoning_effort,
-        codex_sandbox=args.codex_sandbox,
-        claude_code_max_budget_usd=args.claude_code_max_budget_usd,
-        dashboard_events=dashboard_events,
-        no_images=args.no_images,
-        interactive=args.tui,
-    )
     prompt_vars = {**prompt_vars, "output_dir": output_dir}
     prompt_bundle = robot_spec.prompts
     user_msg = prompt_bundle.render("user", variables=prompt_vars)
@@ -750,13 +769,44 @@ def main() -> int:
         # it while the (slow) env/VLA servers boot below.
         await_first_prompt = start_first_prompt_resolver(input_queue)
 
-    # --- initialise robot runtime --------------------------------------------
-    daemons, runtime_kwargs = robot_spec.init_runtime(
-        args,
-        output_dir,
-        dashboard_events,
-        None,
-    )
+    # --- initialise inference, planner, and robot runtime --------------------
+    _, inference_context = resolve_cli_inference(args)
+    try:
+        planner = build_planner(
+            args.planner,
+            output_dir=output_dir,
+            recipe_tag=recipe_tag,
+            robot_name=robot_name,
+            memory_dir=prompt_vars.get("memory_dir"),
+            use_memory=run_config.use_memory,
+            base_url=args.base_url,
+            model=args.model,
+            max_tokens=args.max_tokens,
+            context_window=args.context_window,
+            planner_timeout_s=args.planner_timeout_s,
+            reasoning_effort=args.reasoning_effort,
+            codex_sandbox=args.codex_sandbox,
+            claude_code_max_budget_usd=args.claude_code_max_budget_usd,
+            dashboard_events=dashboard_events,
+            no_images=args.no_images,
+            interactive=args.tui,
+            ruainfer_url=args.ruainfer_url,
+            stream_statements=args.stream_statements,
+            enable_thinking=args.enable_thinking,
+            early_done_threshold=args.early_done_threshold,
+            max_cells=args.max_cells,
+            inference_context=inference_context,
+        )
+        daemons, runtime_kwargs = robot_spec.init_runtime(
+            args,
+            output_dir,
+            dashboard_events,
+            None,
+        )
+    except BaseException:
+        if inference_context is not None:
+            inference_context.close()
+        raise
     try:
         if robot_spec.prepare_prompt_vars is not None:
             prompt_vars = {
@@ -773,6 +823,8 @@ def main() -> int:
         # failure happens before it and must not leak the runtime.
         for daemon in daemons:
             daemon.stop()
+        if inference_context is not None:
+            inference_context.close()
         raise
 
     # --- agent loop --------------------------------------------------------
@@ -919,7 +971,9 @@ def main() -> int:
                             toolkit.state,
                             instruction=session_msg,
                             system_prompt=system_prompt,
-                            config=task_config_snapshot(vars(args), run_config),
+                            config=task_config_snapshot(
+                                sanitize_cli_args(vars(args)), run_config
+                            ),
                             tools=planner_tools.list_tools(),
                         )
 
@@ -947,8 +1001,11 @@ def main() -> int:
                 if getattr(robot_spec, "supports_exploration", False) and callable(
                     solved_fn
                 ):
-                    solved = bool(solved_fn())
-                    environment_success = solved
+                    raw_solved = solved_fn()
+                    environment_success = (
+                        None if raw_solved is None else bool(raw_solved)
+                    )
+                    solved = bool(environment_success)
                     write_recipe = getattr(toolkit, "write_recipe", None)
                     if (
                         args.policy_mode == "tools"
@@ -970,8 +1027,9 @@ def main() -> int:
                     else:
                         try:
                             solved_fn = getattr(toolkit, "solved", None)
+                            raw_solved = solved_fn() if callable(solved_fn) else None
                             environment_success = (
-                                bool(solved_fn()) if callable(solved_fn) else None
+                                None if raw_solved is None else bool(raw_solved)
                             )
                             solved = bool(environment_success)
                             environment_metrics = toolkit.evaluation_metrics(
@@ -1020,6 +1078,11 @@ def main() -> int:
         for d in daemons:
             try:
                 d.stop()
+            except Exception as exc:
+                record_failure(exc, cleanup=True)
+        if inference_context is not None:
+            try:
+                inference_context.close()
             except Exception as exc:
                 record_failure(exc, cleanup=True)
 

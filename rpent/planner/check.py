@@ -96,11 +96,12 @@ ACP_PLANNERS = ("gemini_cli", "opencode")
 EXTERNALLY_CONFIGURED_PLANNERS = ("claude_code", "codex", *ACP_PLANNERS)
 
 #: Planner backends this module can probe.
-CHECK_PLANNERS = ("api", *EXTERNALLY_CONFIGURED_PLANNERS)
+CHECK_PLANNERS = ("api", "stateless", *EXTERNALLY_CONFIGURED_PLANNERS)
 
 #: Diagnostic timeouts, deliberately independent of the 1200s run default.
 DEFAULT_TIMEOUT_S = {
     "api": 30,
+    "stateless": 30,
     "claude_code": 90,
     "codex": 90,
     "gemini_cli": 90,
@@ -302,6 +303,7 @@ def check_llm(request: LlmCheckRequest) -> LlmCheckResult:
 
     checker = {
         "api": _check_api,
+        "stateless": _check_stateless,
         "claude_code": _check_claude_code,
         "codex": _check_codex,
         **dict.fromkeys(ACP_PLANNERS, _check_acp),
@@ -324,6 +326,44 @@ def check_llm(request: LlmCheckRequest) -> LlmCheckResult:
             model=request.model,
             detail=_describe(exc),
         )
+
+
+def _check_stateless(request: LlmCheckRequest) -> LlmCheckResult:
+    """Verify reachability of an OpenAI-compatible or RUAInfer stateless endpoint."""
+
+    def _mk(ok: bool, st: str, detail: str) -> LlmCheckResult:
+        return LlmCheckResult(
+            ok=ok,
+            status=st,
+            planner=request.planner,
+            model=request.model,
+            detail=detail,
+        )
+
+    base = (request.base_url or os.environ.get("OPENAI_BASE_URL") or "").strip()
+    if not base:
+        if request.model and ":" in request.model:
+            return _check_api(request)
+        return _mk(
+            False,
+            STATUS_MISSING_CONFIG,
+            "stateless requires --base-url or --ruainfer-url",
+        )
+    from rpent.inference.transport import auth_headers, http_get_json, openai_origin_url
+
+    origin = openai_origin_url(base)
+    hdrs = auth_headers(os.environ.get("OPENAI_API_KEY", "").strip())
+    t_s = float(request.resolved_timeout_s())
+    try:
+        st, pl = http_get_json(f"{origin}/health", headers=hdrs, timeout_s=t_s)
+        if st == 404:
+            st, pl = http_get_json(f"{origin}/v1/models", headers=hdrs, timeout_s=t_s)
+    except OSError as exc:
+        return _mk(False, STATUS_NETWORK_ERROR, str(exc))
+    if 200 <= st < 300:
+        return _mk(True, STATUS_OK, f"HTTP {st}: {pl}")
+    err_st = STATUS_AUTH_FAILED if st in {401, 403} else STATUS_PROVIDER_ERROR
+    return _mk(False, err_st, f"HTTP {st}: {pl}")
 
 
 def _running_loop() -> bool:
