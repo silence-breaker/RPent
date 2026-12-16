@@ -38,6 +38,11 @@ def add_inference_cli_args(parser: argparse.ArgumentParser) -> None:
     """Register RUAInfer discovery and per-role endpoint CLI flags."""
     add = parser.add_argument
     add("--ruainfer-url", default=None, help="RUAInfer gateway URL for role discovery.")
+    add(
+        "--media-upload-url",
+        default=None,
+        help="RUAInfer /v1/ruainfer/media URL for background video/image pre-upload.",
+    )
     for role, label in _ROLES:
         add(f"--{role}-url", default=None, help=f"Endpoint URL for the {label}.")
         add(f"--{role}-model", default=None, help=f"Model ID for the {label}.")

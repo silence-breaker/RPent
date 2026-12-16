@@ -54,6 +54,8 @@ def project_step_feedback(entry: HistoryEntry) -> dict[str, Any]:
     out: dict[str, Any] = {"turn": entry.turn, "statements": list(entry.statements)}
     if entry.instant:
         out["instant"] = True
+    if entry.extra.get("provisional"):
+        out["provisional"] = True
     if entry.stdout.strip():
         out["stdout"] = _trunc(entry.stdout, MAX_STDOUT_CHARS)
     if entry.error:

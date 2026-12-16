@@ -37,6 +37,7 @@ _EXPORTS: dict[str, str] = {
     "StatelessLimits": "rpent.stateless.contracts",
     "StreamChunk": "rpent.stateless.contracts",
     "TurnImage": "rpent.stateless.contracts",
+    "TurnVideo": "rpent.stateless.contracts",
     "extract_code_block": "rpent.stateless.contracts",
     "validate_program": "rpent.stateless.contracts",
     "FULL_FEEDBACK_LAYOUT": "rpent.stateless.history",

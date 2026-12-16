@@ -254,6 +254,24 @@ def _build_argparser() -> argparse.ArgumentParser:
         help="Maximum stateless turns/cells for --planner stateless.",
     )
     ap.add_argument(
+        "--prefer-video-stream",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Prefer micro-sliced MP4 video streams over still frames in stateless mode.",
+    )
+    ap.add_argument(
+        "--tail-preplan",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Enable cross-turn tail pre-planning in stateless mode.",
+    )
+    ap.add_argument(
+        "--tail-preplan-lead-s",
+        type=float,
+        default=5.5,
+        help="Remaining motion ETA threshold (seconds) to start tail pre-planning.",
+    )
+    ap.add_argument(
         "--context-window",
         type=int,
         default=None,
@@ -476,6 +494,9 @@ def _start_continuation_session(
         enable_thinking=args.enable_thinking,
         early_done_threshold=args.early_done_threshold,
         max_cells=args.max_cells,
+        prefer_video_stream=args.prefer_video_stream,
+        tail_preplan=args.tail_preplan,
+        tail_preplan_lead_s=args.tail_preplan_lead_s,
         inference_context=vars(args).get("inference_context"),
     )
     session_message = _handoff_message(
@@ -795,6 +816,9 @@ def main() -> int:
             enable_thinking=args.enable_thinking,
             early_done_threshold=args.early_done_threshold,
             max_cells=args.max_cells,
+            prefer_video_stream=args.prefer_video_stream,
+            tail_preplan=args.tail_preplan,
+            tail_preplan_lead_s=args.tail_preplan_lead_s,
             inference_context=inference_context,
         )
         daemons, runtime_kwargs = robot_spec.init_runtime(

@@ -133,6 +133,30 @@ def _deny(reason: str, t0: float, be: str = "ast:bounds") -> SafetyVerdict:
     return SafetyVerdict("deny", reason, 1.0, ms, be)
 
 
+def _extract_state_eef(
+    state: Mapping[str, Any] | None,
+) -> tuple[float, float, float] | None:
+    if not isinstance(state, Mapping):
+        return None
+    rob = state.get("robot")
+    cands = (
+        state.get("predicted_eef"),
+        state.get("eef_pos"),
+        state.get("ee_pos"),
+        rob.get("eef_position_world_m") if isinstance(rob, Mapping) else None,
+    )
+    for cand in cands:
+        if isinstance(cand, (list, tuple)) and len(cand) >= 3:
+            if all(
+                isinstance(v, (int, float))
+                and not isinstance(v, bool)
+                and math.isfinite(v)
+                for v in cand[:3]
+            ):
+                return (float(cand[0]), float(cand[1]), float(cand[2]))
+    return None
+
+
 class EmbodiedSafetyGate:
     """Two-phase safety gate: concurrent ``assess()`` + ordered ``finalize()``."""
 
@@ -227,15 +251,11 @@ class EmbodiedSafetyGate:
             if norm > self.bounds.max_delta_m + 1e-9:
                 md = self.bounds.max_delta_m
                 return f"delta norm {norm:.4f}m > max_delta_m={md:.4f}m"
-            eef = state.get("eef_pos") if isinstance(state, Mapping) else None
-            ok_e = isinstance(eef, (list, tuple)) and len(eef) >= 3
-            if ok_e and all(isinstance(v, (int, float)) for v in eef[:3]):
-                dx, dy, dz = (
-                    deltas.get("dx") or 0.0,
-                    deltas.get("dy") or 0.0,
-                    deltas.get("dz") or 0.0,
-                )
-                proj = (float(eef[0]) + dx, float(eef[1]) + dy, float(eef[2]) + dz)
+            if (eef := _extract_state_eef(state)) is not None:
+                dx = deltas.get("dx") or 0.0
+                dy = deltas.get("dy") or 0.0
+                dz = deltas.get("dz") or 0.0
+                proj = (eef[0] + dx, eef[1] + dy, eef[2] + dz)
                 if err := self._check_xyz(proj):
                     return f"projected delta {err}"
         return None
@@ -275,6 +295,8 @@ class EmbodiedSafetyGate:
         *,
         images: Sequence[bytes] = (),
         frame_refs: Sequence[str] = (),
+        videos: Sequence[bytes] = (),
+        video_refs: Sequence[str] = (),
         state: Mapping[str, Any] | None = None,
     ) -> SafetyVerdict:
         """Phase 1 (thread-safe): deterministic AST rules plus optional ``Decider``."""
@@ -289,6 +311,8 @@ class EmbodiedSafetyGate:
             text=statement,
             images=images,
             frame_refs=frame_refs,
+            videos=videos,
+            video_refs=video_refs,
             state=state,
         )[0]
         risk = max(0.0, min(1.0, (ans.score or 0.0) / float(self.risk_levels - 1)))
@@ -304,11 +328,19 @@ class EmbodiedSafetyGate:
         *,
         images: Sequence[bytes] = (),
         frame_refs: Sequence[str] = (),
+        videos: Sequence[bytes] = (),
+        video_refs: Sequence[str] = (),
         state: Mapping[str, Any] | None = None,
     ) -> Future[SafetyVerdict]:
         """Submit ``assess()`` to the background worker pool."""
         return self._pool.submit(
-            self.assess, statement, images=images, frame_refs=frame_refs, state=state
+            self.assess,
+            statement,
+            images=images,
+            frame_refs=frame_refs,
+            videos=videos,
+            video_refs=video_refs,
+            state=state,
         )
 
     def finalize(self, statement: str, verdict: SafetyVerdict) -> SafetyVerdict:

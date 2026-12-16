@@ -26,6 +26,7 @@ from typing import Any
 
 from rpent.code_policy.toolkit import CodePolicyTools
 from rpent.inference.decider import Decider, needs_replan
+from rpent.inference.preupload import snapshot_video_payloads
 from rpent.session.obs_ring import ObservationRing, ObsFrame
 from rpent.utils.logging import get_logger
 
@@ -131,15 +132,19 @@ class AsyncEnvironmentObserver:
                 self._last_contact = time.monotonic()
 
     def _on_step(self, ctx: dict[str, Any], payload: Mapping[str, Any]) -> None:
-        self._submit(str(ctx.get("tool", "")), dict(payload), (), True)
+        self._submit(str(ctx.get("tool", "")), dict(payload), None, True)
 
     def _on_done(self, entry: dict[str, Any], get_imgs: Callable[[], Any]) -> None:
         res = entry.get("result")
         st = dict(res) if isinstance(res, Mapping) else {}
-        self._submit(str(entry.get("tool", "")), st, get_imgs()[1], False)
+        self._submit(str(entry.get("tool", "")), st, get_imgs, False)
 
     def _submit(
-        self, tool: str, state: dict[str, Any], imgs: Sequence[bytes], is_step: bool
+        self,
+        tool: str,
+        state: dict[str, Any],
+        get_imgs: Callable[[], Any] | None,
+        is_step: bool,
     ) -> None:
         now, is_c, cfg = time.monotonic(), self._is_contact(tool, state), self._cfg
         with self._lock:
@@ -158,7 +163,7 @@ class AsyncEnvironmentObserver:
             self._inflight, self._last_eval = True, now
             plan = self._plan or f"robo.{tool}"
         cell, epoch = self._policy.current_cell, self._policy.control_epoch
-        self._pool.submit(self._eval_bg, plan, state, tuple(imgs), contact, cell, epoch)
+        self._pool.submit(self._eval_bg, plan, state, get_imgs, contact, cell, epoch)
 
     def _decide(
         self,
@@ -173,8 +178,15 @@ class AsyncEnvironmentObserver:
     ) -> ObserverVerdict:
         u_imgs = imgs or (obs.images if obs else ())
         refs = (obs.frame_ref,) if obs and obs.frame_ref else ()
+        u_vids, vrefs = snapshot_video_payloads(obs)
         ans = self._decider.decide(
-            [needs_replan()], text=plan, images=u_imgs, frame_refs=refs, state=st
+            [needs_replan()],
+            text=plan,
+            images=u_imgs,
+            frame_refs=refs,
+            videos=u_vids,
+            video_refs=vrefs,
+            state=st,
         )[0]
         p = ans.probability or 0.0
         trig = p >= self._cfg.replan_threshold
@@ -191,13 +203,19 @@ class AsyncEnvironmentObserver:
         self,
         plan: str,
         st: dict[str, Any],
-        imgs: Sequence[bytes],
+        get_imgs: Callable[[], Any] | None,
         contact: bool,
         cell: int,
         epoch: int,
     ) -> None:
         try:
             obs = self._obs_ring.newest() if self._obs_ring is not None else None
+            has_media = bool(
+                obs and (obs.images or obs.videos or obs.video_refs or obs.frame_ref)
+            )
+            imgs: Sequence[bytes] = ()
+            if not has_media and get_imgs is not None:
+                imgs = tuple(get_imgs()[1])
             pfx = "observer needs_replan"
             v = self._decide(plan, st, imgs, obs, contact, cell, epoch, pfx)
             if v.needs_replan and not self._closed:

@@ -402,6 +402,9 @@ def build_planner(
     enable_thinking: bool = False,
     early_done_threshold: float | None = 0.8,
     max_cells: int | None = None,
+    prefer_video_stream: bool = True,
+    tail_preplan: bool = True,
+    tail_preplan_lead_s: float = 5.5,
     inference_context: Any | None = None,
 ) -> Planner:
     """Build a planner for the given backend, resolving credentials from env vars."""
@@ -547,6 +550,9 @@ def build_planner(
             enable_thinking=enable_thinking,
             early_done_threshold=early_done_threshold,
             evict_on_turn_end=evict,
+            prefer_video_stream=prefer_video_stream,
+            tail_preplan=tail_preplan,
+            tail_preplan_lead_s=tail_preplan_lead_s,
         )
         return StatelessCodeLoop(
             backend=be,

@@ -62,6 +62,18 @@ class TurnImage:
 
 
 @dataclass(frozen=True)
+class TurnVideo:
+    """One camera MP4 video clip attached to a stateless model turn."""
+
+    camera: str = "primary"
+    mp4_bytes: bytes = b""
+    video_ref: str | None = None
+    fps: int = 10
+    num_frames: int = 0
+    meta: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
 class StreamChunk:
     """One incremental token delta yielded by ``StatelessBackend.stream_turn``."""
 
@@ -92,6 +104,7 @@ class StatelessBackend(Protocol):
         system_prompt: str,
         user_text: str,
         images: Sequence[TurnImage] = (),
+        videos: Sequence[TurnVideo] = (),
         max_tokens: int = 2048,
         timeout_s: float | None = None,
     ) -> BackendTurnResult: ...
@@ -102,6 +115,7 @@ class StatelessBackend(Protocol):
         system_prompt: str,
         user_text: str,
         images: Sequence[TurnImage] = (),
+        videos: Sequence[TurnVideo] = (),
         max_tokens: int = 2048,
         timeout_s: float | None = None,
     ) -> Iterator[StreamChunk]: ...

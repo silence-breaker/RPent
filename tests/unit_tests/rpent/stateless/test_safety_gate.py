@@ -37,6 +37,8 @@ class _SlowScoreDecider:
 
 
 _EEF = {"eef_pos": [0.0, 0.0, 0.05]}
+_PRED_EEF = {"eef_pos": [0.0, 0.0, 0.30], "predicted_eef": [0.0, 0.0, 0.05]}
+_ROBOT_EEF = {"robot": {"eef_position_world_m": [0.0, 0.0, 0.05]}}
 
 
 @pytest.mark.parametrize(
@@ -51,6 +53,8 @@ _EEF = {"eef_pos": [0.0, 0.0, 0.05]}
         ("robo.move_delta(dxyz=[0.0, 0.0, -0.2])", None, "max_delta_m"),
         ("robo.move_delta([0.0, 0.0, -0.2])", None, "max_delta_m"),
         ("robo.move_delta(dx=0.0, dy=0.0, dz=-0.05)", _EEF, "min_z"),
+        ("robo.move_delta(dx=0.0, dy=0.0, dz=-0.05)", _PRED_EEF, "min_z"),
+        ("robo.move_delta(dx=0.0, dy=0.0, dz=-0.05)", _ROBOT_EEF, "min_z"),
         ("eval('1+1')", None, "forbidden"),
         ("robo.a()\nrobo.b()\nrobo.c()", None, "limit"),
         ("robo.move(dx=", None, "syntax error"),

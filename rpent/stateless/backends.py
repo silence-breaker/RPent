@@ -34,7 +34,12 @@ from rpent.inference.transport import (
     open_url_stream,
     post_chat_completion,
 )
-from rpent.stateless.contracts import BackendTurnResult, StreamChunk, TurnImage
+from rpent.stateless.contracts import (
+    BackendTurnResult,
+    StreamChunk,
+    TurnImage,
+    TurnVideo,
+)
 
 
 def iter_sse_data_events(byte_chunks: Iterable[bytes]) -> Iterator[str]:
@@ -96,12 +101,17 @@ class ApiStatelessBackend:
         sys_p: str,
         usr_t: str,
         imgs: Sequence[TurnImage],
+        vids: Sequence[TurnVideo],
         max_t: int,
         stream: bool,
     ) -> dict[str, Any]:
         refs = [i.frame_ref for i in imgs if i.frame_ref]
         raws = [i.png_bytes for i in imgs if not i.frame_ref and i.png_bytes]
-        u_c = build_vision_content(usr_t, images=raws, frame_refs=refs)
+        vrefs = [v.video_ref for v in vids if v.video_ref]
+        vraws = [v.mp4_bytes for v in vids if not v.video_ref and v.mp4_bytes]
+        u_c = build_vision_content(
+            usr_t, images=raws, frame_refs=refs, videos=vraws, video_refs=vrefs
+        )
         body: dict[str, Any] = {
             "model": self.model,
             "messages": [
@@ -124,11 +134,12 @@ class ApiStatelessBackend:
         system_prompt: str,
         user_text: str,
         images: Sequence[TurnImage] = (),
+        videos: Sequence[TurnVideo] = (),
         max_tokens: int = 2048,
         timeout_s: float | None = None,
     ) -> Iterator[StreamChunk]:
         """Stream SSE token deltas from ``/chat/completions``."""
-        pl = self._payload(system_prompt, user_text, images, max_tokens, True)
+        pl = self._payload(system_prompt, user_text, images, videos, max_tokens, True)
         raw = json.dumps(pl, ensure_ascii=False).encode("utf-8")
         hdrs = {
             "Content-Type": "application/json",
@@ -173,11 +184,14 @@ class ApiStatelessBackend:
         system_prompt: str,
         user_text: str,
         images: Sequence[TurnImage] = (),
+        videos: Sequence[TurnVideo] = (),
         max_tokens: int = 2048,
         timeout_s: float | None = None,
     ) -> BackendTurnResult:
         """Execute a non-streaming ``/chat/completions`` turn."""
-        body = self._payload(system_prompt, user_text, images, max_tokens, False)
+        body = self._payload(
+            system_prompt, user_text, images, videos, max_tokens, False
+        )
         eff = self.timeout_s if timeout_s is None else float(timeout_s)
         content, usage = post_chat_completion(
             self.url,
@@ -226,6 +240,8 @@ class VoiceIntentGate:
         *,
         images: Sequence[bytes] = (),
         frame_refs: Sequence[str] = (),
+        videos: Sequence[bytes] = (),
+        video_refs: Sequence[str] = (),
         state: Mapping[str, Any] | None = None,
     ) -> VoiceGateDecision:
         """Evaluate whether ``utterance`` should trigger a control turn now."""
@@ -236,6 +252,8 @@ class VoiceIntentGate:
             text=utterance,
             images=images,
             frame_refs=frame_refs,
+            videos=videos,
+            video_refs=video_refs,
             state=state,
         )
         pa = a_addr.probability or 0.0
