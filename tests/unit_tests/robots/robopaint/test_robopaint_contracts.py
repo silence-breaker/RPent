@@ -1072,6 +1072,8 @@ def test_video_stopped_slice_and_cli_validation(
     assert newest.motion_cursor["executed_rows"] == 1
     assert newest.motion_cursor["remaining_rows"] == 0
     assert newest.motion_cursor["remaining_s"] == 0.0
+    assert "wall_remaining_s" in newest.motion_cursor
+    assert len(newest.motion_cursor["target_eef"]) == 3
     assert newest.images == (tk._target_png,)
     assert newest.image_metas[0]["camera"] == "target"
     assert newest.state["observation_id"] == res["result"]["observation_id"]

@@ -38,7 +38,12 @@ _BASE_BODY = (
     "on practice_cam first because the main sheet is irreversible. Lift between strokes "
     "and avoid hatching fills.\n"
     "Public 512x512 views: canvas_cam, scene_cam, side_cam, practice_cam, plus "
-    "target (original PNG; native arrays via data.read())."
+    "target (original PNG; native arrays via data.read()).\n"
+    "API contract: every robo.* call returns {'result': {...}, 'state': {...}} "
+    "(never a top-level 'success' or 'world_xyz'). Check "
+    "r['result']['status'] == 'completed', read grounded coordinates at "
+    "r['result']['world_xyz'], and read the current brush XYZ from "
+    "data.state()['robot']['eef_position_world_m']."
 )
 
 _MOLMO_GUIDANCE = (

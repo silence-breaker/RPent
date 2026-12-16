@@ -20,6 +20,7 @@ import inspect
 import json
 import math
 import queue
+import statistics
 import threading
 import time
 from collections.abc import Callable, Generator, Mapping, Sequence
@@ -154,6 +155,7 @@ class _PreplanTask:
     anchor_eef: tuple[float, ...] | None
     obs: ObsFrame | None
     obs_st: dict[str, Any]
+    unstarted_at_launch: int = 0
     cancel: threading.Event = field(default_factory=threading.Event)
     done: threading.Event = field(default_factory=threading.Event)
     new_item: threading.Event = field(default_factory=threading.Event)
@@ -245,6 +247,29 @@ def _anchor_eef(
             if (v := _vec3_finite(nw.motion_cursor.get(key))) is not None:
                 return v
     return _extract_eef(nw) or _extract_eef(fallback)
+
+
+def _est_unstarted_wall_s(
+    queued: Sequence[_ExecItem], timings: Sequence[ActionTiming]
+) -> tuple[int, float]:
+    durs = [
+        tm.exec_done_t - tm.exec_start_t
+        for tm in timings
+        if tm.exec_start_t is not None
+        and tm.exec_done_t is not None
+        and (tm.exec_done_t - tm.exec_start_t) >= 0.2
+    ]
+    med_motion = statistics.median(durs) if durs else 3.0
+    cnt, total = 0, 0.0
+    for q_it in queued:
+        if not q_it.done.is_set() and q_it.timing.exec_start_t is None:
+            cnt += 1
+            src = q_it.stmt.source.lstrip()
+            if src.startswith(("def ", "import ", "from ")) and "robo." not in src:
+                total += 0.02
+            else:
+                total += med_motion
+    return cnt, total
 
 
 def _safe_solved(tk: Toolkit) -> bool | None:
@@ -694,20 +719,20 @@ class StatelessCodeLoop(Planner):
             for q_it in queued
         ):
             return False
+        unstarted_cnt, est_unstarted_s = _est_unstarted_wall_s(queued, ctx.timings)
+        if unstarted_cnt > 3:
+            return False
         if ctx.ring is not None:
             nw = ctx.ring.newest()
             if nw is None or nw.seq <= start_seq:
                 return False
             mc = nw.motion_cursor if isinstance(nw.motion_cursor, Mapping) else {}
-            rem = mc.get("remaining_s")
+            rem = mc.get("wall_remaining_s")
+            if not (isinstance(rem, (int, float)) and math.isfinite(rem)):
+                rem = mc.get("remaining_s")
             if isinstance(rem, (int, float)) and math.isfinite(rem):
-                unstarted = sum(
-                    1
-                    for q_it in queued
-                    if not q_it.done.is_set() and q_it.timing.exec_start_t is None
-                )
                 return (
-                    max(0.0, float(rem)) + unstarted * 1.0
+                    max(0.0, float(rem)) + est_unstarted_s
                 ) <= self._cfg.tail_preplan_lead_s
         return unfinished <= 2
 
@@ -727,7 +752,14 @@ class StatelessCodeLoop(Planner):
             extra={"provisional": True},
         )
         hist_snap = [*ctx.hist, prov]
-        task = _PreplanTask(next_turn, anchor, obs, dict(obs.state) if obs else {})
+        unstarted_cnt, _ = _est_unstarted_wall_s(queued, ctx.timings)
+        task = _PreplanTask(
+            next_turn,
+            anchor,
+            obs,
+            dict(obs.state) if obs else {},
+            unstarted_at_launch=unstarted_cnt,
+        )
 
         def _stage(
             stmt: ParsedStatement, tm: ActionTiming, fut: Future[SafetyVerdict]
@@ -741,7 +773,7 @@ class StatelessCodeLoop(Planner):
                 if task.cancel.is_set():
                     return
                 t_imgs, t_vids, obs_st, p0, p1 = self._turn_media(ctx, obs, next_turn)
-                if anchor is not None:
+                if anchor is not None and unstarted_cnt == 0:
                     obs_st["predicted_eef"] = list(anchor)
                 task.obs_st = obs_st
                 u_txt = build_turn_context(
@@ -897,7 +929,11 @@ class StatelessCodeLoop(Planner):
         with preplan.lock:
             if preplan.done.is_set() and (preplan.error or not preplan.staged):
                 return False
-        if preplan.anchor_eef is not None and ctx.ring is not None:
+        if (
+            preplan.unstarted_at_launch == 0
+            and preplan.anchor_eef is not None
+            and ctx.ring is not None
+        ):
             actual = _extract_eef(ctx.ring.newest())
             if actual is not None:
                 drift = math.dist(preplan.anchor_eef[:3], actual[:3])

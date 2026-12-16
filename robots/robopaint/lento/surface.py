@@ -896,6 +896,8 @@ class LentoRoboPaintToolkit(Toolkit):
             cum_rows[0] = end_step
             stopped = chunk.get("stopped")
             rem = 0 if stopped is not None else int(chunk.get("remaining_rows", 0))
+            elapsed_wall = max(1e-4, time.perf_counter() - started)
+            wall_rem_s = round(rem * (elapsed_wall / max(1, end_step)), 4)
             cursor = {
                 "action": action,
                 "slice_index": int(chunk.get("slice_index", 0)),
@@ -903,6 +905,8 @@ class LentoRoboPaintToolkit(Toolkit):
                 "executed_rows": end_step,
                 "remaining_rows": rem,
                 "remaining_s": round(rem / obs_mod.CONTROL_HZ, 4),
+                "wall_remaining_s": wall_rem_s,
+                "target_eef": [round(float(v), 6) for v in intended],
                 "stopped": stopped,
             }
             last_cursor[0] = cursor

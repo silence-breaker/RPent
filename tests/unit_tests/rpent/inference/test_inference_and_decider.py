@@ -370,6 +370,30 @@ def test_tier0_proprioceptive_and_composite_decider_fallback():
             a0.backend == "local:proprioceptive" and a1.backend == "openai:Qwen3-VL-4B"
         )
         assert a1.score == 3.0 and a2.choice == "cup"
+        # Coerce string probabilities / yes-no / string score without failing.
+        from rpent.inference.decider import _parse_answer
+
+        assert (
+            _parse_answer(
+                needs_replan(),
+                {"name": "needs_replan", "probability": "0.25"},
+                1.0,
+                "b",
+            ).probability
+            == 0.25
+        )
+        assert (
+            _parse_answer(
+                needs_replan(), {"name": "needs_replan", "answer": "no"}, 1.0, "b"
+            ).probability
+            == 0.0
+        )
+        assert (
+            _parse_answer(
+                contact_risk(levels=5), {"name": "contact_risk", "score": "2"}, 1.0, "b"
+            ).score
+            == 2.0
+        )
 
         for bad_mode in ("malformed", "missing_q", "http_500"):
             gw.decider_mode = bad_mode
@@ -460,6 +484,9 @@ def test_media_upload_preuploader_dedup_fallback_and_video_vision_content():
                 imgs1, vids1, p0, p1 = up.resolve_frame_media(
                     f1, prefer_video=True, wait_timeout_s=2.0
                 )
+                # Cached static target start_t must not inflate fresh video span p0..p1.
+                assert p0 is not None and p1 is not None
+                assert p0 == vids1[0].start_t and p1 == vids1[0].done_t
                 imgs2, vids2, _, _ = up.resolve_frame_media(
                     f2, prefer_video=True, wait_timeout_s=2.0
                 )

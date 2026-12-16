@@ -253,19 +253,49 @@ def _extract_json(raw_text: str) -> dict[str, Any]:
     return obj
 
 
+def _coerce_num(val: Any) -> float | None:
+    if isinstance(val, bool) or val is None:
+        return None
+    if isinstance(val, (int, float)):
+        return float(val) if math.isfinite(val) else None
+    if isinstance(val, str):
+        try:
+            num = float(val.strip())
+        except ValueError:
+            return None
+        return num if math.isfinite(num) else None
+    return None
+
+
+def _coerce_prob(item: Mapping[str, Any]) -> float | None:
+    if (num := _coerce_num(item.get("probability"))) is not None:
+        return num
+    for key in ("answer", "value"):
+        val = item.get(key)
+        if isinstance(val, bool):
+            return 1.0 if val else 0.0
+        if isinstance(val, str):
+            low = val.strip().lower()
+            if low in {"yes", "true"}:
+                return 1.0
+            if low in {"no", "false"}:
+                return 0.0
+        elif (num := _coerce_num(val)) is not None:
+            return num
+    return None
+
+
 def _parse_answer(q: Question, item: Mapping[str, Any], ms: float, be: str) -> Answer:
     if q.kind == "yes_no":
-        p = item.get("probability")
-        if p is None and isinstance(item.get("answer"), bool):
-            p = 1.0 if item["answer"] else 0.0
-        if not isinstance(p, (int, float)) or isinstance(p, bool):
+        p = _coerce_prob(item)
+        if p is None:
             raise ValueError(f"missing numeric probability for {q.name!r}")
         return Answer(
             q.name, q.kind, probability=_clamp01(float(p)), latency_ms=ms, backend=be
         )
     if q.kind == "score":
-        s = item.get("score")
-        if not isinstance(s, (int, float)) or isinstance(s, bool):
+        s = _coerce_num(item.get("score"))
+        if s is None:
             raise ValueError(f"missing numeric score for {q.name!r}")
         top = float((q.levels or 5) - 1)
         val = max(0.0, min(top, float(s))) if math.isfinite(s) else 0.0

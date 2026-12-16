@@ -329,9 +329,13 @@ class VideoPreUploader:
             else:
                 staged_imgs.append(sm)
 
-        all_m = staged_vids + staged_imgs
-        p0 = min((m.start_t for m in all_m), default=None)
-        p1 = max((m.done_t for m in all_m), default=None)
+        span_m = (
+            staged_vids
+            if (prefer_video and staged_vids)
+            else (staged_vids + staged_imgs)
+        )
+        p0 = min((m.start_t for m in span_m), default=None)
+        p1 = max((m.done_t for m in span_m), default=None)
         return staged_imgs, staged_vids, p0, p1
 
     def close(self) -> None:

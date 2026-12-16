@@ -943,3 +943,49 @@ def test_video_preupload_tail_preplan_hit_rollbacks_async_observer_and_cli(
         assert res_nb.stats["tail_preplan_hits"] == 1
     finally:
         pol_nb.close()
+
+    # Cursor target_eef + wall_remaining_s anchors pre-plan without false drift rollback.
+    ring_t, clk_t = ObservationRing(size=6), SessionClock()
+    rob_t = _MockRobot(tmp_path / "e_tgt", solved=True, ring=ring_t, clock=clk_t)
+    pol_t = CodePolicyTools(rob_t, output_dir=tmp_path / "p_tgt", timeout_s=10.0)
+    t1_tgt = "robo.slow_move(dx=0.10, drift_dx=0.0, sleep_s=0.18)\n"
+    with _LoopbackSseServer(
+        [t1_tgt, "robo.finish(summary='target-anchored')\n"]
+    ) as srv_t:
+        try:
+            be_t = ApiStatelessBackend(base_url=srv_t.url, model="Lento-1.0")
+            cfg_t = SilkyLoopConfig(
+                max_turns=3,
+                early_done_threshold=None,
+                tail_preplan=True,
+                tail_preplan_lead_s=2.0,
+                tail_drift_tolerance_m=0.01,
+            )
+            lp_t = StatelessCodeLoop(
+                backend=be_t,
+                output_dir=tmp_path / "r_tgt",
+                config=cfg_t,
+                obs_ring=ring_t,
+                clock=clk_t,
+                decider=dec,
+            )
+            ring_t.push(
+                ObsFrame(
+                    clk_t.now(),
+                    (_PNG,),
+                    ({"camera": "target", "static": True},),
+                    state={"robot": {"eef_position_world_m": [0.0, 0.0, 0.1]}},
+                    eef_pos=(0.0, 0.0, 0.1),
+                    motion_cursor={
+                        "wall_remaining_s": 0.2,
+                        "remaining_s": 0.2,
+                        "target_eef": [0.10, 0.0, 0.1],
+                    },
+                )
+            )
+            res_t = _run(lp_t, pol_t, "Target anchor.", n=3)
+            assert res_t.stop_reason == "finish"
+            assert res_t.stats["tail_preplan_hits"] == 1
+            assert res_t.stats["tail_preplan_discards"] == 0
+        finally:
+            pol_t.close()
