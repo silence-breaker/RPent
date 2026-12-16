@@ -40,12 +40,13 @@ EXPECTED_ROBOTS = (
     "robocasa",
     "robodojo",
     "robolab",
+    "robopaint",
     "robotwin",
     "yam",
 )
 
 # EFE drives one external episode and offers no task switch or reset.
-ROBOTS_WITHOUT_DASHBOARD = ("efe",)
+ROBOTS_WITHOUT_DASHBOARD = ("efe", "robopaint")
 
 PROMPT_VARIABLES = {
     "metaworld": {
@@ -103,6 +104,11 @@ PROMPT_VARIABLES = {
         "task": "BananaInBowlTask",
         "seed": 0,
         "policy_backend": "pi05",
+    },
+    "robopaint": {
+        "code_api": "lento",
+        "pointing_mode": "molmo",
+        "task_instruction": "Copy target glyph onto the main sheet.",
     },
     "robotwin": {
         "task_name": "block_hammer_beat",
