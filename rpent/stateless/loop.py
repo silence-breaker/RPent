@@ -25,7 +25,7 @@ import threading
 import time
 from collections.abc import Callable, Generator, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -378,6 +378,9 @@ class StatelessCodeLoop(Planner):
         clock = self._clock or tk.session_clock or SessionClock()
         raw_b = tk.workspace_safety_bounds()
         b = self._bounds or (WorkspaceBounds.from_mapping(raw_b) if raw_b else None)
+        if self._bounds is None and b is not None and not self._cfg.stream_statements:
+            cap = tk.max_calls if is_cp else b.max_calls_per_statement
+            b = replace(b, max_calls_per_statement=max(b.max_calls_per_statement, cap))
         rt, cf = self._cfg.risk_threshold, self._cfg.confirmations
         gate = self._gate or EmbodiedSafetyGate(
             bounds=b, decider=self._decider, risk_threshold=rt, confirmations=cf

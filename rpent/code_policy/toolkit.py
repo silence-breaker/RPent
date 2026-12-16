@@ -167,6 +167,11 @@ class CodePolicyTools(Toolkit):
         """Return the prefix stripped when binding ``data.<name>`` helpers."""
         return self._data_prefix
 
+    @property
+    def max_calls(self) -> int:
+        """Maximum robot/data calls permitted within a single executed code cell."""
+        return self._max_calls
+
     def has_underlying_tool(self, name: str) -> bool:
         """Return whether the borrowed toolkit registers ``name``."""
         return any(item.name == name for item in self._toolkit.list_tools())

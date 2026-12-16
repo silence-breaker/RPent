@@ -1190,3 +1190,71 @@ def test_video_preupload_tail_preplan_hit_rollbacks_async_observer_and_cli(
     raw_v, ref_v = snapshot_video_payloads(def_frame)
     assert raw_v == () and ref_v and up_urls
     up_bg.close()
+
+
+def test_batch_mode_aligns_safety_call_cap_with_cell_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Batch mode (stream_statements=False) executes multi-call turns up to cell max_calls."""
+    monkeypatch.setattr(logging_module, "_output_dir", tmp_path)
+    from rpent.stateless.safety_gate import WorkspaceBounds
+
+    class _SeqBatchBackend:
+        def __init__(self, texts: list[str]) -> None:
+            self._texts = list(texts)
+            self._idx = 0
+
+        def stream_turn(self, **_kw: Any):
+            yield StreamChunk("", True)
+
+        def generate_turn(self, **_kw: Any) -> BackendTurnResult:
+            out = self._texts[min(self._idx, len(self._texts) - 1)]
+            self._idx += 1
+            return BackendTurnResult(out)
+
+    ten_moves = "\n".join("robo.move_delta(dx=0.01, dy=0.0, dz=0.0)" for _ in range(10))
+    batch_code = (
+        f"```python\n{ten_moves}\nrobo.finish(status='success', summary='ok')\n```"
+    )
+
+    rob = _MockRobot(
+        tmp_path / "env_batch",
+        bounds={"x_range_m": (-0.5, 0.5), "y_range_m": (-0.5, 0.5), "min_z_m": 0.0},
+    )
+    pol = CodePolicyTools(rob, output_dir=tmp_path / "pol_batch", max_calls=20)
+    try:
+        lp = StatelessCodeLoop(
+            backend=_SeqBatchBackend([batch_code]),
+            output_dir=tmp_path / "out_batch",
+            config=SilkyLoopConfig(
+                max_turns=2, stream_statements=False, early_done_threshold=None
+            ),
+        )
+        rep = _run(lp, pol, n=1)
+        assert rep.stats["safety_denials"] == 0
+        assert len(rob.moves) == 10
+    finally:
+        pol.close()
+
+    # Explicit workspace_bounds override still enforces its own max_calls_per_statement.
+    rob2 = _MockRobot(tmp_path / "env_strict")
+    pol2 = CodePolicyTools(rob2, output_dir=tmp_path / "pol_strict", max_calls=20)
+    try:
+        lp2 = StatelessCodeLoop(
+            backend=_SeqBatchBackend(
+                [
+                    batch_code,
+                    "```python\nrobo.finish(status='success', summary='done')\n```",
+                ]
+            ),
+            output_dir=tmp_path / "out_strict",
+            config=SilkyLoopConfig(
+                max_turns=3, stream_statements=False, early_done_threshold=None
+            ),
+            workspace_bounds=WorkspaceBounds(max_calls_per_statement=2),
+        )
+        rep2 = _run(lp2, pol2, n=1)
+        assert rep2.stats["safety_denials"] >= 1
+        assert len(rob2.moves) == 0
+    finally:
+        pol2.close()
