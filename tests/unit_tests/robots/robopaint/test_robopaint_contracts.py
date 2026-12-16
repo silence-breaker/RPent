@@ -347,6 +347,10 @@ def test_robopaint_package_init_and_prompts_are_strictly_lazy() -> None:
     )
     assert "robo.move_pose" in sys_msg and '"max_cells": 80' in sys_msg
     assert "1024x1024" in sys_msg
+    assert "percentile(depth, 90)" in sys_msg
+    assert "888 * scale / 1024" in sys_msg
+    assert "r['result']['grounding']['world_xyz']" in sys_msg
+    assert "depth[511, 511] / intrinsics[0, 0]" not in sys_msg
     assert sys_msg.count(STATELESS_RULES.strip()) == 1
     with pytest.raises(ValueError, match="pointing_mode"):
         bundle.render("system", {"pointing_mode": "bad"})
@@ -1148,6 +1152,16 @@ def test_video_stopped_slice_and_cli_validation(
         target, pointing_mode="none", prefer_video_stream=False, video_mode="dual"
     )
     assert spec.parse_config(exp_dual_args).task_desc["video_mode"] == "dual"
+    _, def_dual_args = _parse_cli(
+        target,
+        pointing_mode="none",
+        prefer_video_stream=False,
+        observer_url="http://127.0.0.1:26794/v1",
+        observer=True,
+    )
+    def_dual_cfg = spec.parse_config(def_dual_args)
+    assert def_dual_cfg.task_desc["micro_slice_steps"] == 80
+    assert def_dual_cfg.task_desc["video_mode"] == "dual"
 
     dual_cli = _FakeRcbClient()
     dual_calls: list[dict[str, Any]] = []
