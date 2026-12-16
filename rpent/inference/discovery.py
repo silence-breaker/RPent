@@ -54,6 +54,7 @@ MANIFEST_PATH = "/v1/ruainfer/manifest"
 ROLES_PATH = "/v1/ruainfer/roles"
 HEALTH_PATH = "/health"
 OBSERVATIONS_PATH = "/v1/ruainfer/observations"
+MEDIA_UPLOAD_PATH = "/v1/ruainfer/media"
 EVICT_PATH = "/v1/ruainfer/evict"
 _KNOWN = frozenset(
     "url base_url endpoint protocol model_id model api_key timeout_s capabilities".split()
@@ -181,6 +182,8 @@ class InferenceContext:
         self._lock, self._grounder_client = threading.Lock(), None
         ru = config.ruainfer_url
         self._ruainfer_url = ru.rstrip("/") if ru else None
+        mu = config.media_upload_url
+        self._media_upload_url = mu.rstrip("/") if mu else None
         cp = manifest.extra.get("control_plane") if manifest else None
         self._cp: dict[str, str] = {}
         if isinstance(cp, Mapping):
@@ -339,6 +342,61 @@ class InferenceContext:
             refs["default"] = str(body["frame_ref"])
         oid = str(body.get("observation_id") or observation_id or "")
         return ObservationUploadResult(oid, refs, dict(body))
+
+    @property
+    def supports_media_upload(self) -> bool:
+        """Whether RUAInfer media pre-upload (``/v1/ruainfer/media``) is available."""
+        if self._media_upload_url is None and self._ruainfer_url is None:
+            return False
+        with self._lock:
+            return self._supported.get("media", True)
+
+    def put_media(
+        self,
+        media_id: str,
+        raw_bytes: bytes,
+        *,
+        media_type: str = "video/mp4",
+        camera: str = "primary",
+        meta: Mapping[str, Any] | None = None,
+        timeout_s: float = 5.0,
+    ) -> str | None:
+        """Upload raw media bytes to ``/v1/ruainfer/media`` and return its URL."""
+        if not raw_bytes or not self.supports_media_upload:
+            return None
+        if self._media_upload_url is not None:
+            p = urllib.parse.urlparse(self._media_upload_url).path.rstrip("/")
+            url = (
+                self._media_upload_url
+                if p and p != "/v1"
+                else f"{openai_origin_url(self._media_upload_url)}{MEDIA_UPLOAD_PATH}"
+            )
+        else:
+            assert self._ruainfer_url is not None
+            path = (
+                self._cp.get("media_upload_path")
+                or self._cp.get("media_path")
+                or MEDIA_UPLOAD_PATH
+            )
+            url = _resolve_url(path, openai_origin_url(self._ruainfer_url))
+        b64 = base64.b64encode(bytes(raw_bytes)).decode("ascii")
+        pl: dict[str, Any] = {
+            "media_id": media_id,
+            "camera": camera,
+            "media_type": media_type,
+            "data_b64": b64,
+        }
+        if meta:
+            pl["meta"] = dict(meta)
+        hdrs = auth_headers(self.planner.api_key) if self.planner else None
+        ok, body = self._post_cp(url, pl, "media", hdrs, timeout_s)
+        if not ok or not isinstance(body, Mapping):
+            return None
+        for key in ("url", "media_url", "video_url", "ref"):
+            val = body.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+        return None
 
     def evict_planner(
         self,

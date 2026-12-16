@@ -32,6 +32,7 @@ DEFAULT_RPC_TIMEOUT_S = 60.0
 _OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 _POINT_MODES = frozenset({"manipulation", "native", "surface"})
 _Mode = Literal["manipulation", "native", "surface"]
+_DIRECT_REF_PREFIXES = ("http://", "https://", "file://", "data:", "ruainfer://")
 
 
 class RpcError(RuntimeError):
@@ -82,19 +83,29 @@ def build_vision_content(
     *,
     images: Sequence[bytes] = (),
     frame_refs: Sequence[str] = (),
+    videos: Sequence[bytes] = (),
+    video_refs: Sequence[str] = (),
 ) -> list[dict[str, Any]]:
-    """Build OpenAI multimodal content blocks for text, frame refs, and PNGs."""
+    """Build OpenAI multimodal content blocks for text, images, and MP4 videos."""
     blocks: list[dict[str, Any]] = [{"type": "text", "text": text}]
     for r in frame_refs:
         if r:
-            blocks.append(
-                {"type": "image_url", "image_url": {"url": f"ruainfer://frame/{r}"}}
-            )
+            u = r if r.startswith(_DIRECT_REF_PREFIXES) else f"ruainfer://frame/{r}"
+            blocks.append({"type": "image_url", "image_url": {"url": u}})
     for raw in images:
         if raw:
             b64 = base64.b64encode(raw).decode("ascii")
             u = f"data:image/png;base64,{b64}"
             blocks.append({"type": "image_url", "image_url": {"url": u}})
+    for vr in video_refs:
+        if vr:
+            u = vr if vr.startswith(_DIRECT_REF_PREFIXES) else f"ruainfer://media/{vr}"
+            blocks.append({"type": "video_url", "video_url": {"url": u}})
+    for vraw in videos:
+        if vraw:
+            b64 = base64.b64encode(vraw).decode("ascii")
+            u = f"data:video/mp4;base64,{b64}"
+            blocks.append({"type": "video_url", "video_url": {"url": u}})
     return blocks
 
 

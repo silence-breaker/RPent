@@ -163,6 +163,7 @@ class InferenceConfig:
     decider: RoleEndpointConfig | None = None
     duplex: RoleEndpointConfig | None = None
     grounder: RoleEndpointConfig | None = None
+    media_upload_url: str | None = None
     evict_on_turn_end: bool = True
     discovery_timeout_s: float = 5.0
 
@@ -197,6 +198,7 @@ class InferenceConfig:
             return None
 
         ruainfer_url = _pick(("ruainfer_url",), ("RUAINFER_URL",))
+        media_upload_url = _pick(("media_upload_url",), ("RUAINFER_MEDIA_UPLOAD_URL",))
         default_key = _pick(("api_key",), ("OPENAI_API_KEY",))
         eps: dict[str, RoleEndpointConfig | None] = {}
         for role in ALL_MODEL_ROLES:
@@ -220,4 +222,9 @@ class InferenceConfig:
             eps["observer"] = replace(obs, url=pln.url, api_key=k)
         evict = _get(args, "evict_on_turn_end")
         ev = True if evict is None else bool(evict)
-        return cls(ruainfer_url=ruainfer_url, evict_on_turn_end=ev, **eps)
+        return cls(
+            ruainfer_url=ruainfer_url,
+            media_upload_url=media_upload_url,
+            evict_on_turn_end=ev,
+            **eps,
+        )

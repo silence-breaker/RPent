@@ -26,6 +26,7 @@ from rpent.session.obs_ring import (
     ObservationRing,
     ObsFrame,
     ObsSnapshot,
+    VideoClip,
 )
 from rpent.session.records import (
     ActionRecord,
@@ -62,5 +63,6 @@ __all__ = [
     "StepRecord",
     "TaskRecord",
     "ToolCallRecord",
+    "VideoClip",
     "format_timing_table",
 ]

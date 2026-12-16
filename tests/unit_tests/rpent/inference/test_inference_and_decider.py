@@ -37,17 +37,21 @@ from rpent.inference import (
     RoleEndpointConfig,
     RoleRpcTransport,
     RpcError,
+    VideoPreUploader,
     addressed_to_agent,
     build_inference_context,
+    build_vision_content,
     contact_risk,
     fetch_ruainfer_manifest,
     intent_complete,
     needs_replan,
     parse_model_role,
+    snapshot_video_payloads,
     step_done,
     target_choice,
     validate_questions,
 )
+from rpent.session import ObservationRing, ObsFrame, SessionClock, VideoClip
 
 _PR = {"url": "/v1", "protocol": "openai_http", "model_id": "RLinf/Lento-1.0"}
 _DR = {"url": "/decider/v1", "protocol": "openai_http", "model_id": "Qwen3-VL-4B"}
@@ -73,6 +77,7 @@ _MANIFEST: dict[str, Any] = {
 class _LoopbackGateway:
     def __init__(self) -> None:
         self.disc_mode, self.obs_status, self.evict_status = "manifest", 200, 200
+        self.media_status, self.media_delay = 200, 0.0
         self.rpc_mode, self.decider_mode, self.decider_delay = "ok", "ok", 0.0
         self.requests: list[tuple[str, str, Any]] = []
         gw = self
@@ -133,6 +138,15 @@ class _LoopbackGateway:
                     )
                 if self.path == "/v1/ruainfer/evict":
                     return self._send(gw.evict_status, {"ok": gw.evict_status == 200})
+                if self.path == "/v1/ruainfer/media":
+                    if gw.media_delay > 0:
+                        time.sleep(gw.media_delay)
+                    if gw.media_status != 200:
+                        return self._send(gw.media_status, {"error": "media"})
+                    mid = body.get("media_id", "m")
+                    return self._send(
+                        200, {"url": f"file:///dev/shm/ruainfer/media/{mid}"}
+                    )
                 if self.path.endswith("/rpc"):
                     return self._rpc(body)
                 if self.path.endswith("/chat/completions"):
@@ -368,3 +382,192 @@ def test_tier0_proprioceptive_and_composite_decider_fallback():
             slow.decide([needs_replan()], text="slow")[0].backend
             == "local:proprioceptive"
         )
+
+
+def test_media_upload_preuploader_dedup_fallback_and_video_vision_content():
+    blocks = build_vision_content(
+        "watch",
+        images=(b"\x89PNG",),
+        frame_refs=(
+            "bare-1",
+            "file:///dev/shm/a.png",
+            "https://ex/b.png",
+            "data:image/png;base64,AA==",
+        ),
+        videos=(b"ftypmp42",),
+        video_refs=("file:///dev/shm/clip.mp4", "vid-ref-2"),
+    )
+    urls = [
+        (b["type"], b.get("image_url", b.get("video_url", {})).get("url"))
+        for b in blocks[1:]
+    ]
+    assert urls == [
+        ("image_url", "ruainfer://frame/bare-1"),
+        ("image_url", "file:///dev/shm/a.png"),
+        ("image_url", "https://ex/b.png"),
+        ("image_url", "data:image/png;base64,AA=="),
+        ("image_url", "data:image/png;base64,iVBORw=="),
+        ("video_url", "file:///dev/shm/clip.mp4"),
+        ("video_url", "ruainfer://media/vid-ref-2"),
+        ("video_url", "data:video/mp4;base64,ZnR5cG1wNDI="),
+    ]
+
+    cfg_env = InferenceConfig.from_args(
+        None, env={"RUAINFER_MEDIA_UPLOAD_URL": "http://127.0.0.1:9/m"}
+    )
+    assert cfg_env.media_upload_url == "http://127.0.0.1:9/m"
+    cfg_arg = InferenceConfig.from_args({"media_upload_url": "http://127.0.0.1:8"})
+    assert cfg_arg.media_upload_url == "http://127.0.0.1:8"
+
+    with _LoopbackGateway() as gw:
+        cfg = InferenceConfig(ruainfer_url=gw.url, media_upload_url=gw.url)
+        with build_inference_context(cfg) as ctx:
+            assert ctx.supports_media_upload is True
+            ring, clock = ObservationRing(size=4), SessionClock()
+            with VideoPreUploader(inference_ctx=ctx, clock=clock) as up:
+                up.attach(ring)
+                target_png = b"\x89PNG-static-target"
+                cam_png = b"\x89PNG-live-cam"
+                metas = (
+                    {"camera": "target", "static": True},
+                    {"camera": "canvas_cam"},
+                )
+                f1 = ring.push(
+                    ObsFrame(
+                        t=clock.now(),
+                        images=(target_png, cam_png),
+                        image_metas=metas,
+                        videos=(
+                            VideoClip(
+                                "canvas_cam", b"mp4-slice-1", fps=10, num_frames=8
+                            ),
+                        ),
+                    )
+                )
+                f2 = ring.push(
+                    ObsFrame(
+                        t=clock.now(),
+                        images=(target_png, b"\x89PNG-live-cam-2"),
+                        image_metas=metas,
+                        videos=(
+                            VideoClip(
+                                "canvas_cam", b"mp4-slice-2", fps=10, num_frames=8
+                            ),
+                        ),
+                    )
+                )
+                assert f1 is not None and f2 is not None
+                imgs1, vids1, p0, p1 = up.resolve_frame_media(
+                    f1, prefer_video=True, wait_timeout_s=2.0
+                )
+                imgs2, vids2, _, _ = up.resolve_frame_media(
+                    f2, prefer_video=True, wait_timeout_s=2.0
+                )
+                assert len(vids1) == 1 and vids1[0].remote_uploaded is True
+                assert vids1[0].url.startswith("file:///dev/shm/ruainfer/media/")
+                assert f1.video_refs["canvas_cam"] == vids1[0].url
+                assert [i.camera for i in imgs1] == ["target"]
+                assert [i.camera for i in imgs2] == ["target"]
+                assert imgs1[0].sha256 == imgs2[0].sha256
+                assert p0 is not None and p1 is not None and p0 <= p1
+                # Static target image uploaded exactly once via SHA-256 deduplication.
+                target_posts = [
+                    b
+                    for _, p, b in gw.requests
+                    if p == "/v1/ruainfer/media" and b.get("camera") == "target"
+                ]
+                assert len(target_posts) == 1
+                all_imgs, _, _, _ = up.resolve_frame_media(
+                    f1, prefer_video=False, wait_timeout_s=2.0
+                )
+                assert {i.camera for i in all_imgs} == {"target", "canvas_cam"}
+
+                # Decider accepts videos/video_refs and sends video_url blocks to VLM.
+                rem = OpenAICompatibleDecider(
+                    base_url=f"{gw.url}/decider/v1", model="Qwen3-VL-4B"
+                )
+                comp = CompositeDecider(remote=rem)
+                ans = comp.decide(
+                    [needs_replan()],
+                    text="check video",
+                    videos=(b"inline-mp4",),
+                    video_refs=(vids1[0].url,),
+                )
+                assert ans[0].backend == "openai:Qwen3-VL-4B"
+                last_chat = next(
+                    b
+                    for _, p, b in reversed(gw.requests)
+                    if p.endswith("/chat/completions")
+                )
+                vblocks = [
+                    blk
+                    for blk in last_chat["messages"][1]["content"]
+                    if blk["type"] == "video_url"
+                ]
+                assert (
+                    len(vblocks) == 2 and vblocks[0]["video_url"]["url"] == vids1[0].url
+                )
+
+                # Timeout & 404 fallback produce data:video/mp4;base64,... with remote_uploaded=False.
+                gw.media_delay = 0.25
+                f_slow = ObsFrame(
+                    t=clock.now(),
+                    videos=(VideoClip("scene_cam", b"mp4-slow", fps=10, num_frames=4),),
+                )
+                ring.push(f_slow)
+                _, vids_to, _, _ = up.resolve_frame_media(f_slow, wait_timeout_s=0.01)
+                assert len(vids_to) == 1 and vids_to[0].remote_uploaded is False
+                assert vids_to[0].url.startswith("data:video/mp4;base64,")
+
+                gw.media_delay, gw.media_status = 0.0, 404
+                assert ctx.put_media("m404", b"abc") is None
+                assert ctx.supports_media_upload is False
+                f_404 = ObsFrame(
+                    t=clock.now(),
+                    videos=(VideoClip("scene_cam", b"mp4-404", fps=10, num_frames=4),),
+                )
+                ring.push(f_404)
+                _, vids_404, _, _ = up.resolve_frame_media(f_404, wait_timeout_s=1.0)
+                assert len(vids_404) == 1 and vids_404[0].remote_uploaded is False
+                assert vids_404[0].url.startswith("data:video/mp4;base64,")
+
+    # snapshot_video_payloads: VideoClip.video_ref, extra video_refs, and concurrent mutation safety.
+    assert snapshot_video_payloads(None) == ((), ())
+    f_snap = ObsFrame(
+        t=1.0,
+        videos=(
+            VideoClip("cam_a", b"raw-a", video_ref="file:///a.mp4"),
+            VideoClip("cam_b", b"raw-b"),
+        ),
+        video_refs={"cam_extra": "file:///extra.mp4"},
+    )
+    raws, refs = snapshot_video_payloads(f_snap)
+    assert raws == (b"raw-b",) and refs == ("file:///a.mp4", "file:///extra.mp4")
+
+    stop = threading.Event()
+    errs: list[Exception] = []
+
+    def _mutator() -> None:
+        i = 0
+        while not stop.is_set():
+            f_snap.video_refs["cam_b"] = f"file:///b-{i}.mp4"
+            f_snap.video_refs[f"dyn_{i % 4}"] = f"file:///d-{i}.mp4"
+            f_snap.video_refs.pop("cam_b", None)
+            i += 1
+
+    th = threading.Thread(target=_mutator, daemon=True)
+    th.start()
+    try:
+        for _ in range(400):
+            try:
+                r_raw, r_ref = snapshot_video_payloads(f_snap)
+                # cam_b must ALWAYS appear in either raw bytes or refs (zero TOCTOU drop).
+                has_b = b"raw-b" in r_raw or any("file:///b-" in u for u in r_ref)
+                assert has_b and "file:///a.mp4" in r_ref
+            except Exception as exc:
+                errs.append(exc)
+                break
+    finally:
+        stop.set()
+        th.join(timeout=2.0)
+    assert errs == []

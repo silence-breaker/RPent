@@ -148,6 +148,8 @@ class Decider(Protocol):
         text: str = "",
         images: Sequence[bytes] = (),
         frame_refs: Sequence[str] = (),
+        videos: Sequence[bytes] = (),
+        video_refs: Sequence[str] = (),
         state: Mapping[str, Any] | None = None,
     ) -> list[Answer]: ...
 
@@ -167,10 +169,12 @@ class ProprioceptiveLocalDecider:
         text: str = "",
         images: Sequence[bytes] = (),
         frame_refs: Sequence[str] = (),
+        videos: Sequence[bytes] = (),
+        video_refs: Sequence[str] = (),
         state: Mapping[str, Any] | None = None,
     ) -> list[Answer]:
         """Answer typed questions using local proprioception and syntax heuristics."""
-        del images, frame_refs
+        del images, frame_refs, videos, video_refs
         validate_questions(questions)
         t0, st = time.perf_counter(), state or {}
         ans = [self._one(q, text, st) for q in questions]
@@ -312,6 +316,8 @@ class OpenAICompatibleDecider:
         text: str = "",
         images: Sequence[bytes] = (),
         frame_refs: Sequence[str] = (),
+        videos: Sequence[bytes] = (),
+        video_refs: Sequence[str] = (),
         state: Mapping[str, Any] | None = None,
     ) -> list[Answer]:
         """Evaluate all ``questions`` in a single multimodal VLM call."""
@@ -333,7 +339,13 @@ class OpenAICompatibleDecider:
         if state:
             u_obj["state"] = dict(state)
         raw_u = json.dumps(u_obj, ensure_ascii=False, default=str)
-        uc = build_vision_content(raw_u, images=images, frame_refs=frame_refs)
+        uc = build_vision_content(
+            raw_u,
+            images=images,
+            frame_refs=frame_refs,
+            videos=videos,
+            video_refs=video_refs,
+        )
         body = {
             "model": self.model,
             "messages": [
@@ -389,11 +401,20 @@ class CompositeDecider:
         text: str = "",
         images: Sequence[bytes] = (),
         frame_refs: Sequence[str] = (),
+        videos: Sequence[bytes] = (),
+        video_refs: Sequence[str] = (),
         state: Mapping[str, Any] | None = None,
     ) -> list[Answer]:
         """Short-circuit confident Tier-0 answers; batch uncertain ones to ``remote``."""
         validate_questions(questions)
-        kw = {"text": text, "images": images, "frame_refs": frame_refs, "state": state}
+        kw = {
+            "text": text,
+            "images": images,
+            "frame_refs": frame_refs,
+            "videos": videos,
+            "video_refs": video_refs,
+            "state": state,
+        }
         local_ans = self.local.decide(questions, **kw)
         if self.remote is None:
             return local_ans

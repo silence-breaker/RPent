@@ -33,6 +33,7 @@ from rpent.session import (
     ObsFrame,
     ObsSnapshot,
     SessionClock,
+    VideoClip,
     format_timing_table,
 )
 from rpent.utils.serialization import (
@@ -72,7 +73,7 @@ def test_session_clock_and_seven_clocks_table():
     assert "median (ms)" in table and "p95 (ms)" in table and "..." in table
 
 
-def test_change_gate_visual_pos_heartbeat_and_validation():
+def test_change_gate_visual_pos_heartbeat_video_only_and_validation():
     bad_cases = (
         ({"visual_threshold": -0.1}, "visual_threshold"),
         ({"pos_threshold_m": float("nan")}, "pos_threshold_m"),
@@ -98,8 +99,17 @@ def test_change_gate_visual_pos_heartbeat_and_validation():
         False,
     )
 
+    # Video-only micro-slice frames (empty image_bytes) use pos_delta_m + heartbeat_s
+    # without wiping out the last visual thumbnail baseline.
+    p2 = (0.010, 0.0, 0.1)
+    assert g.check(t=3.4, image_bytes=b"", eef_pos=p2)[:2] == (True, True)
+    assert g.check(t=3.5, image_bytes=b"", eef_pos=p2)[:2] == (False, False)
+    assert g.check(t=5.5, image_bytes=b"", eef_pos=p2)[:2] == (True, False)
+    keep, chg, vd, _ = g.check(t=5.6, image_bytes=img0, eef_pos=p2)
+    assert keep and chg and vd > 10.0
 
-def test_observation_ring_concurrency_settling_and_limits():
+
+def test_observation_ring_concurrency_settling_video_and_listeners():
     with pytest.raises(ValueError, match="positive integer"):
         ObservationRing(size=0)
 
@@ -107,16 +117,58 @@ def test_observation_ring_concurrency_settling_and_limits():
     ring = ObservationRing(size=3, gate=gate)
     assert ring.newest() is None and ring.snapshot() is None and ring.latest(0) == []
 
+    seen: list[tuple[int, int | None]] = []
+
+    def _bad_cb(_frame: ObsFrame) -> None:
+        raise RuntimeError("listener boom")
+
+    def _good_cb(frame: ObsFrame) -> None:
+        # Calling ring.newest() inside a listener proves lock is not held.
+        nw = ring.newest()
+        seen.append((frame.seq, nw.seq if nw is not None else None))
+
+    unreg_bad = ring.add_listener(_bad_cb)
+    unreg_good = ring.add_listener(_good_cb)
+    ring.add_listener(_good_cb)  # duplicate registration is idempotent
+
     for i, shade in enumerate((0, 40, 80, 120)):
         stored = ring.push(ObsFrame(t=float(i), images=(_png(shade),)))
         assert stored is not None and stored.seq == i + 1
     assert len(ring) == 3 and ring.seq == 4
+    assert seen == [(1, 1), (2, 2), (3, 3), (4, 4)]
     assert [f.seq for f in ring.latest(2)] == [3, 4]
     snap = ring.snapshot(now_t=3.5)
     assert isinstance(snap, ObsSnapshot) and snap.ring_seq == 4
     assert snap.captured_age_s == pytest.approx(0.5)
     assert ring.changed_after(1.5).seq == 3 and ring.changed_after(9.0) is None
     assert ring.push(ObsFrame(t=3.5, images=(_png(120),))) is None
+    assert len(seen) == 4  # dropped frame does not fire listeners
+
+    clip = VideoClip(
+        camera="canvas_cam",
+        mp4_bytes=b"\x00\x00\x00\x18ftypmp42",
+        fps=10,
+        num_frames=8,
+        start_step=0,
+        end_step=8,
+        t_start=3.6,
+        t_end=4.4,
+    )
+    vframe = ring.push(
+        ObsFrame(
+            t=4.4,
+            eef_pos=(0.05, 0.0, 0.1),
+            videos=(clip,),
+            motion_cursor={"remaining_s": 1.2, "slice_index": 0, "slice_count": 2},
+        )
+    )
+    assert vframe is not None and vframe.videos == (clip,)
+    assert vframe.motion_cursor["remaining_s"] == 1.2
+    assert seen[-1] == (5, 5)
+
+    unreg_bad()
+    unreg_good()
+    ring.remove_listener(_good_cb)  # idempotent removal
 
     def _producer() -> None:
         time.sleep(0.02)
@@ -124,9 +176,10 @@ def test_observation_ring_concurrency_settling_and_limits():
 
     t = threading.Thread(target=_producer, daemon=True)
     t.start()
-    settled = ring.wait_settled_after(4.0, settle_window_s=0.04, timeout_s=0.5)
+    settled = ring.wait_settled_after(4.5, settle_window_s=0.04, timeout_s=0.5)
     t.join(timeout=1.0)
     assert settled is not None and settled.t == 5.0
+    assert len(seen) == 5  # unregistered listener no longer called
     assert ring.wait_settled_after(10.0, settle_window_s=0.02, timeout_s=0.05) is None
     with pytest.raises(ValueError, match="settle_window_s"):
         ring.wait_settled_after(0.0, settle_window_s=-1.0)

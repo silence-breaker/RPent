@@ -21,10 +21,13 @@ import math
 import threading
 import time
 from collections import deque
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
+from rpent.utils.logging import get_logger
+
+logger = get_logger("session.obs_ring")
 DEFAULT_THUMB_SIZE: tuple[int, int] = (96, 60)
 
 
@@ -53,6 +56,21 @@ def _max_delta(prev: Sequence[float] | None, cur: Sequence[float] | None) -> flo
     return max((abs(a - b) for a, b in zip(prev, cur, strict=True)), default=0.0)
 
 
+@dataclass(frozen=True)
+class VideoClip:
+    """One micro-sliced camera MP4 clip attached to an ``ObsFrame``."""
+
+    camera: str
+    mp4_bytes: bytes
+    fps: int = 10
+    num_frames: int = 0
+    start_step: int = 0
+    end_step: int = 0
+    t_start: float = 0.0
+    t_end: float = 0.0
+    video_ref: str | None = None
+
+
 @dataclass
 class ObsFrame:
     """One timestamped multimodal observation stored in ``ObservationRing``."""
@@ -68,6 +86,9 @@ class ObsFrame:
     changed: bool = True
     visual_diff: float = 0.0
     pos_delta_m: float = 0.0
+    videos: tuple[VideoClip, ...] = ()
+    video_refs: dict[str, str] = field(default_factory=dict)
+    motion_cursor: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -104,6 +125,21 @@ class EmbodiedChangeGate:
         self._last_joint: tuple[float, ...] | None = None
         self._last_kept_t: float | None = None
 
+    def _record_baseline(
+        self,
+        t: float,
+        cur_thumb: bytes | None,
+        eef: tuple[float, ...] | None,
+        jnt: tuple[float, ...] | None,
+    ) -> None:
+        if cur_thumb is not None:
+            self._last_thumb = cur_thumb
+        if eef is not None:
+            self._last_eef = eef
+        if jnt is not None:
+            self._last_joint = jnt
+        self._last_kept_t = t
+
     def _check_prepared(
         self,
         *,
@@ -111,12 +147,12 @@ class EmbodiedChangeGate:
         cur_thumb: bytes | None,
         eef_pos: Sequence[float] | None = None,
         joint_pos: Sequence[float] | None = None,
+        has_video: bool = False,
     ) -> tuple[bool, bool, float, float]:
         eef = tuple(float(v) for v in eef_pos) if eef_pos is not None else None
         jnt = tuple(float(v) for v in joint_pos) if joint_pos is not None else None
         if self._last_kept_t is None:
-            self._last_thumb, self._last_eef = cur_thumb, eef
-            self._last_joint, self._last_kept_t = jnt, t
+            self._record_baseline(t, cur_thumb, eef, jnt)
             return True, True, 0.0, 0.0
         vdiff = (
             _mean_abs_diff(self._last_thumb, cur_thumb)
@@ -124,10 +160,17 @@ class EmbodiedChangeGate:
             else 0.0
         )
         pdelta = max(_max_delta(self._last_eef, eef), _max_delta(self._last_joint, jnt))
-        changed = vdiff >= self.visual_threshold or pdelta >= self.pos_threshold_m
+        init_pose = has_video and (
+            (eef is not None and self._last_eef is None)
+            or (jnt is not None and self._last_joint is None)
+        )
+        changed = (
+            vdiff >= self.visual_threshold
+            or pdelta >= self.pos_threshold_m
+            or init_pose
+        )
         if changed or (t - self._last_kept_t) >= self.heartbeat_s:
-            self._last_thumb, self._last_eef = cur_thumb, eef
-            self._last_joint, self._last_kept_t = jnt, t
+            self._record_baseline(t, cur_thumb, eef, jnt)
             return True, changed, vdiff, pdelta
         return False, False, vdiff, pdelta
 
@@ -158,6 +201,7 @@ class ObservationRing:
         self._cond, self._gate, self._seq = threading.Condition(), gate, 0
         self._last_changed_t: float | None = None
         self._last_changed_mono: float | None = None
+        self._listeners: list[Callable[[ObsFrame], None]] = []
 
     @property
     def seq(self) -> int:
@@ -175,16 +219,32 @@ class ObservationRing:
         with self._cond:
             return len(self._frames)
 
+    def add_listener(self, cb: Callable[[ObsFrame], None]) -> Callable[[], None]:
+        """Register a callback invoked outside the ring lock after each kept push."""
+        with self._cond:
+            if cb not in self._listeners:
+                self._listeners.append(cb)
+        return lambda: self.remove_listener(cb)
+
+    def remove_listener(self, cb: Callable[[ObsFrame], None]) -> None:
+        """Unregister a previously registered push listener, if present."""
+        with self._cond:
+            try:
+                self._listeners.remove(cb)
+            except ValueError:
+                pass
+
     def push(
-        self, frame: ObsFrame, *, seq: int | None = None, apply_gate: bool | None = None
+        self,
+        frame: ObsFrame,
+        *,
+        seq: int | None = None,
+        apply_gate: bool | None = None,
     ) -> ObsFrame | None:
-        """Insert a frame, decoding thumbnails outside the lock."""
+        """Insert a frame, decoding thumbnails and firing listeners outside the lock."""
         gate = self._gate if (apply_gate is None or apply_gate) else None
-        th = (
-            _thumbnail(frame.images[0], gate.thumb_size)
-            if (gate and frame.images)
-            else None
-        )
+        img0 = frame.images[0] if frame.images else b""
+        th = _thumbnail(img0, gate.thumb_size) if (gate and img0) else None
         with self._cond:
             if gate is not None:
                 keep, chg, vd, pd = gate._check_prepared(
@@ -192,6 +252,7 @@ class ObservationRing:
                     cur_thumb=th,
                     eef_pos=frame.eef_pos,
                     joint_pos=frame.joint_pos,
+                    has_video=bool(frame.videos),
                 )
                 frame.changed, frame.visual_diff, frame.pos_delta_m = chg, vd, pd
                 if not keep:
@@ -202,8 +263,14 @@ class ObservationRing:
             if frame.changed:
                 self._last_changed_t = frame.t
                 self._last_changed_mono = time.monotonic()
+            listeners = tuple(self._listeners)
             self._cond.notify_all()
-            return frame
+        for cb in listeners:
+            try:
+                cb(frame)
+            except Exception:
+                logger.warning("ObservationRing listener failed", exc_info=True)
+        return frame
 
     def newest(self) -> ObsFrame | None:
         """Return the most recently stored frame, or ``None`` when empty."""
@@ -256,4 +323,10 @@ class ObservationRing:
                 self._cond.wait(timeout=wait_s)
 
 
-__all__ = ["EmbodiedChangeGate", "ObsFrame", "ObsSnapshot", "ObservationRing"]
+__all__ = [
+    "EmbodiedChangeGate",
+    "ObsFrame",
+    "ObsSnapshot",
+    "ObservationRing",
+    "VideoClip",
+]
