@@ -283,7 +283,7 @@ class VideoPreUploader:
             self.on_frame(frame)
             with self._lock:
                 tasks = list(self._frame_tasks.get(id(frame), ()))
-        has_videos = bool(frame.videos)
+        has_videos, has_images = bool(frame.videos), bool(frame.images)
         deadline = time.monotonic() + max(0.0, float(wait_timeout_s))
         staged_imgs: list[StagedMedia] = []
         dyn_imgs: list[StagedMedia] = []
@@ -295,6 +295,8 @@ class VideoPreUploader:
             if kind == "image" and prefer_video and has_videos:
                 if not _is_static_ref_image(cam, meta):
                     continue
+            if kind == "video" and not prefer_video and has_images:
+                continue
             if isinstance(item, StagedMedia):
                 sm = item
             else:
@@ -332,11 +334,12 @@ class VideoPreUploader:
                 if not _is_static_ref_image(cam, meta):
                     dyn_imgs.append(sm)
 
-        span_m = (
-            staged_vids
-            if (prefer_video and staged_vids)
-            else ((staged_vids + dyn_imgs) or staged_imgs)
-        )
+        if prefer_video and staged_vids:
+            span_m = staged_vids
+        elif not prefer_video and (dyn_imgs or staged_imgs):
+            span_m = dyn_imgs or staged_imgs
+        else:
+            span_m = (staged_vids + dyn_imgs) or staged_imgs
         p0 = min((m.start_t for m in span_m), default=None)
         p1 = max((m.done_t for m in span_m), default=None)
         return staged_imgs, staged_vids, p0, p1

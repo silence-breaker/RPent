@@ -256,7 +256,8 @@ def execute_ee_pose_motion_with_result(
             else tuple(video_cameras)
         )
         req_depth = "last" if is_last else "none"
-        req_video = "both" if len(sub) == 1 and video_mode == "mp4" else video_mode
+        sim_video = "mp4" if video_mode == "dual" else video_mode
+        req_video = "both" if len(sub) == 1 and sim_video == "mp4" else sim_video
         res = env.submit(
             "ee_pose",
             sub,

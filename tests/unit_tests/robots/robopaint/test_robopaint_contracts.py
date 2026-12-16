@@ -1124,3 +1124,76 @@ def test_video_stopped_slice_and_cli_validation(
         and "wall_remaining_s" in mid_f.motion_cursor
     )
     tk_img.close()
+
+    # Dual-track CLI auto detection and runtime slice payload (5 PNGs + 2 MP4 clips).
+    _, dual_args = _parse_cli(
+        target,
+        pointing_mode="none",
+        micro_slice_steps=15,
+        prefer_video_stream=False,
+        observer_url="http://127.0.0.1:26794/v1",
+        observer=True,
+    )
+    assert spec.parse_config(dual_args).task_desc["video_mode"] == "dual"
+    _, off_args = _parse_cli(
+        target,
+        pointing_mode="none",
+        micro_slice_steps=15,
+        prefer_video_stream=False,
+        observer_url="http://127.0.0.1:26794/v1",
+        observer=False,
+    )
+    assert spec.parse_config(off_args).task_desc["video_mode"] == "none"
+    _, exp_dual_args = _parse_cli(
+        target, pointing_mode="none", prefer_video_stream=False, video_mode="dual"
+    )
+    assert spec.parse_config(exp_dual_args).task_desc["video_mode"] == "dual"
+
+    dual_cli = _FakeRcbClient()
+    dual_calls: list[dict[str, Any]] = []
+
+    def _dual_submit(action_type, actions, **kw):
+        assert action_type == "ee_pose"
+        r_arr = np.asarray(actions, float)
+        dual_calls.append(dict(kw, rows=len(r_arr)))
+        dual_cli.steps += len(r_arr)
+        dual_cli.tcp = [float(v) for v in r_arr[-1]]
+        cams = tuple(kw["cameras"])
+        is_final = len(cams) == len(_CAMS)
+        d = np.full((8, 8), 0.32, np.float32)
+        return SimpleNamespace(
+            stopped=None,
+            meta={
+                "executed_rows": len(r_arr),
+                "control_steps_chunk": len(r_arr) * 2,
+                "proprio": {"now": dual_cli.joints + dual_cli.tcp},
+            },
+            video=dict.fromkeys(cams, b"mp4-dual"),
+            last=dict.fromkeys(cams, slice_rgb),
+            last_depth=dict.fromkeys(cams, d) if is_final else {},
+        )
+
+    dual_cli.submit = _dual_submit
+    tk_dual = LentoRoboPaintToolkit(
+        env=RoboPaintEnvClient(client=dual_cli),
+        target_image=target,
+        dashboard_events=NullDashboardEventSink(),
+        pointing_mode="none",
+        state_output_dir=tmp_path / "dual_tk",
+        micro_slice_steps=4,
+        video_mode="dual",
+    )
+    res_dual = _act(tk_dual, "move_delta", dxyz=(0.01, 0.0, 0.0), max_steps=10)
+    assert res_dual["result"]["status"] == "completed"
+    assert tuple(dual_calls[0]["cameras"]) == obs_mod.DEFAULT_VIDEO_CAMERAS
+    assert dual_calls[0]["video"] == "mp4"
+    assert tuple(dual_calls[-1]["cameras"]) == _CAMS
+    frames_dual = tk_dual.observation_ring.latest(5)
+    assert len(frames_dual) == 3
+    for f_d in frames_dual[1:]:
+        assert len(f_d.images) == 5
+        assert [m["camera"] for m in f_d.image_metas] == [*_CAMS, "target"]
+        assert tuple(c.camera for c in f_d.videos) == obs_mod.DEFAULT_VIDEO_CAMERAS
+    assert any((tmp_path / "dual_tk").rglob("canvas_cam.png"))
+    assert any((tmp_path / "dual_tk").rglob("canvas_cam.mp4"))
+    tk_dual.close()

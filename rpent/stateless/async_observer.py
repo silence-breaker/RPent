@@ -44,6 +44,7 @@ class AsyncObserverConfig:
     contact_window_s: float = 1.5
     cooldown_s: float = 0.25
     replan_threshold: float = 0.7
+    non_contact_replan_threshold: float | None = None
     grace_timeout_s: float = 1.0
 
     def __post_init__(self) -> None:
@@ -55,6 +56,9 @@ class AsyncObserverConfig:
         rt = self.replan_threshold
         if not math.isfinite(rt) or not (0.0 <= rt <= 1.0):
             raise ValueError("replan_threshold must be in [0, 1]")
+        nct = self.non_contact_replan_threshold
+        if nct is not None and (not math.isfinite(nct) or not (0.0 <= nct <= 1.0)):
+            raise ValueError("non_contact_replan_threshold must be in [0, 1]")
 
 
 @dataclass(frozen=True)
@@ -176,8 +180,11 @@ class AsyncEnvironmentObserver:
         epoch: int,
         prefix: str,
     ) -> ObserverVerdict:
+        u_vids, vrefs = snapshot_video_payloads(obs)
         if imgs:
-            u_imgs = imgs
+            u_imgs, refs = imgs, ()
+        elif u_vids or vrefs:
+            u_imgs, refs = (), ()
         elif obs is not None:
             live_imgs = tuple(
                 img
@@ -197,13 +204,10 @@ class AsyncEnvironmentObserver:
                     else {},
                 )
             )
-            u_imgs = (
-                live_imgs if (obs.videos or obs.video_refs or live_imgs) else obs.images
-            )
+            u_imgs = live_imgs if live_imgs else obs.images
+            refs = (obs.frame_ref,) if obs and obs.frame_ref else ()
         else:
-            u_imgs = ()
-        refs = (obs.frame_ref,) if obs and obs.frame_ref else ()
-        u_vids, vrefs = snapshot_video_payloads(obs)
+            u_imgs, refs = (), ()
         ans = self._decider.decide(
             [needs_replan()],
             text=plan,
@@ -214,7 +218,12 @@ class AsyncEnvironmentObserver:
             state=st,
         )[0]
         p = ans.probability or 0.0
-        trig = p >= self._cfg.replan_threshold
+        eff_thr = (
+            self._cfg.replan_threshold
+            if (contact or self._cfg.non_contact_replan_threshold is None)
+            else self._cfg.non_contact_replan_threshold
+        )
+        trig = p >= eff_thr
         sfx = f" (contact={contact})" if prefix.startswith("observer") else ""
         rsn = f"{prefix} p={p:.2f}{sfx}" if trig else ""
         v = ObserverVerdict(trig, p, rsn, contact, epoch, cell, ans.backend)

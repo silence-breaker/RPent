@@ -405,6 +405,9 @@ def build_planner(
     prefer_video_stream: bool = True,
     tail_preplan: bool = True,
     tail_preplan_lead_s: float = 5.5,
+    enable_observer: bool = True,
+    observer_replan_threshold: float = 0.7,
+    observer_non_contact_threshold: float | None = None,
     inference_context: Any | None = None,
 ) -> Planner:
     """Build a planner for the given backend, resolving credentials from env vars."""
@@ -500,9 +503,12 @@ def build_planner(
             reasoning_effort=reasoning_effort,
         )
     if planner_type == "stateless":
+        import math
+
         from rpent.inference import InferenceConfig, build_inference_context
         from rpent.stateless import (
             ApiStatelessBackend,
+            AsyncObserverConfig,
             SilkyLoopConfig,
             StatelessCodeLoop,
         )
@@ -547,12 +553,27 @@ def build_planner(
             if (early_done_threshold is not None and early_done_threshold > 0.0)
             else None
         )
+        if (
+            not math.isfinite(observer_replan_threshold)
+            or observer_replan_threshold > 1.0
+        ):
+            raise ValueError("observer_replan_threshold must be finite and <= 1.0")
+        eff_obs = bool(enable_observer) and observer_replan_threshold > 0.0
+        eff_obs_thr = (
+            float(observer_replan_threshold) if observer_replan_threshold > 0.0 else 0.7
+        )
+        obs_cfg = AsyncObserverConfig(
+            enabled=eff_obs,
+            replan_threshold=eff_obs_thr,
+            non_contact_replan_threshold=observer_non_contact_threshold,
+        )
         cfg = SilkyLoopConfig(
             max_turns=max_cells if max_cells is not None else 20,
             max_seconds=t_s,
             max_tokens=max_tokens,
             stream_statements=stream_statements,
             enable_thinking=enable_thinking,
+            enable_observer=eff_obs,
             early_done_threshold=eff_early,
             evict_on_turn_end=evict,
             prefer_video_stream=prefer_video_stream,
@@ -565,6 +586,7 @@ def build_planner(
             config=cfg,
             inference_ctx=inf_ctx,
             owns_inference_ctx=owns,
+            observer_config=obs_cfg,
         )
     if planner_type == "flash":
         from rpent.planner.flash import FlashPlanner

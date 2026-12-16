@@ -272,6 +272,24 @@ def _build_argparser() -> argparse.ArgumentParser:
         help="Remaining motion ETA threshold (seconds) to start tail pre-planning.",
     )
     ap.add_argument(
+        "--observer",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Enable asynchronous environment observer in stateless mode.",
+    )
+    ap.add_argument(
+        "--observer-replan-threshold",
+        type=float,
+        default=0.7,
+        help="Observer needs_replan probability threshold in [0, 1] (<=0 disables observer).",
+    )
+    ap.add_argument(
+        "--observer-non-contact-threshold",
+        type=float,
+        default=None,
+        help="Optional observer needs_replan threshold outside contact windows (contact=False).",
+    )
+    ap.add_argument(
         "--context-window",
         type=int,
         default=None,
@@ -497,6 +515,9 @@ def _start_continuation_session(
         prefer_video_stream=args.prefer_video_stream,
         tail_preplan=args.tail_preplan,
         tail_preplan_lead_s=args.tail_preplan_lead_s,
+        enable_observer=args.observer,
+        observer_replan_threshold=args.observer_replan_threshold,
+        observer_non_contact_threshold=args.observer_non_contact_threshold,
         inference_context=vars(args).get("inference_context"),
     )
     session_message = _handoff_message(
@@ -819,6 +840,9 @@ def main() -> int:
             prefer_video_stream=args.prefer_video_stream,
             tail_preplan=args.tail_preplan,
             tail_preplan_lead_s=args.tail_preplan_lead_s,
+            enable_observer=args.observer,
+            observer_replan_threshold=args.observer_replan_threshold,
+            observer_non_contact_threshold=args.observer_non_contact_threshold,
             inference_context=inference_context,
         )
         daemons, runtime_kwargs = robot_spec.init_runtime(

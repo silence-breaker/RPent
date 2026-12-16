@@ -204,9 +204,11 @@ def _frame_media(
 ) -> tuple[tuple[bytes, ...], tuple[str, ...], tuple[bytes, ...], tuple[str, ...]]:
     if obs is None:
         return (), (), (), ()
-    refs = (obs.frame_ref,) if obs.frame_ref else ()
     vids, vrefs = snapshot_video_payloads(obs)
-    return obs.images, refs, vids, vrefs
+    if vids or vrefs:
+        return (), (), vids, vrefs
+    refs = (obs.frame_ref,) if obs.frame_ref else ()
+    return obs.images, refs, (), ()
 
 
 def _vec3_finite(cand: Any) -> tuple[float, ...] | None:
@@ -463,18 +465,19 @@ class StatelessCodeLoop(Planner):
             s_imgs, s_vids, p0, p1 = ctx.uploader.resolve_frame_media(
                 obs, prefer_video=prefer_v
             )
-            by_cam = {c.camera: c for c in obs.videos}
-            for sm in s_vids:
-                c = by_cam.get(sm.camera)
-                t_vids.append(
-                    TurnVideo(
-                        sm.camera,
-                        b"",
-                        sm.url,
-                        c.fps if c else 10,
-                        c.num_frames if c else 0,
+            if prefer_v:
+                by_cam = {c.camera: c for c in obs.videos}
+                for sm in s_vids:
+                    c = by_cam.get(sm.camera)
+                    t_vids.append(
+                        TurnVideo(
+                            sm.camera,
+                            b"",
+                            sm.url,
+                            c.fps if c else 10,
+                            c.num_frames if c else 0,
+                        )
                     )
-                )
             if (
                 not t_vids
                 and obs.images
@@ -645,10 +648,14 @@ class StatelessCodeLoop(Planner):
         ft = obs.t if obs is not None else None
         p0_c = min(p0, req_t) if p0 is not None else None
         p1_c = min(p1, req_t) if p1 is not None else None
-        raw_imgs = tuple(i.png_bytes for i in t_imgs if i.png_bytes)
-        refs = tuple(i.frame_ref for i in t_imgs if i.frame_ref)
-        raw_vids = tuple(v.mp4_bytes for v in t_vids if v.mp4_bytes)
-        vrefs = tuple(v.video_ref for v in t_vids if v.video_ref)
+        obs_vids, obs_vrefs = snapshot_video_payloads(obs)
+        if obs_vids or obs_vrefs:
+            s_imgs, s_refs, s_vids, s_vrefs = (), (), obs_vids, obs_vrefs
+        else:
+            s_imgs = tuple(i.png_bytes for i in t_imgs if i.png_bytes)
+            s_refs = tuple(i.frame_ref for i in t_imgs if i.frame_ref)
+            s_vids = tuple(v.mp4_bytes for v in t_vids if v.mp4_bytes)
+            s_vrefs = tuple(v.video_ref for v in t_vids if v.video_ref)
 
         def _emit(stmt: ParsedStatement, ht: float | None) -> None:
             if stop_ev.is_set():
@@ -668,10 +675,10 @@ class StatelessCodeLoop(Planner):
                 tm.extra["tail_preplanned"] = True
             fut = ctx.gate.submit_assess(
                 stmt.source,
-                images=raw_imgs,
-                frame_refs=refs,
-                videos=raw_vids,
-                video_refs=vrefs,
+                images=s_imgs,
+                frame_refs=s_refs,
+                videos=s_vids,
+                video_refs=s_vrefs,
                 state=obs_st,
             )
             on_ready(stmt, tm, fut)
@@ -877,7 +884,9 @@ class StatelessCodeLoop(Planner):
 
         def _check_obs(ptxt: str) -> bool:
             nonlocal last_seq
-            if ctx.observer is None:
+            if ctx.abort.is_set():
+                return True
+            if ctx.observer is None or queued:
                 return False
             ctx.observer.set_active_plan(ptxt)
             mid = None

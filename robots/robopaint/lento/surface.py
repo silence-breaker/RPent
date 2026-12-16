@@ -96,7 +96,7 @@ class LentoRoboPaintToolkit(Toolkit):
         owned_inference_context: Any = None,
         micro_slice_steps: int = obs_mod.DEFAULT_MICRO_SLICE_STEPS,
         video_fps: int = obs_mod.DEFAULT_VIDEO_FPS,
-        video_mode: Literal["mp4", "frames", "none"] = "mp4",
+        video_mode: Literal["mp4", "dual", "frames", "none"] = "mp4",
     ) -> None:
         if pointing_mode not in {"molmo", "none"}:
             raise ValueError(f"unsupported pointing_mode: {pointing_mode!r}")
@@ -106,7 +106,7 @@ class LentoRoboPaintToolkit(Toolkit):
             raise ValueError("micro_slice_steps must be a positive integer")
         if type(video_fps) is not int or video_fps < 1:
             raise ValueError("video_fps must be a positive integer")
-        if video_mode not in {"mp4", "frames", "none"}:
+        if video_mode not in {"mp4", "dual", "frames", "none"}:
             raise ValueError(f"unsupported video_mode: {video_mode!r}")
         obs_mod.validate_service_cameras(env.spec())
         tpath, tsha, trgb = obs_mod.load_target_image(target_image)
@@ -300,6 +300,7 @@ class LentoRoboPaintToolkit(Toolkit):
         end_step: int = 0,
         t_start: float = 0.0,
         t_end: float = 0.0,
+        allowed_cameras: tuple[str, ...] | None = None,
     ) -> tuple[VideoClip, ...]:
         if not videos:
             return ()
@@ -315,8 +316,45 @@ class LentoRoboPaintToolkit(Toolkit):
                 t_end=t_end,
             )
             for cam, raw in videos.items()
-            if isinstance(raw, (bytes, bytearray, memoryview)) and raw
+            if (allowed_cameras is None or str(cam) in allowed_cameras)
+            and isinstance(raw, (bytes, bytearray, memoryview))
+            and raw
         )
+
+    def _slice_images(
+        self,
+        rec: StepRecord,
+        robot_slice: dict[str, Any],
+        last_rgbs: Mapping[str, Any],
+    ) -> tuple[tuple[bytes, ...], tuple[dict[str, Any], ...]]:
+        s_rec = replace(rec, state={**rec.state, "robot": robot_slice})
+        if all(c in last_rgbs for c in ROBOPAINT_CAMERAS):
+            s_frame = obs_mod.PaintFrame(
+                s_rec,
+                {c: np.asarray(last_rgbs[c], np.uint8) for c in ROBOPAINT_CAMERAS},
+                self._target_rgb,
+                target_png=self._target_png,
+            )
+            m_list, p_list = s_frame.images()
+            return tuple(p_list), tuple(m_list)
+        from PIL import Image
+
+        base_metas, base_pngs = self._frame.images()
+        sz = obs_mod.ROBOPAINT_MODEL_IMAGE_SIZE
+        metas = [dict(m) for m in base_metas]
+        pngs = list(base_pngs)
+        for i, cam in enumerate(ROBOPAINT_CAMERAS):
+            if cam not in last_rgbs:
+                continue
+            arr = np.asarray(last_rgbs[cam], np.uint8)
+            resized = np.asarray(
+                Image.fromarray(arr).resize((sz, sz), Image.Resampling.LANCZOS),
+                np.uint8,
+            )
+            pngs[i] = sf.encode_png_bytes(resized)
+            metas[i]["native_width"] = int(arr.shape[1])
+            metas[i]["native_height"] = int(arr.shape[0])
+        return tuple(pngs), tuple(metas)
 
     def _commit_prepared(
         self,
@@ -347,11 +385,10 @@ class LentoRoboPaintToolkit(Toolkit):
                 elapsed_s=round(elapsed_s, 4),
                 extras={"task": self._task_instruction},
             ) as step:
-                if mp4_items:
-                    for cam, raw in mp4_items.items():
-                        if self.state.save(f"{cam}.mp4", raw) is None:
-                            raise OSError(f"failed to save {cam}.mp4")
-                else:
+                for cam, raw in mp4_items.items():
+                    if self.state.save(f"{cam}.mp4", raw) is None:
+                        raise OSError(f"failed to save {cam}.mp4")
+                if not mp4_items or self._video_mode == "dual":
                     for cam, rgb in prep["raw_rgbs"].items():
                         if self.state.save(f"{cam}.png", rgb) is None:
                             raise OSError(f"failed to save {cam}.png")
@@ -388,8 +425,13 @@ class LentoRoboPaintToolkit(Toolkit):
                 end_step=int(cmeta.get("end_step", 0)),
                 t_start=float(cmeta.get("t_start", 0.0)),
                 t_end=float(cmeta.get("t_end", 0.0)),
+                allowed_cameras=(
+                    obs_mod.DEFAULT_VIDEO_CAMERAS
+                    if self._video_mode == "dual"
+                    else None
+                ),
             )
-            if clips:
+            if clips and self._video_mode != "dual":
                 imgs: tuple[bytes, ...] = (self._target_png,)
                 metas: tuple[dict[str, Any], ...] = (dict(self._target_meta),)
             else:
@@ -928,10 +970,22 @@ class LentoRoboPaintToolkit(Toolkit):
             final_clip_meta[0] = cmeta
             if rem <= 0 or stopped is not None:
                 return
-            clips = self._build_video_clips(chunk.get("videos"), **cmeta)
+            clips = self._build_video_clips(
+                chunk.get("videos"),
+                allowed_cameras=(
+                    obs_mod.DEFAULT_VIDEO_CAMERAS
+                    if self._video_mode == "dual"
+                    else None
+                ),
+                **cmeta,
+            )
             last_rgbs = chunk.get("last_rgbs") or {}
             has_all_rgbs = all(c in last_rgbs for c in ROBOPAINT_CAMERAS)
-            if not clips and not has_all_rgbs:
+            if (
+                not clips
+                and not has_all_rgbs
+                and not (self._video_mode == "dual" and last_rgbs)
+            ):
                 return
             prop = chunk.get("proprio_now")
             eef: tuple[float, ...] | None = None
@@ -953,19 +1007,11 @@ class LentoRoboPaintToolkit(Toolkit):
             st = self._build_state_dict(
                 obs_id=rec.state["observation_id"], robot=robot_slice, refs=refs
             )
-            if clips:
+            if clips and self._video_mode != "dual":
                 s_imgs: tuple[bytes, ...] = (self._target_png,)
                 s_metas: tuple[dict[str, Any], ...] = (dict(self._target_meta),)
             else:
-                s_rec = replace(rec, state={**rec.state, "robot": robot_slice})
-                s_frame = obs_mod.PaintFrame(
-                    s_rec,
-                    {c: np.asarray(last_rgbs[c], np.uint8) for c in ROBOPAINT_CAMERAS},
-                    self._target_rgb,
-                    target_png=self._target_png,
-                )
-                m_list, p_list = s_frame.images()
-                s_imgs, s_metas = tuple(p_list), tuple(m_list)
+                s_imgs, s_metas = self._slice_images(rec, robot_slice, last_rgbs)
             self._obs_ring.push(
                 ObsFrame(
                     t=t_now,

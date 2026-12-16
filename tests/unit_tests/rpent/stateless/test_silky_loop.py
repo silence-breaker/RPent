@@ -827,11 +827,19 @@ def test_video_preupload_tail_preplan_hit_rollbacks_async_observer_and_cli(
             "--tail-preplan-lead-s",
             "3.25",
             "--no-prefer-video-stream",
+            "--no-observer",
+            "--observer-replan-threshold",
+            "0.85",
+            "--observer-non-contact-threshold",
+            "0.995",
         ]
     )
     assert ns.media_upload_url == "http://127.0.0.1:9001"
     assert ns.tail_preplan is False and ns.tail_preplan_lead_s == 3.25
     assert ns.prefer_video_stream is False
+    assert ns.observer is False
+    assert ns.observer_replan_threshold == 0.85
+    assert ns.observer_non_contact_threshold == 0.995
     b_kw: dict[str, Any] = {
         "output_dir": tmp_path / "cli_b",
         "recipe_tag": "r",
@@ -842,12 +850,22 @@ def test_video_preupload_tail_preplan_hit_rollbacks_async_observer_and_cli(
         "prefer_video_stream": ns.prefer_video_stream,
         "tail_preplan": ns.tail_preplan,
         "tail_preplan_lead_s": ns.tail_preplan_lead_s,
+        "enable_observer": ns.observer,
+        "observer_replan_threshold": ns.observer_replan_threshold,
+        "observer_non_contact_threshold": ns.observer_non_contact_threshold,
     }
     with build_planner("stateless", **b_kw) as built:
         assert isinstance(built, StatelessCodeLoop)
         assert built._cfg.prefer_video_stream is False
         assert built._cfg.tail_preplan is False
         assert built._cfg.tail_preplan_lead_s == 3.25
+        assert built._cfg.enable_observer is False
+        assert built._obs_cfg is not None
+        assert built._obs_cfg.enabled is False
+        assert built._obs_cfg.replan_threshold == 0.85
+        assert built._obs_cfg.non_contact_replan_threshold == 0.995
+    with pytest.raises(ValueError, match="observer_replan_threshold"):
+        build_planner("stateless", **{**b_kw, "observer_replan_threshold": 1.2})
 
     # 6. Mid-stream preplan error after stmt 0 is NOT swallowed, empty preplan falls back,
     #    cancelled SSE generator closes deterministically, and non-preupload batch video works.
@@ -1005,3 +1023,120 @@ def test_video_preupload_tail_preplan_hit_rollbacks_async_observer_and_cli(
             assert res_t.stats["tail_preplan_discards"] == 0
         finally:
             pol_t.close()
+
+    # 7. Dual-track media routing (PNG-only planner + MP4-only decider/observer),
+    #    non_contact_replan_threshold suppression, and mid-stream skip once queued.
+    dt_ring, dt_clk = ObservationRing(size=4), SessionClock()
+    dt_rob = _MockRobot(tmp_path / "e_dt", solved=True, ring=dt_ring, clock=dt_clk)
+    dt_pol = CodePolicyTools(dt_rob, output_dir=tmp_path / "p_dt", timeout_s=10.0)
+    dec_calls: list[tuple[str, int, int]] = []
+    be_calls: list[tuple[int, int]] = []
+
+    class _DualTrackDecider:
+        def decide(self, questions, **kw):
+            q = questions[0]
+            imgs_n = len(kw.get("images") or ())
+            vids_n = len(kw.get("videos") or ()) + len(kw.get("video_refs") or ())
+            dec_calls.append((q.name, imgs_n, vids_n))
+            if q.name == "needs_replan":
+                return [Answer(q.name, q.kind, probability=0.95, confidence=0.95)]
+            if q.name == "contact_risk":
+                return [Answer(q.name, q.kind, score=0.0, confidence=0.95)]
+            return [Answer(q.name, q.kind, probability=0.0, confidence=0.95)]
+
+    class _DualTrackBackend:
+        def stream_turn(self, *, images=(), videos=(), **_kw):
+            be_calls.append((len(images), len(videos)))
+            for s in (
+                "robo.slow_move(dx=0.02, sleep_s=0.12)\n",
+                "robo.finish(summary='dual-ok')\n",
+            ):
+                yield StreamChunk(text=s, headers_t=time.monotonic())
+
+        def generate_turn(self, **_kw):
+            raise AssertionError("batch unused")
+
+    try:
+        dt_ring.push(
+            ObsFrame(
+                dt_clk.now(),
+                (_PNG, b"cam1", b"cam2", b"cam3", b"cam4"),
+                (
+                    {"camera": "target", "static": True},
+                    {"camera": "scene_cam"},
+                    {"camera": "canvas_cam"},
+                    {"camera": "practice_cam"},
+                    {"camera": "side_cam"},
+                ),
+                state={"robot": {"eef_position_world_m": [0.0, 0.0, 0.1]}},
+                videos=(
+                    VideoClip("scene_cam", b"mp4-scene", fps=10, num_frames=4),
+                    VideoClip("canvas_cam", b"mp4-canvas", fps=10, num_frames=4),
+                ),
+            )
+        )
+        cfg_dt = SilkyLoopConfig(
+            max_turns=3,
+            stream_statements=True,
+            early_done_threshold=None,
+            preupload_media=True,
+            prefer_video_stream=False,
+            tail_preplan=False,
+        )
+        obs_dt = AsyncObserverConfig(
+            min_step_interval=1,
+            cooldown_s=0.0,
+            replan_threshold=0.7,
+            non_contact_replan_threshold=0.995,
+        )
+        lp_dt = StatelessCodeLoop(
+            backend=_DualTrackBackend(),
+            output_dir=tmp_path / "r_dt",
+            config=cfg_dt,
+            obs_ring=dt_ring,
+            clock=dt_clk,
+            decider=_DualTrackDecider(),
+            observer_config=obs_dt,
+        )
+        res_dt = _run(lp_dt, dt_pol, "Dual track.", n=3)
+        assert res_dt.stop_reason == "finish"
+        assert res_dt.stats["observer_interrupts"] == 0
+        assert be_calls == [(5, 0)]
+        assert ("contact_risk", 0, 2) in dec_calls and (
+            "needs_replan",
+            0,
+            1,
+        ) in dec_calls
+
+        # Same 0.95 probability still interrupts immediately during contact window.
+        con_obs = AsyncEnvironmentObserver(
+            policy=dt_pol,
+            decider=_DualTrackDecider(),
+            obs_ring=dt_ring,
+            config=obs_dt,
+        )
+        v_con = con_obs._decide(
+            "robo.grasp()",
+            {},
+            (),
+            dt_ring.newest(),
+            True,
+            1,
+            0,
+            "observer needs_replan",
+        )
+        assert v_con.needs_replan is True
+        v_nc = con_obs._decide(
+            "robo.move_delta()",
+            {},
+            (),
+            dt_ring.newest(),
+            False,
+            1,
+            0,
+            "observer needs_replan",
+        )
+        assert v_nc.needs_replan is False
+        con_obs.close()
+    finally:
+        dt_pol.close()
