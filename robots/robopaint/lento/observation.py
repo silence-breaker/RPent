@@ -44,6 +44,10 @@ DEFAULT_MAX_STEPS = 20
 DEFAULT_MICRO_SLICE_STEPS = 8
 DEFAULT_VIDEO_FPS = 10
 DEFAULT_VIDEO_CAMERAS = ("canvas_cam", "scene_cam")
+DUAL_OBSERVER_CAMERA = "scene_cam"
+DUAL_OBSERVER_VIDEO_SIZE = 256
+DUAL_OBSERVER_VIDEO_FPS = 4
+DUAL_OBSERVER_WINDOW_FRAMES = 6
 DEFAULT_SURFACE_Z_M = 0.02
 DEFAULT_BRUSH_PLUNGE_M = 0.025
 PLUNGE_MARGIN_M = 0.005
@@ -256,7 +260,7 @@ def execute_ee_pose_motion_with_result(
             else tuple(video_cameras)
         )
         req_depth = "last" if is_last else "none"
-        sim_video = "mp4" if video_mode == "dual" else video_mode
+        sim_video = "none" if video_mode == "dual" else video_mode
         req_video = "both" if len(sub) == 1 and sim_video == "mp4" else sim_video
         res = env.submit(
             "ee_pose",

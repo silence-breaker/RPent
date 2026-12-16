@@ -8,5 +8,6 @@ python = ">=3.10,<3.13"
 requires = ["tool-lento"]
 
 dependencies = [
+  "av<19",
   "scipy",
 ]

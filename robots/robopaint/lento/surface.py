@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import threading
 import time
+from collections import deque
 from collections.abc import Mapping
 from copy import deepcopy
 from dataclasses import replace
@@ -124,6 +125,9 @@ class LentoRoboPaintToolkit(Toolkit):
         self._micro_slice_steps = micro_slice_steps
         self._video_fps = video_fps
         self._video_mode = video_mode
+        self._scene_window: deque[np.ndarray] = deque(
+            maxlen=obs_mod.DUAL_OBSERVER_WINDOW_FRAMES
+        )
         self._env = env
         self._task_id = task_id
         self._pointing_mode = pointing_mode
@@ -321,6 +325,42 @@ class LentoRoboPaintToolkit(Toolkit):
             and raw
         )
 
+    def _dual_scene_clips(
+        self,
+        scene_rgb: Any,
+        *,
+        start_step: int = 0,
+        end_step: int = 0,
+        t_start: float = 0.0,
+        t_end: float = 0.0,
+    ) -> tuple[VideoClip, ...]:
+        if self._video_mode != "dual" or scene_rgb is None:
+            return ()
+        from PIL import Image
+
+        sz = obs_mod.DUAL_OBSERVER_VIDEO_SIZE
+        arr = np.asarray(scene_rgb, np.uint8)
+        if arr.shape[0] != sz or arr.shape[1] != sz:
+            arr = np.asarray(
+                Image.fromarray(arr).resize((sz, sz), Image.Resampling.BILINEAR),
+                np.uint8,
+            )
+        self._scene_window.append(arr)
+        win = tuple(self._scene_window)
+        return (
+            VideoClip(
+                camera=obs_mod.DUAL_OBSERVER_CAMERA,
+                mp4_bytes=b"",
+                fps=obs_mod.DUAL_OBSERVER_VIDEO_FPS,
+                num_frames=max(4, len(win)),
+                start_step=start_step,
+                end_step=end_step,
+                t_start=t_start,
+                t_end=t_end,
+                frames=win,
+            ),
+        )
+
     def _slice_images(
         self,
         rec: StepRecord,
@@ -417,20 +457,24 @@ class LentoRoboPaintToolkit(Toolkit):
             eef = tuple(float(v) for v in robot["eef_position_world_m"])
             jnt = tuple(float(v) for v in robot["joint_positions_rad"])
             cmeta = dict(clip_meta or {})
-            clips = self._build_video_clips(
-                mp4_items,
-                fps=int(cmeta.get("fps", self._video_fps)),
-                num_frames=int(cmeta.get("num_frames", 0)),
-                start_step=int(cmeta.get("start_step", 0)),
-                end_step=int(cmeta.get("end_step", 0)),
-                t_start=float(cmeta.get("t_start", 0.0)),
-                t_end=float(cmeta.get("t_end", 0.0)),
-                allowed_cameras=(
-                    obs_mod.DEFAULT_VIDEO_CAMERAS
-                    if self._video_mode == "dual"
-                    else None
-                ),
-            )
+            if self._video_mode == "dual":
+                clips = self._dual_scene_clips(
+                    prep["raw_rgbs"].get(obs_mod.DUAL_OBSERVER_CAMERA),
+                    start_step=int(cmeta.get("start_step", 0)),
+                    end_step=int(cmeta.get("end_step", 0)),
+                    t_start=float(cmeta.get("t_start", 0.0)),
+                    t_end=float(cmeta.get("t_end", self._clock.now())),
+                )
+            else:
+                clips = self._build_video_clips(
+                    mp4_items,
+                    fps=int(cmeta.get("fps", self._video_fps)),
+                    num_frames=int(cmeta.get("num_frames", 0)),
+                    start_step=int(cmeta.get("start_step", 0)),
+                    end_step=int(cmeta.get("end_step", 0)),
+                    t_start=float(cmeta.get("t_start", 0.0)),
+                    t_end=float(cmeta.get("t_end", 0.0)),
+                )
             if clips and self._video_mode != "dual":
                 imgs: tuple[bytes, ...] = (self._target_png,)
                 metas: tuple[dict[str, Any], ...] = (dict(self._target_meta),)
@@ -970,16 +1014,17 @@ class LentoRoboPaintToolkit(Toolkit):
             final_clip_meta[0] = cmeta
             if rem <= 0 or stopped is not None:
                 return
-            clips = self._build_video_clips(
-                chunk.get("videos"),
-                allowed_cameras=(
-                    obs_mod.DEFAULT_VIDEO_CAMERAS
-                    if self._video_mode == "dual"
-                    else None
-                ),
-                **cmeta,
-            )
             last_rgbs = chunk.get("last_rgbs") or {}
+            if self._video_mode == "dual":
+                clips = self._dual_scene_clips(
+                    last_rgbs.get(obs_mod.DUAL_OBSERVER_CAMERA),
+                    start_step=start_step,
+                    end_step=end_step,
+                    t_start=t_start,
+                    t_end=t_now,
+                )
+            else:
+                clips = self._build_video_clips(chunk.get("videos"), **cmeta)
             has_all_rgbs = all(c in last_rgbs for c in ROBOPAINT_CAMERAS)
             if (
                 not clips

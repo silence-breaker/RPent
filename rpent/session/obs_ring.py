@@ -61,7 +61,7 @@ class VideoClip:
     """One micro-sliced camera MP4 clip attached to an ``ObsFrame``."""
 
     camera: str
-    mp4_bytes: bytes
+    mp4_bytes: bytes = b""
     fps: int = 10
     num_frames: int = 0
     start_step: int = 0
@@ -69,6 +69,7 @@ class VideoClip:
     t_start: float = 0.0
     t_end: float = 0.0
     video_ref: str | None = None
+    frames: tuple[Any, ...] = ()
 
 
 @dataclass

@@ -1154,6 +1154,7 @@ def test_video_stopped_slice_and_cli_validation(
 
     def _dual_submit(action_type, actions, **kw):
         assert action_type == "ee_pose"
+        assert kw["video"] == "none"
         r_arr = np.asarray(actions, float)
         dual_calls.append(dict(kw, rows=len(r_arr)))
         dual_cli.steps += len(r_arr)
@@ -1168,7 +1169,7 @@ def test_video_stopped_slice_and_cli_validation(
                 "control_steps_chunk": len(r_arr) * 2,
                 "proprio": {"now": dual_cli.joints + dual_cli.tcp},
             },
-            video=dict.fromkeys(cams, b"mp4-dual"),
+            video={},
             last=dict.fromkeys(cams, slice_rgb),
             last_depth=dict.fromkeys(cams, d) if is_final else {},
         )
@@ -1186,14 +1187,22 @@ def test_video_stopped_slice_and_cli_validation(
     res_dual = _act(tk_dual, "move_delta", dxyz=(0.01, 0.0, 0.0), max_steps=10)
     assert res_dual["result"]["status"] == "completed"
     assert tuple(dual_calls[0]["cameras"]) == obs_mod.DEFAULT_VIDEO_CAMERAS
-    assert dual_calls[0]["video"] == "mp4"
+    assert all(c["video"] == "none" for c in dual_calls)
     assert tuple(dual_calls[-1]["cameras"]) == _CAMS
     frames_dual = tk_dual.observation_ring.latest(5)
     assert len(frames_dual) == 3
-    for f_d in frames_dual[1:]:
+    for idx_d, f_d in enumerate(frames_dual):
         assert len(f_d.images) == 5
         assert [m["camera"] for m in f_d.image_metas] == [*_CAMS, "target"]
-        assert tuple(c.camera for c in f_d.videos) == obs_mod.DEFAULT_VIDEO_CAMERAS
+        assert len(f_d.videos) == 1
+        clip_d = f_d.videos[0]
+        assert clip_d.camera == obs_mod.DUAL_OBSERVER_CAMERA
+        assert clip_d.mp4_bytes == b""
+        assert len(clip_d.frames) == idx_d + 1
+        assert clip_d.frames[-1].shape == (
+            obs_mod.DUAL_OBSERVER_VIDEO_SIZE,
+            obs_mod.DUAL_OBSERVER_VIDEO_SIZE,
+            3,
+        )
     assert any((tmp_path / "dual_tk").rglob("canvas_cam.png"))
-    assert any((tmp_path / "dual_tk").rglob("canvas_cam.mp4"))
     tk_dual.close()

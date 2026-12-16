@@ -1140,3 +1140,53 @@ def test_video_preupload_tail_preplan_hit_rollbacks_async_observer_and_cli(
         con_obs.close()
     finally:
         dt_pol.close()
+
+    # 8. Deferred frame-backed VideoClip encodes asynchronously to H.264 MP4 off-sim.
+    import numpy as np
+
+    from rpent.inference.preupload import (
+        VideoPreUploader,
+        encode_clip_mp4,
+        snapshot_video_payloads,
+    )
+
+    f_a = np.full((64, 64, 3), 30, np.uint8)
+    f_b = np.full((64, 64, 3), 210, np.uint8)
+    def_clip = VideoClip(camera="scene_cam", fps=4, num_frames=4, frames=(f_a, f_b))
+    encoded = encode_clip_mp4(def_clip)
+    assert b"ftyp" in encoded[:32]
+    assert encode_clip_mp4(def_clip) is encoded
+
+    up_urls: list[str] = []
+
+    class _FakeMediaInf:
+        supports_media_upload = True
+
+        def put_media(self, media_id, raw, **_kw):
+            assert b"ftyp" in raw[:32]
+            u = f"file:///dev/shm/{media_id}.mp4"
+            up_urls.append(u)
+            return u
+
+    up_ring = ObservationRing(size=4)
+    up_bg = VideoPreUploader(inference_ctx=_FakeMediaInf(), max_workers=2)
+    up_bg.attach(up_ring)
+    def_frame = ObsFrame(
+        1.0,
+        (_PNG, b"cam1", b"cam2", b"cam3", b"cam4"),
+        (
+            {"camera": "target", "static": True},
+            {"camera": "scene_cam"},
+            {"camera": "canvas_cam"},
+            {"camera": "practice_cam"},
+            {"camera": "side_cam"},
+        ),
+        videos=(def_clip,),
+    )
+    up_ring.push(def_frame)
+    s_imgs, s_vids, _, _ = up_bg.resolve_frame_media(def_frame, prefer_video=False)
+    assert len(s_imgs) == 5 and s_vids == []
+    assert any(up_bg.resolve_frame_media(def_frame, prefer_video=True)[1])
+    raw_v, ref_v = snapshot_video_payloads(def_frame)
+    assert raw_v == () and ref_v and up_urls
+    up_bg.close()

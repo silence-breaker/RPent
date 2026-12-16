@@ -18,23 +18,30 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import io
 import threading
 import time
-from collections.abc import Callable, Mapping
+from collections import OrderedDict
+from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeout
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
+
+import numpy as np
 
 from rpent.utils.logging import get_logger
 
 if TYPE_CHECKING:
     from rpent.inference.discovery import InferenceContext
     from rpent.session.clock import SessionClock
-    from rpent.session.obs_ring import ObservationRing, ObsFrame
+    from rpent.session.obs_ring import ObservationRing, ObsFrame, VideoClip
 
 logger = get_logger("inference.preupload")
 _MAX_TRACKED_FRAMES = 32
+_MAX_CLIP_CACHE = 32
+_CLIP_CACHE_LOCK = threading.Lock()
+_CLIP_MP4_CACHE: OrderedDict[tuple[int, float, float, int], bytes] = OrderedDict()
 
 
 @dataclass(frozen=True)
@@ -73,6 +80,62 @@ def _data_url(media_type: str, raw: bytes) -> str:
     return f"data:{media_type};base64,{b64}"
 
 
+def encode_rgb_frames_mp4(frames: Sequence[Any], *, fps: int = 4) -> bytes:
+    """Encode RGB uint8 frames in memory into an H.264 MP4 byte string."""
+    arrs: list[np.ndarray] = []
+    for f in frames:
+        arr = np.asarray(f, dtype=np.uint8)
+        if arr.ndim != 3 or arr.shape[2] != 3:
+            raise ValueError(f"expected HxWx3 RGB frame, got shape {arr.shape}")
+        h, w = arr.shape[0] & ~1, arr.shape[1] & ~1
+        if h < 2 or w < 2:
+            raise ValueError(f"frame dimensions must be >= 2, got {arr.shape[:2]}")
+        arrs.append(np.ascontiguousarray(arr[:h, :w]))
+    if not arrs:
+        return b""
+    while len(arrs) < 4:
+        arrs.insert(0, arrs[0])
+
+    import av
+
+    h, w = arrs[0].shape[:2]
+    buf = io.BytesIO()
+    with av.open(buf, mode="w", format="mp4") as out:
+        st = out.add_stream("libx264", rate=max(1, int(fps)))
+        st.width = w
+        st.height = h
+        st.pix_fmt = "yuv420p"
+        st.options = {"preset": "ultrafast", "crf": "28", "tune": "zerolatency"}
+        for arr in arrs:
+            vf = av.VideoFrame.from_ndarray(arr, format="rgb24")
+            for pkt in st.encode(vf):
+                out.mux(pkt)
+        for pkt in st.encode():
+            out.mux(pkt)
+    return buf.getvalue()
+
+
+def encode_clip_mp4(clip: VideoClip) -> bytes:
+    """Return ``clip.mp4_bytes`` or encode its deferred ``frames`` with bounded memoization."""
+    if clip.mp4_bytes:
+        return clip.mp4_bytes
+    if not clip.frames:
+        return b""
+    key = (id(clip), float(clip.t_start), float(clip.t_end), len(clip.frames))
+    with _CLIP_CACHE_LOCK:
+        if (cached := _CLIP_MP4_CACHE.get(key)) is not None:
+            _CLIP_MP4_CACHE.move_to_end(key)
+            return cached
+    raw = encode_rgb_frames_mp4(clip.frames, fps=clip.fps)
+    if raw:
+        with _CLIP_CACHE_LOCK:
+            _CLIP_MP4_CACHE[key] = raw
+            _CLIP_MP4_CACHE.move_to_end(key)
+            while len(_CLIP_MP4_CACHE) > _MAX_CLIP_CACHE:
+                _CLIP_MP4_CACHE.popitem(last=False)
+    return raw
+
+
 def snapshot_video_payloads(
     obs: ObsFrame | None,
 ) -> tuple[tuple[bytes, ...], tuple[str, ...]]:
@@ -87,8 +150,8 @@ def snapshot_video_payloads(
         seen.add(clip.camera)
         if ref := (vmap.get(clip.camera) or clip.video_ref):
             refs.append(ref)
-        elif clip.mp4_bytes:
-            raws.append(clip.mp4_bytes)
+        elif raw := encode_clip_mp4(clip):
+            raws.append(raw)
     for cam, ref in vmap.items():
         if cam not in seen and ref:
             refs.append(ref)
@@ -103,7 +166,7 @@ class VideoPreUploader:
         *,
         inference_ctx: InferenceContext | None = None,
         clock: SessionClock | None = None,
-        max_workers: int = 2,
+        max_workers: int = 4,
         upload_timeout_s: float = 5.0,
     ) -> None:
         self._inf = inference_ctx
@@ -204,8 +267,64 @@ class VideoPreUploader:
             self._inflight[digest] = fut
             return fut
 
+    def _submit_deferred_clip(
+        self,
+        *,
+        clip: VideoClip,
+        media_id: str,
+        frame: ObsFrame,
+        meta: Mapping[str, Any],
+    ) -> Future[StagedMedia] | StagedMedia:
+        with self._lock:
+            closed = self._closed
+        if closed:
+            now = self._now()
+            raw = encode_clip_mp4(clip)
+            digest = hashlib.sha256(raw).hexdigest() if raw else ""
+            return StagedMedia(
+                clip.camera,
+                "video/mp4",
+                _data_url("video/mp4", raw),
+                digest,
+                len(raw),
+                now,
+                now,
+                False,
+            )
+
+        def _worker() -> StagedMedia:
+            t0 = self._now()
+            raw = encode_clip_mp4(clip)
+            digest = hashlib.sha256(raw).hexdigest()
+            with self._lock:
+                if cached := self._by_sha.get(digest):
+                    frame.video_refs[clip.camera] = cached.url
+                    return replace(cached, camera=clip.camera)
+            url: str | None = None
+            if raw and self._inf is not None and self._inf.supports_media_upload:
+                url = self._inf.put_media(
+                    media_id,
+                    raw,
+                    media_type="video/mp4",
+                    camera=clip.camera,
+                    meta=meta,
+                    timeout_s=self._timeout_s,
+                )
+            remote = url is not None
+            final_url = url if url is not None else _data_url("video/mp4", raw)
+            t1 = self._now()
+            res = StagedMedia(
+                clip.camera, "video/mp4", final_url, digest, len(raw), t0, t1, remote
+            )
+            with self._lock:
+                self._by_sha[digest] = res
+            frame.video_refs[clip.camera] = final_url
+            return res
+
+        return self._pool.submit(_worker)
+
     def on_frame(self, frame: ObsFrame) -> None:
-        """Schedule background pre-upload for clips and images on ``frame``."""
+        """Schedule background encoding and pre-upload for clips and images on ``frame``."""
         tasks: list[
             tuple[str, str, Future[StagedMedia] | StagedMedia, dict[str, Any]]
         ] = []
@@ -235,19 +354,24 @@ class VideoPreUploader:
                     )
                 )
                 continue
-            if not clip.mp4_bytes:
-                continue
             meta = {"fps": clip.fps, "num_frames": clip.num_frames}
             mid = f"vid-s{frame.seq}-{clip.camera}"
-            item = self._submit_one(
-                camera=clip.camera,
-                media_type="video/mp4",
-                raw=clip.mp4_bytes,
-                media_id=mid,
-                frame=frame,
-                is_video=True,
-                meta=meta,
-            )
+            if clip.mp4_bytes:
+                item = self._submit_one(
+                    camera=clip.camera,
+                    media_type="video/mp4",
+                    raw=clip.mp4_bytes,
+                    media_id=mid,
+                    frame=frame,
+                    is_video=True,
+                    meta=meta,
+                )
+            elif clip.frames:
+                item = self._submit_deferred_clip(
+                    clip=clip, media_id=mid, frame=frame, meta=meta
+                )
+            else:
+                continue
             tasks.append(("video", clip.camera, item, meta))
         for i, png in enumerate(frame.images):
             if not png:
@@ -288,7 +412,7 @@ class VideoPreUploader:
         staged_imgs: list[StagedMedia] = []
         dyn_imgs: list[StagedMedia] = []
         staged_vids: list[StagedMedia] = []
-        raw_vids = {c.camera: c.mp4_bytes for c in frame.videos}
+        clips_by_cam = {c.camera: c for c in frame.videos}
         raw_imgs = {_cam_name(frame, i)[0]: png for i, png in enumerate(frame.images)}
 
         for kind, cam, item, meta in tasks:
@@ -306,8 +430,8 @@ class VideoPreUploader:
                 except (FutureTimeout, Exception) as exc:
                     logger.debug("Pre-upload fallback for %s (%s): %s", cam, kind, exc)
                     raw = (
-                        raw_vids.get(cam, b"")
-                        if kind == "video"
+                        encode_clip_mp4(clips_by_cam[cam])
+                        if kind == "video" and cam in clips_by_cam
                         else raw_imgs.get(cam, b"")
                     )
                     if not raw:
