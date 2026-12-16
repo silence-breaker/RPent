@@ -26,7 +26,7 @@ from typing import Any
 
 from rpent.code_policy.toolkit import CodePolicyTools
 from rpent.inference.decider import Decider, needs_replan
-from rpent.inference.preupload import snapshot_video_payloads
+from rpent.inference.preupload import _is_static_ref_image, snapshot_video_payloads
 from rpent.session.obs_ring import ObservationRing, ObsFrame
 from rpent.utils.logging import get_logger
 
@@ -176,7 +176,32 @@ class AsyncEnvironmentObserver:
         epoch: int,
         prefix: str,
     ) -> ObserverVerdict:
-        u_imgs = imgs or (obs.images if obs else ())
+        if imgs:
+            u_imgs = imgs
+        elif obs is not None:
+            live_imgs = tuple(
+                img
+                for i, img in enumerate(obs.images)
+                if not _is_static_ref_image(
+                    str(
+                        (
+                            obs.image_metas[i]
+                            if i < len(obs.image_metas)
+                            and isinstance(obs.image_metas[i], Mapping)
+                            else {}
+                        ).get("camera", f"cam_{i}")
+                    ),
+                    obs.image_metas[i]
+                    if i < len(obs.image_metas)
+                    and isinstance(obs.image_metas[i], Mapping)
+                    else {},
+                )
+            )
+            u_imgs = (
+                live_imgs if (obs.videos or obs.video_refs or live_imgs) else obs.images
+            )
+        else:
+            u_imgs = ()
         refs = (obs.frame_ref,) if obs and obs.frame_ref else ()
         u_vids, vrefs = snapshot_video_payloads(obs)
         ans = self._decider.decide(

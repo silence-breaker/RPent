@@ -352,6 +352,21 @@ def test_tier0_proprioceptive_and_composite_decider_fallback():
     assert a_k.score == 4.0 and a_a.probability >= 0.85
     assert a_c.probability >= 0.8 and a_ch.choice == "red mug"
     assert local.decide([intent_complete()], text="move to the")[0].probability < 0.3
+    done_ok = {
+        "result": {
+            "status": "completed",
+            "execution": {"ok": True, "stopped": None, "final_dist_m": 0.005},
+        }
+    }
+    ans_ok = local.decide([needs_replan()], text="mark(10,20,0,12,'s')", state=done_ok)[
+        0
+    ]
+    assert ans_ok.probability <= 0.05 and ans_ok.confidence >= 0.9
+    ans_bad = local.decide(
+        [needs_replan()],
+        state={"result": {"status": "execution_failed", "execution": {"ok": False}}},
+    )[0]
+    assert ans_bad.probability >= 0.9 and ans_bad.confidence >= 0.9
 
     with _LoopbackGateway() as gw:
         dec_url = f"{gw.url}/decider/v1"
@@ -510,6 +525,19 @@ def test_media_upload_preuploader_dedup_fallback_and_video_vision_content():
                     if p == "/v1/ruainfer/media" and b.get("camera") == "target"
                 ]
                 assert len(target_posts) == 1
+                f_png_fallback = ring.push(
+                    ObsFrame(
+                        t=clock.now() + 10.0,
+                        images=(target_png, b"\x89PNG-live-cam-3"),
+                        image_metas=metas,
+                    )
+                )
+                assert f_png_fallback is not None
+                fb_imgs, _, fb_p0, fb_p1 = up.resolve_frame_media(
+                    f_png_fallback, prefer_video=True, wait_timeout_s=2.0
+                )
+                dyn_cam = next(m for m in fb_imgs if m.camera == "canvas_cam")
+                assert fb_p0 == dyn_cam.start_t and fb_p1 == dyn_cam.done_t
                 all_imgs, _, _, _ = up.resolve_frame_media(
                     f1, prefer_video=False, wait_timeout_s=2.0
                 )

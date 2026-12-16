@@ -239,14 +239,18 @@ def _extract_eef(obs: ObsFrame | None) -> tuple[float, ...] | None:
     return None
 
 
+def _cursor_eef(obs: ObsFrame | None) -> tuple[float, ...] | None:
+    if obs is not None and isinstance(obs.motion_cursor, Mapping):
+        for key in ("predicted_eef", "target_eef"):
+            if (v := _vec3_finite(obs.motion_cursor.get(key))) is not None:
+                return v
+    return None
+
+
 def _anchor_eef(
     nw: ObsFrame | None, fallback: ObsFrame | None
 ) -> tuple[float, ...] | None:
-    if nw is not None and isinstance(nw.motion_cursor, Mapping):
-        for key in ("predicted_eef", "target_eef"):
-            if (v := _vec3_finite(nw.motion_cursor.get(key))) is not None:
-                return v
-    return _extract_eef(nw) or _extract_eef(fallback)
+    return _cursor_eef(nw) or _extract_eef(nw) or _extract_eef(fallback)
 
 
 def _est_unstarted_wall_s(
@@ -265,10 +269,16 @@ def _est_unstarted_wall_s(
         if not q_it.done.is_set() and q_it.timing.exec_start_t is None:
             cnt += 1
             src = q_it.stmt.source.lstrip()
-            if src.startswith(("def ", "import ", "from ")) and "robo." not in src:
-                total += 0.02
-            else:
+            if "robo.ground" in src and "move_" not in src:
+                total += 1.2
+            elif any(
+                tok in src for tok in ("move_", "go(", "delta(", "mark(", "stroke(")
+            ) or (
+                "robo." in src and "robo.finish" not in src and "robo.ground" not in src
+            ):
                 total += med_motion
+            else:
+                total += 0.02
     return cnt, total
 
 
@@ -934,9 +944,11 @@ class StatelessCodeLoop(Planner):
             and preplan.anchor_eef is not None
             and ctx.ring is not None
         ):
-            actual = _extract_eef(ctx.ring.newest())
+            nw_end = ctx.ring.newest()
+            actual = _extract_eef(nw_end)
+            expected = _cursor_eef(nw_end) or preplan.anchor_eef
             if actual is not None:
-                drift = math.dist(preplan.anchor_eef[:3], actual[:3])
+                drift = math.dist(expected[:3], actual[:3])
                 if drift > self._cfg.tail_drift_tolerance_m:
                     logger.info(
                         "Tail pre-plan rollback: EEF drift %.4fm > %.4fm",

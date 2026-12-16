@@ -44,7 +44,9 @@ _BASE_BODY = (
     "r['result']['status'] == 'completed', read grounded coordinates at "
     "r['result']['world_xyz'], read brush XYZ via "
     "data.state()['robot']['eef_position_world_m'], and use "
-    "world_from_camera[:3, :2] @ [dx_m, dy_m] + [0, 0, dz_m] for 2D offsets."
+    "world_from_camera[:3, :2] @ [dx_m, dy_m] + [0, 0, dz_m] for 2D offsets. "
+    "Emit one top-level waypoint motion per statement (e.g. mark(x, y, z, steps, "
+    "note)) rather than multi-waypoint loops so statements stream continuously."
 )
 
 _MOLMO_GUIDANCE = (

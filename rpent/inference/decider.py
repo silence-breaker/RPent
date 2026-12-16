@@ -134,7 +134,13 @@ def contact_risk(*, levels: int = 5) -> Question:
 
 def needs_replan() -> Question:
     """Ask whether state drift/slip invalidates the active plan."""
-    return Question("needs_replan", "yes_no", "Slip or grasp failure invalidated plan?")
+    return Question(
+        "needs_replan",
+        "yes_no",
+        "Did an unexpected collision, object slip, or failed grasp invalidate "
+        "the active motion plan? (Partial progress on an ongoing multi-step "
+        "task is normal and NOT a failure.)",
+    )
 
 
 @runtime_checkable
@@ -196,6 +202,30 @@ class ProprioceptiveLocalDecider:
                 return Answer(n, k, probability=0.96, confidence=0.96)
             if st.get("slip_detected") is True or st.get("collision") is True:
                 return Answer(n, k, probability=0.95, confidence=0.95)
+            inner = st.get("result") if isinstance(st.get("result"), Mapping) else st
+            ex = (
+                inner.get("execution")
+                if isinstance(inner, Mapping)
+                and isinstance(inner.get("execution"), Mapping)
+                else {}
+            )
+            st_code = inner.get("status") if isinstance(inner, Mapping) else None
+            if (
+                ex.get("ok") is False
+                or ex.get("stopped") is not None
+                or st_code
+                in {"execution_failed", "infrastructure_error", "localization_failed"}
+            ):
+                return Answer(n, k, probability=0.95, confidence=0.95)
+            if (
+                not grasp
+                and ex.get("ok") is True
+                and ex.get("stopped") is None
+                and st_code == "completed"
+            ):
+                fd = ex.get("final_dist_m")
+                if not isinstance(fd, (int, float)) or float(fd) <= 0.03:
+                    return Answer(n, k, probability=0.02, confidence=0.92)
             return Answer(n, k, probability=0.05, confidence=0.35)
         if n == "contact_risk":
             top = float((q.levels or 5) - 1)

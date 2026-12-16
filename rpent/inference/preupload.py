@@ -286,6 +286,7 @@ class VideoPreUploader:
         has_videos = bool(frame.videos)
         deadline = time.monotonic() + max(0.0, float(wait_timeout_s))
         staged_imgs: list[StagedMedia] = []
+        dyn_imgs: list[StagedMedia] = []
         staged_vids: list[StagedMedia] = []
         raw_vids = {c.camera: c.mp4_bytes for c in frame.videos}
         raw_imgs = {_cam_name(frame, i)[0]: png for i, png in enumerate(frame.images)}
@@ -328,11 +329,13 @@ class VideoPreUploader:
                 staged_vids.append(sm)
             else:
                 staged_imgs.append(sm)
+                if not _is_static_ref_image(cam, meta):
+                    dyn_imgs.append(sm)
 
         span_m = (
             staged_vids
             if (prefer_video and staged_vids)
-            else (staged_vids + staged_imgs)
+            else ((staged_vids + dyn_imgs) or staged_imgs)
         )
         p0 = min((m.start_t for m in span_m), default=None)
         p1 = max((m.done_t for m in span_m), default=None)

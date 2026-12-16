@@ -772,12 +772,28 @@ def test_video_preupload_tail_preplan_hit_rollbacks_async_observer_and_cli(
             calls_tids.append(threading.get_ident())
             return [{"camera": "front"}], [_PNG]
 
+        seen_imgs: list[tuple[bytes, ...]] = []
+        ring_obs.push(
+            ObsFrame(
+                1.1,
+                (_PNG,),
+                ({"camera": "target", "static": True},),
+                videos=(VideoClip("canvas_cam", b"mp4-obs-2", fps=10, num_frames=4),),
+            )
+        )
+
+        class _CaptureDecider:
+            def decide(self, questions, **kw):
+                seen_imgs.append(tuple(kw.get("images", ())))
+                return ProprioceptiveLocalDecider().decide(questions, **kw)
+
         obs_with = AsyncEnvironmentObserver(
-            policy=pol_obs, decider=ProprioceptiveLocalDecider(), obs_ring=ring_obs
+            policy=pol_obs, decider=_CaptureDecider(), obs_ring=ring_obs
         )
         obs_with._on_done({"tool": "move_delta", "result": {}}, _lazy_imgs)
         obs_with.close()
         assert calls_tids == []  # skipped get_imgs because obs_ring has video media
+        assert seen_imgs == [()]  # static target PNG stripped when live videos present
 
         main_tid = threading.get_ident()
         obs_empty = AsyncEnvironmentObserver(
