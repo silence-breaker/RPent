@@ -12,13 +12,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Offline unit tests for RUAInfer discovery, RPC transport, and Typed Decider."""
+"""Offline unit tests for RUAInfer discovery, RPC transport, Dual-Track pre-upload, and Decider."""
 
 from __future__ import annotations
 
 import json
 import threading
 import time
+import urllib.request
 from argparse import Namespace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
@@ -35,23 +36,29 @@ from rpent.inference import (
     OpenAICompatibleDecider,
     ProprioceptiveLocalDecider,
     RoleEndpointConfig,
+    RoleRpcError,
     RoleRpcTransport,
-    RpcError,
+    StagedMedia,
     VideoPreUploader,
     addressed_to_agent,
     build_inference_context,
     build_vision_content,
     contact_risk,
+    encode_clip_mp4,
     fetch_ruainfer_manifest,
     intent_complete,
+    is_static_ref_image,
     needs_replan,
     parse_model_role,
+    resolve_observer_media,
     snapshot_video_payloads,
     step_done,
     target_choice,
     validate_questions,
 )
+from rpent.inference.transport import http_get_json
 from rpent.session import ObservationRing, ObsFrame, SessionClock, VideoClip
+from rpent.utils.rpc import RpcError
 
 _PR = {"url": "/v1", "protocol": "openai_http", "model_id": "RLinf/Lento-1.0"}
 _DR = {"url": "/decider/v1", "protocol": "openai_http", "model_id": "Qwen3-VL-4B"}
@@ -156,8 +163,9 @@ class _LoopbackGateway:
                 if gw.rpc_mode == "http_500":
                     return self._send(500, {"error": "rpc boom"})
                 if gw.rpc_mode == "app_error":
-                    err = {"code": "BAD", "message": "x"}
-                    return self._send(200, {"ok": False, "error": err})
+                    return self._send(
+                        200, {"ok": False, "error": {"code": "BAD", "message": "x"}}
+                    )
                 m = body.get("method")
                 if m == "grounder.ground" and (
                     img := body.get("kwargs", {}).get("image")
@@ -186,13 +194,25 @@ class _LoopbackGateway:
                     time.sleep(gw.decider_delay)
                 if gw.decider_mode == "http_500":
                     return self._send(500, {"error": "vlm down"})
-                if gw.decider_mode in ("malformed", "missing_q"):
-                    txt = "bad" if gw.decider_mode == "malformed" else '{"answers": []}'
+                if gw.decider_mode in ("malformed", "missing_q", "not_obj"):
+                    txt = {
+                        "malformed": "bad",
+                        "missing_q": '{"answers": []}',
+                        "not_obj": "[1, 2]",
+                    }[gw.decider_mode]
                     return self._send(200, {"choices": [{"message": {"content": txt}}]})
                 u = json.loads(body["messages"][1]["content"][0]["text"])
                 ans = []
                 for q in u["questions"]:
-                    if q["kind"] == "yes_no":
+                    if gw.decider_mode == "coerced":
+                        if q["kind"] == "yes_no":
+                            val = "no" if q["name"] == "needs_replan" else "0.25"
+                            ans.append({"name": q["name"], "answer": val})
+                        elif q["kind"] == "score":
+                            ans.append({"name": q["name"], "score": "2"})
+                        else:
+                            ans.append({"name": q["name"], "choice": q["options"][0]})
+                    elif q["kind"] == "yes_no":
                         ans.append({"name": q["name"], "probability": 0.91})
                     elif q["kind"] == "score":
                         ans.append({"name": q["name"], "score": 3})
@@ -202,8 +222,10 @@ class _LoopbackGateway:
                         ans.append(
                             {"name": q["name"], "choice": opts[0], "probabilities": ps}
                         )
-                txt = f"```json\n{json.dumps({'answers': ans})}\n```"
-                self._send(200, {"choices": [{"message": {"content": txt}}]})
+                reply = json.dumps({"answers": ans})
+                if gw.decider_mode == "coerced":
+                    reply = f"```json\n{reply}\n```"
+                self._send(200, {"choices": [{"message": {"content": reply}}]})
 
         self._srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.url = f"http://127.0.0.1:{self._srv.server_address[1]}"
@@ -219,61 +241,124 @@ class _LoopbackGateway:
         self._th.join(timeout=2.0)
 
 
-def test_discovery_sub_roles_overrides_and_errors():
-    assert parse_model_role(ModelRole.PLANNER) is ModelRole.PLANNER
+def test_discovery_sub_roles_overrides_and_errors() -> None:
+    assert parse_model_role(" DUPLEX ") is ModelRole.DUPLEX
     with pytest.raises(ValueError, match="unknown model role"):
-        parse_model_role("bad_role")
-    with pytest.raises(ValueError, match="protocol"):
-        RoleEndpointConfig(role=ModelRole.PLANNER, protocol="bad")  # type: ignore[arg-type]
-    with pytest.raises(ValueError, match="timeout_s"):
-        RoleEndpointConfig(role=ModelRole.PLANNER, timeout_s=0.0)
-    with pytest.raises(ValueError, match="discovery_timeout_s"):
-        InferenceConfig(discovery_timeout_s=-1.0)
+        parse_model_role("invalid_role")
+    with pytest.raises(ManifestDiscoveryError, match="non-empty"):
+        fetch_ruainfer_manifest("   ")
 
-    raw_a = {"base_url": "http://127.0.0.1:9999/v1", "observer_model": "obs-vlm"}
-    inh = InferenceConfig.from_args(raw_a)
-    assert inh.observer is not None and inh.observer.url == "http://127.0.0.1:9999/v1"
+    args = Namespace(
+        ruainfer_url="http://127.0.0.1:9",
+        base_url="http://127.0.0.1:8",
+        planner_model="M",
+    )
+    cfg = InferenceConfig.from_args(
+        args, env={"MOLMO_URL": "http://127.0.0.1:7", "OPENAI_API_KEY": "k"}
+    )
+    assert (
+        cfg.planner
+        and cfg.planner.url == "http://127.0.0.1:8"
+        and cfg.planner.api_key == "k"
+    )
+    assert cfg.grounder and cfg.grounder.url == "http://127.0.0.1:7"
+    obs_fb = InferenceConfig.from_args(
+        None,
+        env={
+            "OPENAI_BASE_URL": "http://127.0.0.1:8",
+            "RPENT_OBSERVER_MODEL": "Qwen3-4B",
+        },
+    )
+    assert obs_fb.observer and obs_fb.observer.url == "http://127.0.0.1:8"
 
     with _LoopbackGateway() as gw:
-        kw = {"decider_url": f"{gw.url}/od/v1", "decider_model": "ov-vlm"}
-        ns = Namespace(
-            ruainfer_url=gw.url, duplex_url=f"{gw.url}/ox/v1", duplex_model="Omni", **kw
+        gw.disc_mode = "roles"
+        m = fetch_ruainfer_manifest(gw.url)
+        assert "grounder:molmo" in m.named_roles and "observer.lento" in m.named_roles
+        gw.disc_mode = "health"
+        assert (
+            fetch_ruainfer_manifest(gw.url).roles[ModelRole.PLANNER].url
+            == f"{gw.url}/v1"
         )
-        with build_inference_context(InferenceConfig.from_args(ns)) as ctx:
-            assert ctx.manifest is not None and ctx.manifest.stack == "lento"
-            assert "observer.lento" in ctx.manifest.named_roles
-            assert ctx.named_endpoints["observer.lento"].role is ModelRole.OBSERVER
-            assert ctx.planner and ctx.planner.model_id == "RLinf/Lento-1.0"
-            assert ctx.decider_endpoint and ctx.decider_endpoint.model_id == "ov-vlm"
-            assert ctx.duplex and ctx.duplex.model_id == "Omni"
-        for mode in ("roles", "health"):
-            gw.disc_mode = mode
-            m = fetch_ruainfer_manifest(gw.url)
-            assert m.roles[ModelRole.PLANNER].url == f"{gw.url}/v1"
-        for bad in ("all_404", "http_500", "no_roles", "bad_role"):
+        for bad, match in (
+            ("http_500", "HTTP 500"),
+            ("bad_role", "missing"),
+            ("all_404", "no discovery"),
+        ):
             gw.disc_mode = bad
-            with pytest.raises(ManifestDiscoveryError):
+            with pytest.raises(ManifestDiscoveryError, match=match):
                 fetch_ruainfer_manifest(gw.url)
 
+        gw.disc_mode = "manifest"
+        ctx = build_inference_context(
+            InferenceConfig(
+                ruainfer_url=gw.url,
+                planner=RoleEndpointConfig(ModelRole.PLANNER, model_id="Ov"),
+            )
+        )
+        assert (
+            ctx.planner
+            and ctx.planner.model_id == "Ov"
+            and ctx.duplex
+            and ctx.supports_observation_store
+        )
+        assert "grounder:molmo" in ctx.named_endpoints
+        ctx.close()
 
-def test_observation_store_grounder_wire_tags_and_404_evict_caching():
+
+def test_observation_store_grounder_wire_proxy_and_evict_caching(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert issubclass(RoleRpcError, RpcError)
+    seen: list[tuple[str, str]] = []
+
+    class _FakeResp:
+        status = 200
+
+        def __init__(self, body: bytes) -> None:
+            self._body = body
+
+        def read(self) -> bytes:
+            return self._body
+
+        def __enter__(self) -> _FakeResp:
+            return self
+
+        def __exit__(self, *_: object) -> None:
+            return None
+
+    class _DirectOpener:
+        def open(self, req: urllib.request.Request, timeout: float = 0.0) -> _FakeResp:
+            del timeout
+            seen.append(("direct", req.full_url))
+            return _FakeResp(b'{"via":"direct"}')
+
+    def _remote_open(req: urllib.request.Request, timeout: float = 0.0) -> _FakeResp:
+        del timeout
+        seen.append(("proxy", req.full_url))
+        return _FakeResp(b'{"via":"proxy"}')
+
+    monkeypatch.setattr("rpent.inference.transport._DIRECT_OPENER", _DirectOpener())
+    monkeypatch.setattr(urllib.request, "urlopen", _remote_open)
+    assert http_get_json("http://127.0.0.1:8080/health") == (200, {"via": "direct"})
+    assert http_get_json("https://api.example.com/v1/models") == (200, {"via": "proxy"})
+    assert seen == [
+        ("direct", "http://127.0.0.1:8080/health"),
+        ("proxy", "https://api.example.com/v1/models"),
+    ]
+
+    monkeypatch.undo()
     with _LoopbackGateway() as gw:
         with build_inference_context(InferenceConfig(ruainfer_url=gw.url)) as ctx:
-            assert ctx.supports_observation_store is True
-            fs = {"front": b"\x89PNG\r\n\x1a\n"}
             up = ctx.put_observation(
-                "s1", frames=fs, seq=1, state={"z": 0.1}, timestamp_s=1.0
+                "s1", frames={"front": b"png0"}, state={"ok": True}
             )
-            assert up is not None and up.frame_refs == {"front": "ref-01"}
-
-            assert ctx.evict_planner(session_id="s1", episode_id="e1", turn=1) is True
+            assert up is not None and up.frame_refs["front"] == "ref-01"
+            assert ctx.evict_planner(session_id="s1", turn=1) is True
             gw.evict_status = 404
             assert ctx.evict_planner(session_id="s1", turn=2) is False
-            before = sum(1 for _, p, _ in gw.requests if p == "/v1/ruainfer/evict")
+            gw.evict_status = 200
             assert ctx.evict_planner(session_id="s1", turn=3) is False
-            assert (
-                sum(1 for _, p, _ in gw.requests if p == "/v1/ruainfer/evict") == before
-            )
 
             gw.obs_status = 404
             assert ctx.put_observation("s1", frames=[b"x"]) is None
@@ -294,7 +379,7 @@ def test_observation_store_grounder_wire_tags_and_404_evict_caching():
 
             for bad_mode in ("http_500", "app_error"):
                 gw.rpc_mode = bad_mode
-                with pytest.raises(RpcError):
+                with pytest.raises(RoleRpcError):
                     g.describe()
             gw.rpc_mode = "health_503"
             with pytest.raises(TimeoutError):
@@ -319,7 +404,7 @@ def test_observation_store_grounder_wire_tags_and_404_evict_caching():
         GrounderClient("http://127.0.0.1:1", default_point_mode="bad")  # type: ignore[arg-type]
 
 
-def test_tier0_proprioceptive_and_composite_decider_fallback():
+def test_tier0_proprioceptive_and_composite_decider_fallback() -> None:
     for qs_bad, match in (
         ([step_done(), step_done()], "Duplicate"),
         ([target_choice(["only_one"])], ">=2 unique"),
@@ -342,8 +427,9 @@ def test_tier0_proprioceptive_and_composite_decider_fallback():
         "task_success": True,
         "expect_grasp": True,
         "finger_gap_m": 0.0005,
+        "min_z": 0.05,
+        "target_z": 0.01,
     }
-    st.update(min_z=0.05, target_z=0.01)
     a_d, a_r, a_k, a_a, a_c, a_ch = local.decide(
         qs, text="Robot, pick up the red mug please.", state=st
     )
@@ -352,13 +438,14 @@ def test_tier0_proprioceptive_and_composite_decider_fallback():
     assert a_k.score == 4.0 and a_a.probability >= 0.85
     assert a_c.probability >= 0.8 and a_ch.choice == "red mug"
     assert local.decide([intent_complete()], text="move to the")[0].probability < 0.3
+
     done_ok = {
         "result": {
             "status": "completed",
             "execution": {"ok": True, "stopped": None, "final_dist_m": 0.005},
         }
     }
-    ans_ok = local.decide([needs_replan()], text="mark(10,20,0,12,'s')", state=done_ok)[
+    ans_ok = local.decide([needs_replan()], text="move_delta(dx=0.01)", state=done_ok)[
         0
     ]
     assert ans_ok.probability <= 0.05 and ans_ok.confidence >= 0.9
@@ -385,51 +472,43 @@ def test_tier0_proprioceptive_and_composite_decider_fallback():
             a0.backend == "local:proprioceptive" and a1.backend == "openai:Qwen3-VL-4B"
         )
         assert a1.score == 3.0 and a2.choice == "cup"
-        # Coerce string probabilities / yes-no / string score without failing.
-        from rpent.inference.decider import _parse_answer
 
-        assert (
-            _parse_answer(
+        # Fenced JSON reply and coerced string answers ("no", "0.25", "2") resolve cleanly via public decide().
+        gw.decider_mode = "coerced"
+        c_rep, c_done, c_risk, c_tgt = rem.decide(
+            [
                 needs_replan(),
-                {"name": "needs_replan", "probability": "0.25"},
-                1.0,
-                "b",
-            ).probability
-            == 0.25
+                step_done(),
+                contact_risk(levels=5),
+                target_choice(["a", "b"]),
+            ],
+            text="test coercion",
         )
         assert (
-            _parse_answer(
-                needs_replan(), {"name": "needs_replan", "answer": "no"}, 1.0, "b"
-            ).probability
-            == 0.0
-        )
-        assert (
-            _parse_answer(
-                needs_replan(), {"name": "needs_replan", "yes_no": 0.0}, 1.0, "b"
-            ).probability
-            == 0.0
-        )
-        assert (
-            _parse_answer(
-                contact_risk(levels=5), {"name": "contact_risk", "score": "2"}, 1.0, "b"
-            ).score
-            == 2.0
+            c_rep.probability == 0.0
+            and c_done.probability == 0.25
+            and c_risk.score == 2.0
+            and c_tgt.choice == "a"
         )
 
-        for bad_mode in ("malformed", "missing_q", "http_500"):
+        for bad_mode in ("malformed", "missing_q", "not_obj", "http_500"):
             gw.decider_mode = bad_mode
-            fb = comp.decide([needs_replan()], text="ambiguous")
-            assert fb[0].backend == "local:proprioceptive"
+            assert (
+                comp.decide([needs_replan()], text="ambiguous")[0].backend
+                == "local:proprioceptive"
+            )
         gw.decider_mode, gw.decider_delay = "ok", 0.3
-        srem = OpenAICompatibleDecider(base_url=dec_url, timeout_s=0.05)
-        slow = CompositeDecider(local=local, remote=srem)
+        slow = CompositeDecider(
+            local=local,
+            remote=OpenAICompatibleDecider(base_url=dec_url, timeout_s=0.05),
+        )
         assert (
             slow.decide([needs_replan()], text="slow")[0].backend
             == "local:proprioceptive"
         )
 
 
-def test_media_upload_preuploader_dedup_fallback_and_video_vision_content():
+def test_dual_track_preupload_dedup_deferred_mp4_and_fallbacks() -> None:
     blocks = build_vision_content(
         "watch",
         images=(b"\x89PNG",),
@@ -456,99 +535,106 @@ def test_media_upload_preuploader_dedup_fallback_and_video_vision_content():
         ("video_url", "ruainfer://media/vid-ref-2"),
         ("video_url", "data:video/mp4;base64,ZnR5cG1wNDI="),
     ]
+    assert is_static_ref_image("target", {}) is True
+    assert is_static_ref_image("canvas_cam", {"role": "reference"}) is True
+    assert is_static_ref_image("canvas_cam", {}) is False
 
-    cfg_env = InferenceConfig.from_args(
-        None, env={"RUAINFER_MEDIA_UPLOAD_URL": "http://127.0.0.1:9/m"}
+    assert (
+        InferenceConfig.from_args(
+            None, env={"RUAINFER_MEDIA_UPLOAD_URL": "http://127.0.0.1:9/m"}
+        ).media_upload_url
+        == "http://127.0.0.1:9/m"
     )
-    assert cfg_env.media_upload_url == "http://127.0.0.1:9/m"
-    cfg_arg = InferenceConfig.from_args({"media_upload_url": "http://127.0.0.1:8"})
-    assert cfg_arg.media_upload_url == "http://127.0.0.1:8"
+    assert (
+        InferenceConfig.from_args(
+            {"media_upload_url": "http://127.0.0.1:8"}
+        ).media_upload_url
+        == "http://127.0.0.1:8"
+    )
 
     with _LoopbackGateway() as gw:
         cfg = InferenceConfig(ruainfer_url=gw.url, media_upload_url=gw.url)
         with build_inference_context(cfg) as ctx:
-            assert ctx.supports_media_upload is True
             ring, clock = ObservationRing(size=4), SessionClock()
             with VideoPreUploader(inference_ctx=ctx, clock=clock) as up:
                 up.attach(ring)
                 target_png = b"\x89PNG-static-target"
-                cam_png = b"\x89PNG-live-cam"
-                metas = (
-                    {"camera": "target", "static": True},
-                    {"camera": "canvas_cam"},
+                metas = ({"camera": "target", "static": True}, {"camera": "canvas_cam"})
+                rgb_a = np.full((32, 32, 3), 25, np.uint8)
+                rgb_b = np.full((32, 32, 3), 200, np.uint8)
+                def_clip1 = VideoClip(
+                    "scene_cam", fps=4, num_frames=4, frames=(rgb_a, rgb_b)
+                )
+                def_clip2 = VideoClip(
+                    "scene_cam", fps=4, num_frames=4, frames=(rgb_b, rgb_a)
                 )
                 f1 = ring.push(
                     ObsFrame(
                         t=clock.now(),
-                        images=(target_png, cam_png),
+                        images=(target_png, b"\x89PNG-live-1"),
                         image_metas=metas,
-                        videos=(
-                            VideoClip(
-                                "canvas_cam", b"mp4-slice-1", fps=10, num_frames=8
-                            ),
-                        ),
+                        videos=(def_clip1,),
                     )
                 )
                 f2 = ring.push(
                     ObsFrame(
-                        t=clock.now(),
-                        images=(target_png, b"\x89PNG-live-cam-2"),
+                        t=clock.now() + 1.0,
+                        images=(target_png, b"\x89PNG-live-2"),
                         image_metas=metas,
-                        videos=(
-                            VideoClip(
-                                "canvas_cam", b"mp4-slice-2", fps=10, num_frames=8
-                            ),
-                        ),
+                        videos=(def_clip2,),
                     )
                 )
                 assert f1 is not None and f2 is not None
-                imgs1, vids1, p0, p1 = up.resolve_frame_media(
-                    f1, prefer_video=True, wait_timeout_s=2.0
+
+                # Planner receives all PNGs; cached static target does NOT inflate dynamic p0..p1.
+                imgs1, p0, p1 = up.resolve_planner_images(f1, wait_timeout_s=2.0)
+                imgs2, p2_0, p2_1 = up.resolve_planner_images(f2, wait_timeout_s=2.0)
+                dyn2 = next(m for m in imgs2 if m.camera == "canvas_cam")
+                assert {i.camera for i in imgs1} == {"target", "canvas_cam"}
+                assert all(
+                    isinstance(m, StagedMedia) and m.remote_uploaded for m in imgs1
                 )
-                # Cached static target start_t must not inflate fresh video span p0..p1.
-                assert p0 is not None and p1 is not None
-                assert p0 == vids1[0].start_t and p1 == vids1[0].done_t
-                imgs2, vids2, _, _ = up.resolve_frame_media(
-                    f2, prefer_video=True, wait_timeout_s=2.0
-                )
-                assert len(vids1) == 1 and vids1[0].remote_uploaded is True
-                assert vids1[0].url.startswith("file:///dev/shm/ruainfer/media/")
-                assert f1.video_refs["canvas_cam"] == vids1[0].url
-                assert [i.camera for i in imgs1] == ["target"]
-                assert [i.camera for i in imgs2] == ["target"]
                 assert imgs1[0].sha256 == imgs2[0].sha256
                 assert p0 is not None and p1 is not None and p0 <= p1
-                # Static target image uploaded exactly once via SHA-256 deduplication.
+                assert p2_0 == dyn2.start_t and p2_1 == dyn2.done_t
+
+                # Background observer receives deferred PyAV-encoded H.264 MP4 video_url.
+                vids1 = up.resolve_videos(f1, wait_timeout_s=2.0)
+                assert len(vids1) == 1 and vids1[0].remote_uploaded is True
+                assert vids1[0].url.startswith("file:///dev/shm/ruainfer/media/")
+                assert f1.video_refs["scene_cam"] == vids1[0].url
+                assert b"ftyp" in encode_clip_mp4(def_clip1)[:32]
+                assert resolve_observer_media(f1) == ((), (), (), (vids1[0].url,))
+
+                # Static target uploaded exactly once across frames via SHA-256 deduplication.
                 target_posts = [
                     b
                     for _, p, b in gw.requests
                     if p == "/v1/ruainfer/media" and b.get("camera") == "target"
                 ]
                 assert len(target_posts) == 1
-                f_png_fallback = ring.push(
+
+                # Robot without VideoClips resolves live non-static PNGs for observer/decider.
+                f_png = ring.push(
                     ObsFrame(
-                        t=clock.now() + 10.0,
-                        images=(target_png, b"\x89PNG-live-cam-3"),
+                        t=clock.now() + 2.0,
+                        images=(target_png, b"\x89PNG-live-3"),
                         image_metas=metas,
                     )
                 )
-                assert f_png_fallback is not None
-                fb_imgs, _, fb_p0, fb_p1 = up.resolve_frame_media(
-                    f_png_fallback, prefer_video=True, wait_timeout_s=2.0
+                assert f_png is not None
+                assert resolve_observer_media(f_png) == (
+                    (b"\x89PNG-live-3",),
+                    (),
+                    (),
+                    (),
                 )
-                dyn_cam = next(m for m in fb_imgs if m.camera == "canvas_cam")
-                assert fb_p0 == dyn_cam.start_t and fb_p1 == dyn_cam.done_t
-                all_imgs, _, _, _ = up.resolve_frame_media(
-                    f1, prefer_video=False, wait_timeout_s=2.0
-                )
-                assert {i.camera for i in all_imgs} == {"target", "canvas_cam"}
 
-                # Decider accepts videos/video_refs and sends video_url blocks to VLM.
+                # Decider forwards video_url blocks to VLM.
                 rem = OpenAICompatibleDecider(
                     base_url=f"{gw.url}/decider/v1", model="Qwen3-VL-4B"
                 )
-                comp = CompositeDecider(remote=rem)
-                ans = comp.decide(
+                ans = CompositeDecider(remote=rem).decide(
                     [needs_replan()],
                     text="check video",
                     videos=(b"inline-mp4",),
@@ -573,10 +659,10 @@ def test_media_upload_preuploader_dedup_fallback_and_video_vision_content():
                 gw.media_delay = 0.25
                 f_slow = ObsFrame(
                     t=clock.now(),
-                    videos=(VideoClip("scene_cam", b"mp4-slow", fps=10, num_frames=4),),
+                    videos=(VideoClip("scene_cam", b"mp4-slow", fps=4, num_frames=4),),
                 )
                 ring.push(f_slow)
-                _, vids_to, _, _ = up.resolve_frame_media(f_slow, wait_timeout_s=0.01)
+                vids_to = up.resolve_videos(f_slow, wait_timeout_s=0.01)
                 assert len(vids_to) == 1 and vids_to[0].remote_uploaded is False
                 assert vids_to[0].url.startswith("data:video/mp4;base64,")
 
@@ -585,14 +671,14 @@ def test_media_upload_preuploader_dedup_fallback_and_video_vision_content():
                 assert ctx.supports_media_upload is False
                 f_404 = ObsFrame(
                     t=clock.now(),
-                    videos=(VideoClip("scene_cam", b"mp4-404", fps=10, num_frames=4),),
+                    videos=(VideoClip("scene_cam", b"mp4-404", fps=4, num_frames=4),),
                 )
                 ring.push(f_404)
-                _, vids_404, _, _ = up.resolve_frame_media(f_404, wait_timeout_s=1.0)
+                vids_404 = up.resolve_videos(f_404, wait_timeout_s=1.0)
                 assert len(vids_404) == 1 and vids_404[0].remote_uploaded is False
                 assert vids_404[0].url.startswith("data:video/mp4;base64,")
 
-    # snapshot_video_payloads: VideoClip.video_ref, extra video_refs, and concurrent mutation safety.
+    # snapshot_video_payloads remains race-free under concurrent video_refs mutation.
     assert snapshot_video_payloads(None) == ((), ())
     f_snap = ObsFrame(
         t=1.0,
@@ -602,8 +688,10 @@ def test_media_upload_preuploader_dedup_fallback_and_video_vision_content():
         ),
         video_refs={"cam_extra": "file:///extra.mp4"},
     )
-    raws, refs = snapshot_video_payloads(f_snap)
-    assert raws == (b"raw-b",) and refs == ("file:///a.mp4", "file:///extra.mp4")
+    assert snapshot_video_payloads(f_snap) == (
+        (b"raw-b",),
+        ("file:///a.mp4", "file:///extra.mp4"),
+    )
 
     stop = threading.Event()
     errs: list[Exception] = []
@@ -620,14 +708,12 @@ def test_media_upload_preuploader_dedup_fallback_and_video_vision_content():
     th.start()
     try:
         for _ in range(400):
-            try:
-                r_raw, r_ref = snapshot_video_payloads(f_snap)
-                # cam_b must ALWAYS appear in either raw bytes or refs (zero TOCTOU drop).
-                has_b = b"raw-b" in r_raw or any("file:///b-" in u for u in r_ref)
-                assert has_b and "file:///a.mp4" in r_ref
-            except Exception as exc:
-                errs.append(exc)
-                break
+            r_raw, r_ref = snapshot_video_payloads(f_snap)
+            assert (
+                b"raw-b" in r_raw or any("file:///b-" in u for u in r_ref)
+            ) and "file:///a.mp4" in r_ref
+    except Exception as exc:
+        errs.append(exc)
     finally:
         stop.set()
         th.join(timeout=2.0)

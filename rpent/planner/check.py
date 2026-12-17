@@ -349,7 +349,7 @@ def _check_stateless(request: LlmCheckRequest) -> LlmCheckResult:
             STATUS_MISSING_CONFIG,
             "stateless requires --base-url or --ruainfer-url",
         )
-    from rpent.inference.transport import auth_headers, http_get_json, openai_origin_url
+    from rpent.inference import auth_headers, http_get_json, openai_origin_url
 
     origin = openai_origin_url(base)
     hdrs = auth_headers(os.environ.get("OPENAI_API_KEY", "").strip())

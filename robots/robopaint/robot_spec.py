@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""RoboPaint robot extension 鈥?RobotSpec factory, toolkit factory, and runtime hooks."""
+"""RoboPaint robot extension: RobotSpec factory, toolkit factory, and runtime hooks."""
 
 from __future__ import annotations
 
@@ -22,17 +22,13 @@ from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from components.tools.lento.runtime import connect_grounder, inference_config_from_args
+from components.tools.lento import connect_grounder, inference_config_from_args
 from robots.robopaint.env_client import (
     DEFAULT_COLLECT_TIMEOUT_S,
     RoboPaintEnvClient,
     validate_grading_args,
 )
-from robots.robopaint.lento.observation import (
-    DEFAULT_MICRO_SLICE_STEPS,
-    DEFAULT_VIDEO_FPS,
-    MAX_ROWS,
-)
+from robots.robopaint.lento.motion import DEFAULT_MICRO_SLICE_STEPS
 from robots.robopaint.lento.prompts import build_robopaint_prompt_bundle
 from robots.robopaint.result import finalize_robopaint_result
 from rpent.dashboard.events import DashboardEventSink
@@ -82,7 +78,7 @@ def get_toolkit(
     state_output_dir: Path | str | None = None,
     **_: Any,
 ):
-    """Build the RoboPaint toolkit over the connected service client."""
+    """Build the Dual-Track RoboPaint toolkit over the connected service client."""
     if mode != "evaluation":
         raise ValueError(f"RoboPaint supports evaluation only, got {mode!r}")
     if (api := config.task_desc.get("code_api", "lento")) != "lento":
@@ -112,8 +108,6 @@ def get_toolkit(
             micro_slice_steps=int(
                 td.get("micro_slice_steps", DEFAULT_MICRO_SLICE_STEPS)
             ),
-            video_fps=int(td.get("video_fps", DEFAULT_VIDEO_FPS)),
-            video_mode=td.get("video_mode", "mp4"),
         )
     except BaseException:
         _close_quietly("owned InferenceContext", owned_ctx)
@@ -131,13 +125,6 @@ def _add_cli_args(parser: argparse.ArgumentParser, use_dashboard: bool) -> None:
     add("--task-name", default=None, help="Task label for output dir.")
     add("--pointing-mode", choices=["molmo", "none"], default="molmo")
     add("--micro-slice-steps", type=int, default=DEFAULT_MICRO_SLICE_STEPS)
-    add("--video-fps", type=int, default=DEFAULT_VIDEO_FPS)
-    add(
-        "--video-mode",
-        choices=["auto", "mp4", "dual", "none"],
-        default="auto",
-        help="Slice stream mode: mp4, dual (MP4 observer + PNG planner), none, or auto.",
-    )
     add("--robopaint-collect-script", type=Path, default=None)
     add("--robopaint-data-dir", type=Path, default=None)
     add("--robopaint-collect-timeout", type=int, default=DEFAULT_COLLECT_TIMEOUT_S)
@@ -164,9 +151,6 @@ def _validate_args(args: argparse.Namespace) -> None:
     ms = vars(args).get("micro_slice_steps", DEFAULT_MICRO_SLICE_STEPS)
     if type(ms) is not int or ms < 1:
         raise ValueError(f"--micro-slice-steps must be >= 1, got {ms!r}")
-    vfps = vars(args).get("video_fps", DEFAULT_VIDEO_FPS)
-    if type(vfps) is not int or vfps < 1:
-        raise ValueError(f"--video-fps must be >= 1, got {vfps!r}")
     inf = inference_config_from_args(args)
     has_g = bool(inf.grounder and inf.grounder.url)
     if args.pointing_mode == "molmo" and not (inf.ruainfer_url or has_g):
@@ -202,21 +186,7 @@ def _parse_config(args: argparse.Namespace) -> RunConfig:
         if out_raw is not None
         else get_repo_root() / "logs" / f"{datetime.now():%Y%m%d-%H:%M:%S}_{task}"
     )
-    vm_arg = vars(args).get("video_mode", "auto")
     ms_steps = int(vars(args).get("micro_slice_steps", DEFAULT_MICRO_SLICE_STEPS))
-    if vm_arg in ("mp4", "dual", "none"):
-        vm = vm_arg
-    elif vars(args).get("prefer_video_stream", True):
-        vm = "mp4"
-    else:
-        inf = inference_config_from_args(args)
-        obs_on = bool(vars(args).get("observer", True)) and (
-            float(vars(args).get("observer_replan_threshold", 0.7)) > 0.0
-        )
-        has_obs = bool(
-            (inf.observer and inf.observer.url) or (inf.decider and inf.decider.url)
-        )
-        vm = "dual" if (obs_on and has_obs and ms_steps < MAX_ROWS) else "none"
     return RunConfig(
         recipe_tag=task,
         output_dir=out,
@@ -236,8 +206,6 @@ def _parse_config(args: argparse.Namespace) -> RunConfig:
             if max_cells is None
             else max_cells,
             "micro_slice_steps": ms_steps,
-            "video_fps": vars(args).get("video_fps", DEFAULT_VIDEO_FPS),
-            "video_mode": vm,
             "collect_python": _expand_python(args.robopaint_collect_python),
         },
         use_memory=False,

@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""OpenAI-compatible streaming/batch stateless code backend and VoiceIntentGate."""
+"""OpenAI-compatible streaming stateless code backend and VoiceIntentGate."""
 
 from __future__ import annotations
 
@@ -26,20 +26,16 @@ from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
-from rpent.inference.decider import Decider, addressed_to_agent, intent_complete
-from rpent.inference.transport import (
+from rpent.inference import (
+    Decider,
+    addressed_to_agent,
     auth_headers,
     build_vision_content,
     chat_completions_url,
+    intent_complete,
     open_url_stream,
-    post_chat_completion,
 )
-from rpent.stateless.contracts import (
-    BackendTurnResult,
-    StreamChunk,
-    TurnImage,
-    TurnVideo,
-)
+from rpent.stateless.contracts import StreamChunk, TurnImage
 
 
 def iter_sse_data_events(byte_chunks: Iterable[bytes]) -> Iterator[str]:
@@ -74,7 +70,7 @@ def iter_sse_data_events(byte_chunks: Iterable[bytes]) -> Iterator[str]:
 
 
 class ApiStatelessBackend:
-    """OpenAI-compatible ``/chat/completions`` backend supporting SSE and batch."""
+    """OpenAI-compatible streaming ``/chat/completions`` backend."""
 
     def __init__(
         self,
@@ -97,21 +93,11 @@ class ApiStatelessBackend:
         self.extra_body, self._headers = dict(extra_body or {}), auth_headers(api_key)
 
     def _payload(
-        self,
-        sys_p: str,
-        usr_t: str,
-        imgs: Sequence[TurnImage],
-        vids: Sequence[TurnVideo],
-        max_t: int,
-        stream: bool,
+        self, sys_p: str, usr_t: str, imgs: Sequence[TurnImage], max_t: int
     ) -> dict[str, Any]:
         refs = [i.frame_ref for i in imgs if i.frame_ref]
         raws = [i.png_bytes for i in imgs if not i.frame_ref and i.png_bytes]
-        vrefs = [v.video_ref for v in vids if v.video_ref]
-        vraws = [v.mp4_bytes for v in vids if not v.video_ref and v.mp4_bytes]
-        u_c = build_vision_content(
-            usr_t, images=raws, frame_refs=refs, videos=vraws, video_refs=vrefs
-        )
+        u_c = build_vision_content(usr_t, images=raws, frame_refs=refs)
         body: dict[str, Any] = {
             "model": self.model,
             "messages": [
@@ -120,11 +106,10 @@ class ApiStatelessBackend:
             ],
             "temperature": self.temperature,
             "max_tokens": int(max_t),
-            "stream": stream,
+            "stream": True,
+            "stream_options": {"include_usage": True},
             "chat_template_kwargs": {"enable_thinking": self.enable_thinking},
         }
-        if stream:
-            body["stream_options"] = {"include_usage": True}
         body.update(self.extra_body)
         return body
 
@@ -134,12 +119,11 @@ class ApiStatelessBackend:
         system_prompt: str,
         user_text: str,
         images: Sequence[TurnImage] = (),
-        videos: Sequence[TurnVideo] = (),
         max_tokens: int = 2048,
         timeout_s: float | None = None,
     ) -> Iterator[StreamChunk]:
         """Stream SSE token deltas from ``/chat/completions``."""
-        pl = self._payload(system_prompt, user_text, images, videos, max_tokens, True)
+        pl = self._payload(system_prompt, user_text, images, max_tokens)
         raw = json.dumps(pl, ensure_ascii=False).encode("utf-8")
         hdrs = {
             "Content-Type": "application/json",
@@ -177,31 +161,6 @@ class ApiStatelessBackend:
                 if isinstance(piece, str) and piece:
                     yield StreamChunk(piece, False, headers_t, time.monotonic())
             yield StreamChunk("", True, headers_t, time.monotonic(), usage)
-
-    def generate_turn(
-        self,
-        *,
-        system_prompt: str,
-        user_text: str,
-        images: Sequence[TurnImage] = (),
-        videos: Sequence[TurnVideo] = (),
-        max_tokens: int = 2048,
-        timeout_s: float | None = None,
-    ) -> BackendTurnResult:
-        """Execute a non-streaming ``/chat/completions`` turn."""
-        body = self._payload(
-            system_prompt, user_text, images, videos, max_tokens, False
-        )
-        eff = self.timeout_s if timeout_s is None else float(timeout_s)
-        content, usage = post_chat_completion(
-            self.url,
-            body,
-            headers=self._headers,
-            timeout_s=eff,
-            label="stateless batch",
-        )
-        done_t = time.monotonic()
-        return BackendTurnResult(content, done_t, done_t, usage)
 
 
 @dataclass(frozen=True)

@@ -20,7 +20,7 @@ import json
 from collections.abc import Mapping
 from dataclasses import dataclass
 
-from components.tools.lento.state_format import move_delta_guidance
+from components.tools.lento import move_delta_guidance
 from rpent.prompt.stateless_code import stateless_system_prompt
 from rpent.prompt.utils import PromptNode
 from rpent.robots.prompt_bundle import PromptBundle

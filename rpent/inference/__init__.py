@@ -57,10 +57,14 @@ _EXPORTS: dict[str, str] = {
     "fetch_ruainfer_manifest": "rpent.inference.discovery",
     "StagedMedia": "rpent.inference.preupload",
     "VideoPreUploader": "rpent.inference.preupload",
+    "encode_clip_mp4": "rpent.inference.preupload",
+    "encode_rgb_frames_mp4": "rpent.inference.preupload",
+    "is_static_ref_image": "rpent.inference.preupload",
+    "resolve_observer_media": "rpent.inference.preupload",
     "snapshot_video_payloads": "rpent.inference.preupload",
     "GrounderClient": "rpent.inference.transport",
+    "RoleRpcError": "rpent.inference.transport",
     "RoleRpcTransport": "rpent.inference.transport",
-    "RpcError": "rpent.inference.transport",
     "auth_headers": "rpent.inference.transport",
     "build_vision_content": "rpent.inference.transport",
     "chat_completions_url": "rpent.inference.transport",
@@ -68,6 +72,7 @@ _EXPORTS: dict[str, str] = {
     "http_post_json": "rpent.inference.transport",
     "open_url_stream": "rpent.inference.transport",
     "openai_origin_url": "rpent.inference.transport",
+    "post_chat_completion": "rpent.inference.transport",
 }
 __all__ = list(_EXPORTS)
 

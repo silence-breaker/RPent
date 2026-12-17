@@ -12,13 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""EnvState-backed RGB-D capture, micro-sliced 20 Hz motion, and lazy image helpers."""
+"""EnvState-backed RGB-D capture, calibration, safety bounds, and lazy image helpers."""
 
 from __future__ import annotations
 
 import hashlib
 import math
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from functools import cached_property
 from pathlib import Path
@@ -26,7 +26,7 @@ from typing import Any
 
 import numpy as np
 
-from components.tools.lento.state_format import encode_png_bytes
+from components.tools.lento import encode_png_bytes
 from rpent.session import StepRecord
 from rpent.utils.transforms import invert_transform, transform_points
 
@@ -38,16 +38,6 @@ CANVAS_CAM_LABEL = (
     "RoboPaint canvas camera; current overhead view of the drawing sheets."
 )
 TARGET_IMAGE_LABEL = "RoboPaint target reference image; not a current simulator camera."
-CONTROL_HZ = 20
-MAX_ROWS = 200
-DEFAULT_MAX_STEPS = 20
-DEFAULT_MICRO_SLICE_STEPS = 80
-DEFAULT_VIDEO_FPS = 10
-DEFAULT_VIDEO_CAMERAS = ("canvas_cam", "scene_cam")
-DUAL_OBSERVER_CAMERA = "scene_cam"
-DUAL_OBSERVER_VIDEO_SIZE = 256
-DUAL_OBSERVER_VIDEO_FPS = 4
-DUAL_OBSERVER_WINDOW_FRAMES = 6
 DEFAULT_SURFACE_Z_M = 0.02
 DEFAULT_BRUSH_PLUNGE_M = 0.025
 PLUNGE_MARGIN_M = 0.005
@@ -97,19 +87,15 @@ def estimate_canvas_surface_z(
     if d.ndim != 2 or k.shape != (3, 3) or wfc.shape != (4, 4):
         return fb
     h, w = d.shape
-    r0 = h // 4
-    r1 = max(r0 + 1, (3 * h) // 4)
-    c0 = w // 4
-    c1 = max(c0 + 1, (3 * w) // 4)
+    r0, r1 = h // 4, max(h // 4 + 1, (3 * h) // 4)
+    c0, c1 = w // 4, max(w // 4 + 1, (3 * w) // 4)
     sub = d[r0:r1, c0:c1]
     mask = np.isfinite(sub) & (sub > 0.05) & (sub < 2.5)
-    fx = float(k[0, 0])
-    fy = float(k[1, 1])
+    fx, fy = float(k[0, 0]), float(k[1, 1])
     if not np.any(mask) or fx <= 0 or fy <= 0:
         return fb
     rr, cc = np.nonzero(mask)
-    rows = rr + r0
-    cols = cc + c0
+    rows, cols = rr + r0, cc + c0
     zc = d[rows, cols]
     pts = np.stack(
         [(cols - float(k[0, 2])) * zc / fx, (rows - float(k[1, 2])) * zc / fy, zc],
@@ -175,182 +161,6 @@ def validate_motion_safety(
                 f"safety_bounds_violation: target {ax}={val:.4f} outside [{lo:.4f}, {hi:.4f}]",
             )
     return True, None
-
-
-def build_ee_pose_trajectory(
-    *,
-    start_xyz: Sequence[float],
-    start_quaternion_xyzw: Sequence[float],
-    primitive: str,
-    max_steps: int = DEFAULT_MAX_STEPS,
-    xyz: Sequence[float] | None = None,
-    quaternion_xyzw: Sequence[float] | None = None,
-    dxyz: Sequence[float] | None = None,
-    rotation_vector_world: Sequence[float] | None = None,
-) -> np.ndarray:
-    """Build a ``(count, 7)`` float64 ``[x, y, z, qw, qx, qy, qz]`` trajectory at 20 Hz."""
-    from scipy.spatial.transform import Rotation, Slerp
-
-    if type(max_steps) is not int or max_steps < 1:
-        raise ValueError(f"max_steps must be a positive integer, got {max_steps!r}")
-    p0 = np.asarray(start_xyz, float)
-    r0 = Rotation.from_quat(np.asarray(start_quaternion_xyzw, float))
-    if primitive == "move_pose":
-        p1 = p0 if xyz is None else np.asarray(xyz, float)
-        r1 = r0 if quaternion_xyzw is None else Rotation.from_quat(quaternion_xyzw)
-    elif primitive == "move_delta":
-        p1 = p0 + (np.zeros(3) if dxyz is None else np.asarray(dxyz, float))
-        r1 = r0
-        if rotation_vector_world is not None:
-            r1 = Rotation.from_rotvec(rotation_vector_world) * r0
-    else:
-        raise ValueError(f"unsupported RoboPaint motion primitive: {primitive!r}")
-    n = min(max_steps, MAX_ROWS)
-    frac = np.arange(1, n + 1, dtype=float) / n
-    pos = p0[None, :] + frac[:, None] * (p1 - p0)[None, :]
-    rots = Slerp([0.0, 1.0], Rotation.from_quat([r0.as_quat(), r1.as_quat()]))(frac)
-    return np.concatenate([pos, rots.as_quat()[:, [3, 0, 1, 2]]], axis=1)
-
-
-def slice_ee_pose_trajectory(
-    path: np.ndarray, micro_slice_steps: int = DEFAULT_MICRO_SLICE_STEPS
-) -> list[np.ndarray]:
-    """Split ``path`` into micro-slices, merging final tails ``< 4`` rows when possible."""
-    if type(micro_slice_steps) is not int or micro_slice_steps < 1:
-        raise ValueError(f"micro_slice_steps must be >= 1, got {micro_slice_steps!r}")
-    slices = [
-        path[i : i + micro_slice_steps] for i in range(0, len(path), micro_slice_steps)
-    ]
-    if len(slices) >= 2 and len(slices[-1]) < 4 and len(path) >= 4:
-        slices[-2] = np.concatenate([slices[-2], slices[-1]], axis=0)
-        slices.pop()
-    return slices
-
-
-def execute_ee_pose_motion_with_result(
-    env: Any,
-    *,
-    primitive: str,
-    path: np.ndarray,
-    cameras: Sequence[str],
-    micro_slice_steps: int = DEFAULT_MICRO_SLICE_STEPS,
-    video_mode: str = "mp4",
-    video_fps: int = DEFAULT_VIDEO_FPS,
-    video_cameras: Sequence[str] = DEFAULT_VIDEO_CAMERAS,
-    on_slice: Callable[[dict[str, Any]], None] | None = None,
-    check_cancel: Callable[[], None] | None = None,
-) -> tuple[str, dict[str, Any], dict[str, Any], Any]:
-    """Stream micro-sliced ``ee_pose`` chunks and return ``(primitive, args, info, final_res)``."""
-    from scipy.spatial.transform import Rotation
-
-    dt = 1.0 / CONTROL_HZ
-    slices = slice_ee_pose_trajectory(path, micro_slice_steps=micro_slice_steps)
-    total_executed = 0
-    total_control_steps = 0
-    remaining = len(path)
-    last_res: Any = None
-    last_stopped: Any = None
-    for idx, sub in enumerate(slices):
-        if idx > 0 and check_cancel is not None:
-            check_cancel()
-        is_last = idx == len(slices) - 1
-        req_cams = (
-            tuple(cameras)
-            if (is_last or video_mode == "none")
-            else tuple(video_cameras)
-        )
-        req_depth = "last" if is_last else "none"
-        sim_video = "none" if video_mode == "dual" else video_mode
-        req_video = "both" if len(sub) == 1 and sim_video == "mp4" else sim_video
-        res = env.submit(
-            "ee_pose",
-            sub,
-            dt=dt,
-            interpolate="linear",
-            cameras=req_cams,
-            video=req_video,
-            video_fps=video_fps,
-            depth=req_depth,
-            note=f"lento {primitive} {idx + 1}/{len(slices)}",
-        )
-        last_res = res
-        meta = getattr(res, "meta", {}) or {}
-        ex = int(meta.get("executed_rows", 0))
-        total_executed += ex
-        total_control_steps += int(meta.get("control_steps_chunk", 0))
-        last_stopped = getattr(res, "stopped", None)
-        remaining = 0 if last_stopped is not None else max(0, remaining - len(sub))
-        if on_slice is not None:
-            on_slice(
-                {
-                    "videos": dict(getattr(res, "video", None) or {}),
-                    "last_rgbs": dict(getattr(res, "last", None) or {}),
-                    "proprio_now": (meta.get("proprio") or {}).get("now"),
-                    "slice_index": idx,
-                    "slice_count": len(slices),
-                    "slice_rows": len(sub),
-                    "executed_rows": ex,
-                    "total_executed_rows": total_executed,
-                    "remaining_rows": remaining,
-                    "fps": video_fps,
-                    "stopped": last_stopped,
-                }
-            )
-        if last_stopped is not None:
-            break
-
-    end = path[-1, :3]
-    idx, cnt = env.spec()["proprio_groups"]["tcp_pose"][:2]
-    act = np.asarray(last_res.meta["proprio"]["now"], float)[idx : idx + cnt]
-    qt = Rotation.from_quat(path[-1, 3:][[1, 2, 3, 0]])
-    qa = Rotation.from_quat(act[[4, 5, 6, 3]])
-    args = {
-        "action_type": "ee_pose",
-        "rows": len(path),
-        "dt_s": dt,
-        "target_position_world_m": end.tolist(),
-    }
-    info = {
-        "ok": last_stopped is None and total_executed == len(path),
-        "executed_rows": total_executed,
-        "requested_rows": len(path),
-        "stopped": last_stopped,
-        "control_steps": total_control_steps,
-        "slice_count": len(slices),
-        "final_dist_m": float(np.linalg.norm(end - act[:3])),
-        "orientation_error_rad": float((qt * qa.inv()).magnitude()),
-        "controller": "eai-standard-2.x-ee_pose",
-    }
-    return primitive, args, info, last_res
-
-
-def execute_ee_pose_motion(
-    env: Any,
-    *,
-    primitive: str,
-    path: np.ndarray,
-    cameras: Sequence[str],
-    micro_slice_steps: int = DEFAULT_MICRO_SLICE_STEPS,
-    video_mode: str = "mp4",
-    video_fps: int = DEFAULT_VIDEO_FPS,
-    video_cameras: Sequence[str] = DEFAULT_VIDEO_CAMERAS,
-    on_slice: Callable[[dict[str, Any]], None] | None = None,
-    check_cancel: Callable[[], None] | None = None,
-) -> tuple[str, dict[str, Any], dict[str, Any]]:
-    """Stream micro-sliced ``ee_pose`` chunks to an ``eai-standard`` server."""
-    prim, args, info, _ = execute_ee_pose_motion_with_result(
-        env,
-        primitive=primitive,
-        path=path,
-        cameras=cameras,
-        micro_slice_steps=micro_slice_steps,
-        video_mode=video_mode,
-        video_fps=video_fps,
-        video_cameras=video_cameras,
-        on_slice=on_slice,
-        check_cancel=check_cancel,
-    )
-    return prim, args, info
 
 
 def load_target_image(target_image: Path | str) -> tuple[Path, str, np.ndarray]:
@@ -558,6 +368,7 @@ class PaintFrame:
                 "width": self.target.shape[1],
                 "height": self.target.shape[0],
                 "label": TARGET_IMAGE_LABEL,
+                "static": True,
             }
         )
         return metas, list(self._pngs)

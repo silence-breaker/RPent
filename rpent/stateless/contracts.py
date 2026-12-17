@@ -62,18 +62,6 @@ class TurnImage:
 
 
 @dataclass(frozen=True)
-class TurnVideo:
-    """One camera MP4 video clip attached to a stateless model turn."""
-
-    camera: str = "primary"
-    mp4_bytes: bytes = b""
-    video_ref: str | None = None
-    fps: int = 10
-    num_frames: int = 0
-    meta: dict[str, Any] = field(default_factory=dict)
-
-
-@dataclass(frozen=True)
 class StreamChunk:
     """One incremental token delta yielded by ``StatelessBackend.stream_turn``."""
 
@@ -84,30 +72,9 @@ class StreamChunk:
     usage: dict[str, Any] | None = None
 
 
-@dataclass(frozen=True)
-class BackendTurnResult:
-    """Complete model output from a non-streaming ``generate_turn`` call."""
-
-    text: str
-    headers_t: float | None = None
-    done_t: float | None = None
-    usage: dict[str, Any] = field(default_factory=dict)
-
-
 @runtime_checkable
 class StatelessBackend(Protocol):
-    """Protocol for stateless code generation backends (batch and streaming)."""
-
-    def generate_turn(
-        self,
-        *,
-        system_prompt: str,
-        user_text: str,
-        images: Sequence[TurnImage] = (),
-        videos: Sequence[TurnVideo] = (),
-        max_tokens: int = 2048,
-        timeout_s: float | None = None,
-    ) -> BackendTurnResult: ...
+    """Protocol for streaming stateless code generation backends."""
 
     def stream_turn(
         self,
@@ -115,7 +82,6 @@ class StatelessBackend(Protocol):
         system_prompt: str,
         user_text: str,
         images: Sequence[TurnImage] = (),
-        videos: Sequence[TurnVideo] = (),
         max_tokens: int = 2048,
         timeout_s: float | None = None,
     ) -> Iterator[StreamChunk]: ...

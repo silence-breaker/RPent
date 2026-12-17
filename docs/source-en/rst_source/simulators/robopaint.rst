@@ -45,7 +45,7 @@ Observation and Action
    * - Item
      - Description
    * - Observation
-     - Four 512 × 512 live previews (canvas, scene, side, practice) plus the original target image; ``data.state()`` and ``data.read(ref)`` expose pose, native RGB, depth, and calibration.
+     - Dual-Track stream: four 512 × 512 live previews (canvas, scene, side, practice) plus the original target image for the planner, paired with asynchronous 256 × 256 ``scene_cam`` MP4 clips for the background observer; ``data.state()`` and ``data.read(ref)`` expose pose, native RGB, depth, and calibration.
    * - Action
      - ``robo.move_pose``, ``robo.move_delta``, ``robo.ground`` (Molmo), and ``robo.finish`` (no gripper).
    * - Reward / success
@@ -84,7 +84,7 @@ Attach RPent to the running RoboPaint service with Molmo grounding, RUAInfer mul
      --robopaint-data-dir "$RCB_DATA"
 
 - **Local grading**: pass ``--robopaint-collect-script`` and ``--robopaint-data-dir`` together; ``RCB_DATA`` must exist and contain no finalized ``final.json`` from an earlier run. Pass ``--robopaint-collect-python`` if grading needs a separate venv, or omit both flags to skip local grading.
-- **Streaming, thinking, and budget**: toggle incremental statement streaming with ``--stream-statements`` / ``--no-stream-statements`` (enabled by default), toggle thinking tokens with ``--enable-thinking`` / ``--no-enable-thinking`` (disabled by default for low latency), and adjust the cell cap with ``--max-cells`` (default ``800``).
+- **Tail pre-planning, slicing, thinking, and budget**: adjust cross-turn tail pre-planning with ``--tail-preplan-lead-s`` (default ``5.5``; ``<= 0`` disables), micro-slice interval with ``--micro-slice-steps`` (default ``80``), thinking tokens with ``--enable-thinking`` / ``--no-enable-thinking`` (disabled by default for low latency), and cell cap with ``--max-cells`` (default ``800``).
 - **Discovery and grounding**: ``--ruainfer-url "$RUAINFER_URL"`` discovers planner, grounder, decider, observer, and duplex roles automatically. To run without RUAInfer discovery, replace ``--ruainfer-url "$RUAINFER_URL"`` with ``--planner-url`` (or ``--base-url``), ``--planner-model`` (or ``--model``), and ``--grounder-url`` (plus optional ``--decider-url`` / ``--decider-model`` and ``--observer-url`` / ``--observer-model``). Pass ``--pointing-mode none`` (without ``--grounder-url``) to run without Molmo. Semantic maps, exploration, and Dashboard are unsupported.
 
 View Results

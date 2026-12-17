@@ -24,10 +24,9 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Any
 
-from rpent.code_policy.toolkit import CodePolicyTools
-from rpent.inference.decider import Decider, needs_replan
-from rpent.inference.preupload import _is_static_ref_image, snapshot_video_payloads
-from rpent.session.obs_ring import ObservationRing, ObsFrame
+from rpent.code_policy import CodePolicyTools
+from rpent.inference import Decider, needs_replan, resolve_observer_media
+from rpent.session import ObservationRing, ObsFrame
 from rpent.utils.logging import get_logger
 
 logger = get_logger("stateless.async_observer")
@@ -110,60 +109,70 @@ class AsyncEnvironmentObserver:
         if not self._cfg.enabled:
             return
         self._policy.set_act_step_hooks(
-            on_act_started=self._mark_contact,
-            on_act_step=self._on_step,
-            on_act_finished=self._mark_contact,
+            on_act_started=self._on_act_started,
+            on_act_step=self._on_act_step,
+            on_act_finished=self._on_act_finished,
         )
-        self._policy.set_act_completed_hook(self._on_done)
 
     def detach(self) -> None:
-        """Remove registered hooks from ``CodePolicyTools``."""
+        """Unregister hooks from ``CodePolicyTools``."""
         self._policy.set_act_step_hooks()
-        self._policy.set_act_completed_hook(None)
 
-    def _is_contact(self, tool: str, payload: Mapping[str, Any] | None = None) -> bool:
-        if any(kw in tool.lower() for kw in _CONTACT_WORDS):
+    def _in_contact(self, tool: str, st: Mapping[str, Any]) -> bool:
+        t = tool.lower()
+        if any(w in t for w in _CONTACT_WORDS):
             return True
-        if not payload:
-            return False
-        return payload.get("finger_gap_m") is not None or any(
-            payload.get(k) is True for k in _CONTACT_FLAGS
-        )
+        if any(bool(st.get(k)) for k in _CONTACT_FLAGS):
+            return True
+        return isinstance(r := st.get("result"), Mapping) and bool(r.get("contact"))
 
-    def _mark_contact(self, ctx: dict[str, Any], *_args: Any) -> None:
-        if self._is_contact(str(ctx.get("tool", ""))):
+    def _on_act_started(
+        self, act_ctx: dict[str, Any], get_imgs: Callable[[], Any]
+    ) -> None:
+        del get_imgs
+        tool = str(act_ctx.get("tool", ""))
+        args = act_ctx.get("arguments")
+        if self._in_contact(tool, args if isinstance(args, Mapping) else {}):
             with self._lock:
                 self._last_contact = time.monotonic()
 
-    def _on_step(self, ctx: dict[str, Any], payload: Mapping[str, Any]) -> None:
-        self._submit(str(ctx.get("tool", "")), dict(payload), None, True)
+    def _on_act_step(self, act_ctx: dict[str, Any], payload: Mapping[str, Any]) -> None:
+        self._maybe_eval(act_ctx, payload, None)
 
-    def _on_done(self, entry: dict[str, Any], get_imgs: Callable[[], Any]) -> None:
+    def _on_act_finished(self, act_ctx: dict[str, Any]) -> None:
+        del act_ctx
+
+    def on_act_completed(
+        self, entry: Mapping[str, Any], get_imgs: Callable[[], Any]
+    ) -> None:
+        """Evaluate completed ACT entry asynchronously (legacy post-ACT hook path)."""
         res = entry.get("result")
         st = dict(res) if isinstance(res, Mapping) else {}
-        self._submit(str(entry.get("tool", "")), st, get_imgs, False)
+        self._maybe_eval(entry, st, get_imgs)
 
-    def _submit(
+    def _maybe_eval(
         self,
-        tool: str,
-        state: dict[str, Any],
+        ctx: Mapping[str, Any],
+        payload: Mapping[str, Any],
         get_imgs: Callable[[], Any] | None,
-        is_step: bool,
     ) -> None:
-        now, is_c, cfg = time.monotonic(), self._is_contact(tool, state), self._cfg
+        if not self._cfg.enabled:
+            return
+        cfg, tool, now = self._cfg, str(ctx.get("tool", "")), time.monotonic()
+        state = dict(payload)
+        is_c = self._in_contact(tool, state)
         with self._lock:
-            if self._closed or not cfg.enabled or self._inflight:
+            if self._closed or self._inflight:
                 return
+            self._steps += 1
             if is_c:
                 self._last_contact = now
             contact = is_c or (now - self._last_contact) <= cfg.contact_window_s
-            if is_step:
-                self._steps += 1
-                if not contact and (
-                    (self._steps % cfg.min_step_interval) != 0
-                    or (now - self._last_eval) < cfg.cooldown_s
-                ):
-                    return
+            if not contact and (
+                (self._steps % cfg.min_step_interval) != 0
+                or (now - self._last_eval) < cfg.cooldown_s
+            ):
+                return
             self._inflight, self._last_eval = True, now
             plan = self._plan or f"robo.{tool}"
         cell, epoch = self._policy.current_cell, self._policy.control_epoch
@@ -180,34 +189,7 @@ class AsyncEnvironmentObserver:
         epoch: int,
         prefix: str,
     ) -> ObserverVerdict:
-        u_vids, vrefs = snapshot_video_payloads(obs)
-        if imgs:
-            u_imgs, refs = imgs, ()
-        elif u_vids or vrefs:
-            u_imgs, refs = (), ()
-        elif obs is not None:
-            live_imgs = tuple(
-                img
-                for i, img in enumerate(obs.images)
-                if not _is_static_ref_image(
-                    str(
-                        (
-                            obs.image_metas[i]
-                            if i < len(obs.image_metas)
-                            and isinstance(obs.image_metas[i], Mapping)
-                            else {}
-                        ).get("camera", f"cam_{i}")
-                    ),
-                    obs.image_metas[i]
-                    if i < len(obs.image_metas)
-                    and isinstance(obs.image_metas[i], Mapping)
-                    else {},
-                )
-            )
-            u_imgs = live_imgs if live_imgs else obs.images
-            refs = (obs.frame_ref,) if obs and obs.frame_ref else ()
-        else:
-            u_imgs, refs = (), ()
+        u_imgs, refs, u_vids, vrefs = resolve_observer_media(obs, fallback_images=imgs)
         ans = self._decider.decide(
             [needs_replan()],
             text=plan,
@@ -247,15 +229,18 @@ class AsyncEnvironmentObserver:
             has_media = bool(
                 obs and (obs.images or obs.videos or obs.video_refs or obs.frame_ref)
             )
-            imgs: Sequence[bytes] = ()
-            if not has_media and get_imgs is not None:
-                imgs = tuple(get_imgs()[1])
-            pfx = "observer needs_replan"
-            v = self._decide(plan, st, imgs, obs, contact, cell, epoch, pfx)
+            imgs = (
+                tuple(get_imgs()[1]) if (not has_media and get_imgs is not None) else ()
+            )
+            v = self._decide(
+                plan, st, imgs, obs, contact, cell, epoch, "observer needs_replan"
+            )
             if v.needs_replan and not self._closed:
-                g = self._cfg.grace_timeout_s
                 self._policy.interrupt_cell_for_replan(
-                    v.reason, cell=cell, epoch=epoch, grace_timeout_s=g
+                    v.reason,
+                    cell=cell,
+                    epoch=epoch,
+                    grace_timeout_s=self._cfg.grace_timeout_s,
                 )
         except Exception:
             logger.warning("AsyncEnvironmentObserver evaluation failed", exc_info=True)

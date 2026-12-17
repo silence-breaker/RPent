@@ -24,7 +24,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from typing import Any, Literal
 
-from rpent.inference.decider import Decider, contact_risk
+from rpent.inference import Decider, contact_risk
 
 _FORBIDDEN = frozenset({"eval", "exec", "__import__", "compile", "open"})
 _READONLY = frozenset(

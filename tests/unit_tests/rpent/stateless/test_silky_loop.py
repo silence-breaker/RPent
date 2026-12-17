@@ -12,51 +12,61 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""End-to-end offline tests for Silky StatelessCodeLoop, SSE backend, and CLI."""
+"""End-to-end offline tests for Dual-Track C StatelessCodeLoop, SSE backend, preplan, and CLI."""
 
 from __future__ import annotations
 
 import json
 import queue
+import sys
 import threading
 import time
-from argparse import ArgumentParser, Namespace
+from argparse import Namespace
 from collections.abc import Sequence
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
+import numpy as np
 import pytest
 
+from rpent.cli import main as cli_main
 from rpent.cli.inference import (
     add_inference_cli_args,
     resolve_cli_inference,
     sanitize_cli_args,
 )
-from rpent.cli.main import _build_argparser
 from rpent.cli.policy import planner_policy
-from rpent.code_policy.toolkit import CodePolicyTools
+from rpent.code_policy import CodePolicyTools
 from rpent.dashboard.events import NullDashboardEventSink as _Sink
 from rpent.inference import (
     Answer,
     InferenceConfig,
     ProprioceptiveLocalDecider,
     Question,
+    VideoPreUploader,
     build_inference_context,
+    encode_clip_mp4,
+    snapshot_video_payloads,
 )
 from rpent.planner.base import PlannerCancellation, build_planner
 from rpent.planner.check import LlmCheckRequest, check_llm
-from rpent.prompt.stateless_code import (
-    stateless_code_api_reference,
-    stateless_system_prompt,
+from rpent.prompt.stateless_code import stateless_code_api_reference
+from rpent.robots import RunConfig
+from rpent.session import (
+    ActionTiming,
+    EnvState,
+    ObservationRing,
+    ObsFrame,
+    SessionClock,
+    VideoClip,
 )
-from rpent.session import EnvState, ObservationRing, ObsFrame, SessionClock, VideoClip
 from rpent.stateless import (
     FULL_FEEDBACK_LAYOUT,
     ApiStatelessBackend,
     AsyncEnvironmentObserver,
     AsyncObserverConfig,
-    BackendTurnResult,
     HistoryEntry,
     SilkyLoopConfig,
     StatelessCodeLoop,
@@ -69,6 +79,8 @@ from rpent.stateless import (
     render_full_feedback,
     validate_program,
 )
+from rpent.stateless.preplan import estimate_unstarted_wall_s
+from rpent.stateless.stream_parser import ParsedStatement
 from rpent.tools import Toolkit, ToolResult, tool
 from rpent.utils import logging as logging_module
 
@@ -111,6 +123,12 @@ class _MockRobot(Toolkit):
     ) -> tuple[list[dict[str, Any]], list[bytes]]:
         return [{"camera": "front"}], [_PNG]
 
+    def get_env_state(
+        self, *, command: dict[str, Any], result: dict[str, Any], elapsed_s: float
+    ) -> ToolResult:
+        del command, elapsed_s
+        return ToolResult(data=result)
+
     def cancel_active_and_wait(self) -> None:
         self.release.set()
         super().cancel_active_and_wait()
@@ -132,8 +150,9 @@ class _MockRobot(Toolkit):
             """Block."""
             self.entered.set()
             if emit_slip:
-                p = {"step": 1, "in_contact": True, "slip_detected": True}
-                self.notify_act_step(p)
+                self.notify_act_step(
+                    {"step": 1, "in_contact": True, "slip_detected": True}
+                )
             self.release.wait(timeout=5.0)
             return ToolResult(data={"released": True})
 
@@ -142,8 +161,10 @@ class _MockRobot(Toolkit):
             """Observe."""
             self.observe_calls += 1
             self._push({"obs": self.observe_calls})
-            d = {"obs": self.observe_calls, "images": [{"camera": "front"}]}
-            return ToolResult(data=d, images=[_PNG])
+            return ToolResult(
+                data={"obs": self.observe_calls, "images": [{"camera": "front"}]},
+                images=[_PNG],
+            )
 
         @tool(readonly=True)
         def data_info() -> ToolResult:
@@ -151,18 +172,20 @@ class _MockRobot(Toolkit):
             return ToolResult(data={"info": "ok"})
 
         @tool(readonly=True)
-        def finish(summary: str = "done") -> ToolResult:
+        def finish(status: str = "success", summary: str = "done") -> ToolResult:
             """Finish."""
-            return ToolResult(data={"_finish": True, "summary": summary})
+            return ToolResult(
+                data={"_finish": True, "status": status, "summary": summary}
+            )
 
         @tool(readonly=False)
         def slow_move(
             dx: float = 0.1, drift_dx: float = 0.0, sleep_s: float = 0.14
         ) -> ToolResult:
-            """Slow micro-sliced move pushing video clip & motion_cursor."""
+            """Slow micro-sliced move pushing Dual-Track PNG + scene_cam clip & motion_cursor."""
             if self._ring is not None and self._clock is not None:
                 clip = VideoClip(
-                    "canvas_cam", f"mp4-{dx}-{drift_dx}".encode(), fps=10, num_frames=8
+                    "scene_cam", f"mp4-{dx}-{drift_dx}".encode(), fps=4, num_frames=4
                 )
                 mc = {"remaining_s": 0.4, "predicted_eef": [dx, 0.0, 0.1]}
                 self._ring.push(
@@ -186,15 +209,18 @@ class _MockRobot(Toolkit):
                 self._ring.push(
                     ObsFrame(
                         self._clock.now(),
-                        (_PNG,),
-                        ({"camera": "target", "static": True},),
+                        (_PNG, b"\x89PNG-end"),
+                        (
+                            {"camera": "target", "static": True},
+                            {"camera": "canvas_cam"},
+                        ),
                         state={"eef_pos": list(end_eef)},
                         eef_pos=end_eef,
                         videos=(
                             VideoClip(
-                                "canvas_cam",
+                                "scene_cam",
                                 f"mp4-end-{end_eef}".encode(),
-                                fps=10,
+                                fps=4,
                                 num_frames=4,
                             ),
                         ),
@@ -214,29 +240,37 @@ class _LoopbackSseServer:
         self.responses, self.chunk_bytes, self.turn_idx = responses, chunk_bytes, 0
         self.enable_media = enable_media
         self.requests: list[tuple[str, str, Any]] = []
-        self.stream_mode = self.batch_mode = "ok"
+        self.stream_mode = "ok"
         srv = self
 
         class Handler(BaseHTTPRequestHandler):
             def log_message(self, fmt: str, *args: object) -> None:
                 return
 
-            def _send(self, code: int, obj: Any) -> None:
-                raw = json.dumps(obj).encode()
+            def _send(self, code: int, pl: Any) -> None:
+                raw = pl if isinstance(pl, bytes) else json.dumps(pl).encode()
                 self.send_response(code)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(raw)))
                 self.end_headers()
-                self.wfile.write(raw)
+                try:
+                    self.wfile.write(raw)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
 
             def do_GET(self) -> None:
                 srv.requests.append(("GET", self.path, None))
                 if self.path == "/v1/ruainfer/manifest":
                     r = {
-                        "planner": {"url": "/v1", "model_id": "Lento-1.0"},
-                        "grounder": {"url": "/grounder", "protocol": "role_rpc"},
+                        "planner": {
+                            "url": f"{srv.url}",
+                            "protocol": "openai_http",
+                            "model_id": "Lento-1.0",
+                        }
                     }
                     cp = {"observations_path": "/v1/ruainfer/observations"}
+                    if srv.enable_media:
+                        cp["media_upload_path"] = "/v1/ruainfer/media"
                     self._send(200, {"roles": r, "extra": {"control_plane": cp}})
                 elif self.path in ("/v1/models", "/health"):
                     self._send(200, {"data": [{"id": "Lento-1.0"}], "ok": True})
@@ -249,29 +283,28 @@ class _LoopbackSseServer:
                 srv.requests.append(("POST", self.path, body))
                 if self.path == "/v1/ruainfer/observations":
                     fs = body.get("frames", [])
-                    refs = {f["camera"]: f"ref-{f['camera']}" for f in fs}
                     return self._send(
-                        200, {"observation_id": "obs-1", "frame_refs": refs}
+                        200,
+                        {
+                            "observation_id": "obs-1",
+                            "frame_refs": {
+                                f["camera"]: f"ref-{f['camera']}" for f in fs
+                            },
+                        },
                     )
                 if self.path == "/v1/ruainfer/evict":
                     return self._send(200, {"ok": True})
                 if self.path == "/v1/ruainfer/media":
                     if not srv.enable_media:
                         return self._send(404, {"error": "no media"})
-                    mid = body.get("media_id", "m")
                     return self._send(
-                        200, {"url": f"file:///dev/shm/ruainfer/media/{mid}"}
+                        200,
+                        {
+                            "url": f"file:///dev/shm/ruainfer/media/{body.get('media_id', 'm')}"
+                        },
                     )
                 text = srv.responses[min(srv.turn_idx, len(srv.responses) - 1)]
                 srv.turn_idx += 1
-                if not body.get("stream"):
-                    b = srv.batch_mode
-                    if b == "http_500":
-                        return self._send(500, {"error": "boom"})
-                    c = [] if b == "empty_choices" else [{"message": {"content": text}}]
-                    return self._send(
-                        200, {"choices": c, "usage": {"total_tokens": 20}}
-                    )
                 if srv.stream_mode == "http_500":
                     return self._send(500, {"error": "stream fail"})
                 self.send_response(200)
@@ -288,7 +321,8 @@ class _LoopbackSseServer:
                     self.wfile.flush()
 
         self._srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        self.url = f"http://127.0.0.1:{self._srv.server_address[1]}/v1"
+        self.origin = f"http://127.0.0.1:{self._srv.server_address[1]}"
+        self.url = f"{self.origin}/v1"
         self._th = threading.Thread(target=self._srv.serve_forever, daemon=True)
 
     def reset(self, responses: list[str]) -> None:
@@ -312,107 +346,142 @@ class _ScriptedDecider:
         if self.delay > 0 and any(q.name == "step_done" for q in qs):
             time.sleep(self.delay)
         pm = {"step_done": self.done_p, "needs_replan": self.rep_p}
-        out: list[Answer] = []
-        for q in qs:
-            if q.name == "contact_risk":
-                out.append(Answer(q.name, q.kind, score=0.0, backend="m"))
-            else:
-                out.append(
-                    Answer(q.name, q.kind, probability=pm.get(q.name, 1.0), backend="m")
-                )
-        return out
+        return [
+            Answer(q.name, q.kind, score=0.0, backend="m")
+            if q.name == "contact_risk"
+            else Answer(q.name, q.kind, probability=pm.get(q.name, 1.0), backend="m")
+            for q in qs
+        ]
 
 
 def _args() -> Namespace:
-    d = {"planner": "stateless", "policy_mode": "code", "no_am": False, "max_cells": 4}
-    return Namespace(code_timeout_s=1.0, code_max_calls=10, no_images=False, **d)
+    return Namespace(
+        planner="stateless",
+        policy_mode="code",
+        no_am=False,
+        max_cells=4,
+        code_timeout_s=1.0,
+        code_max_calls=10,
+        no_images=False,
+    )
 
 
 def _mk(
-    be: Any, out: Path, n: int = 3, st: bool = True, ed: float | None = None, **kw: Any
-) -> Any:
-    cfg = SilkyLoopConfig(max_turns=n, stream_statements=st, early_done_threshold=ed)
+    be: Any,
+    out: Path,
+    n: int = 3,
+    ed: float | None = None,
+    *,
+    enable_observer: bool = True,
+    **kw: Any,
+) -> StatelessCodeLoop:
+    cfg = SilkyLoopConfig(
+        max_turns=n, early_done_threshold=ed, enable_observer=enable_observer
+    )
     return StatelessCodeLoop(backend=be, output_dir=out, config=cfg, **kw)
 
 
 def _run(
-    lp: Any, pol: Toolkit, msg: str = "Go.", n: int = 1, sp: str = "Control.", **kw: Any
+    lp: StatelessCodeLoop, pol: Any, msg: str = "Go.", n: int = 4, **kw: Any
 ) -> Any:
-    return lp.solve(system_prompt=sp, user_message=msg, toolkit=pol, max_turns=n, **kw)
+    return lp.solve(system_prompt="", user_message=msg, toolkit=pol, max_turns=n, **kw)
 
 
 def test_sse_split_utf8_streaming_loop_persistent_namespace_and_artifacts(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-):
+) -> None:
     monkeypatch.setattr(logging_module, "_output_dir", tmp_path)
-    zh = "\u4f60\u597d\u4e16\u754c"
-    sse = ("data: " + json.dumps({"msg": zh}, ensure_ascii=False) + "\n\n").encode()
-    ev0 = list(iter_sse_data_events([sse[:11], sse[11:13], sse[13:]]))[0]
-    assert json.loads(ev0)["msg"] == zh
-
+    split = 'data: {"c":"微"}\n\ndata: x\r\n\r\n'.encode()
+    assert list(iter_sse_data_events([split[:11], split[11:13], split[13:]])) == [
+        '{"c":"微"}',
+        "x",
+    ]
     assert extract_code_block("```python\nx = 1\n```") == "x = 1"
     assert validate_program("x = 2") == "x = 2"
     with pytest.raises(ValueError, match="empty"):
         validate_program("   ")
-    ent = HistoryEntry(turn=1, statements=("x=1",), stdout="ok")
-    assert "turn=1" in render_full_feedback(ent, layout=FULL_FEEDBACK_LAYOUT)
-    with pytest.raises(ValueError, match="unsupported"):
-        render_full_feedback(HistoryEntry(turn=1), layout="json")
-    lim = StatelessLimits(timeout_s=5.0, max_act_calls=3, max_cells=2).to_dict()
-    assert lim["max_cells"] == 2
+    assert (
+        StatelessLimits(timeout_s=5.0, max_act_calls=3, max_cells=2).to_dict()[
+            "max_cells"
+        ]
+        == 2
+    )
+    assert "turn=1" in render_full_feedback(
+        HistoryEntry(1, ("a=1",)), layout=FULL_FEEDBACK_LAYOUT
+    )
 
-    ring, clock = ObservationRing(size=4), SessionClock()
-    ring.push(ObsFrame(clock.now(), (_PNG,), state={"step": 0}))
-    robot = _MockRobot(tmp_path / "env", solved=True, ring=ring, clock=clock)
-    t1 = "import time; time.sleep(0.08); counter = 10\nrobo.move_delta(dx=0.02)\n"
-    t2 = "print(f'persisted={counter}')\nrobo.finish(summary='done')\n"
-    with _LoopbackSseServer([t1, t2]) as srv:
+    t1 = "step_v = 7\nrobo.move_delta(dx=0.05)\n"
+    t2 = "assert data.info()['info'] == 'ok'\nprint(f'kept={step_v}')\nrobo.finish(summary='done')\n"
+    with _LoopbackSseServer([t1, t2], chunk_bytes=1) as srv:
+        ring, clock = ObservationRing(size=4), SessionClock()
+        robot = _MockRobot(tmp_path / "env", solved=True, ring=ring, clock=clock)
         pol = CodePolicyTools(robot, output_dir=tmp_path / "pol", timeout_s=10.0)
-        try:
-            be = ApiStatelessBackend(
-                base_url=srv.url, model="Lento-1.0", enable_thinking=False
-            )
-            dec = _ScriptedDecider(done_p=0.1)
-            lp = _mk(be, tmp_path / "run", obs_ring=ring, clock=clock, decider=dec)
-            res = _run(lp, pol, "Nudge.", n=3, sp="")
-            assert (
-                res.stop_reason == "finish" and res.stats["environment_success"] is True
-            )
-            assert robot.moves == [(0.02, 0.0, 0.0)]
-            assert any("persisted=10" in m.get("stdout", "") for m in res.messages)
-            raw_t = (tmp_path / "run/stateless/timings.jsonl").read_text().splitlines()
-            tlines = [json.loads(ln) for ln in raw_t]
-            assert (
-                len(tlines) >= 2
-                and (tlines[1]["clocks_ms"]["safety_gate"] or 0.0) < 40.0
-            )
-            rep = json.loads((tmp_path / "run/stateless/report.json").read_text())
-            assert (
-                rep["stop_reason"] == "finish" and "median (ms)" in rep["timing_table"]
-            )
-        finally:
-            pol.close()
+        with build_inference_context(InferenceConfig(ruainfer_url=srv.origin)) as ctx:
+            try:
+                be = ApiStatelessBackend(base_url=srv.url, model="Lento-1.0")
+                res = _run(
+                    _mk(
+                        be,
+                        tmp_path / "run",
+                        4,
+                        obs_ring=ring,
+                        inference_ctx=ctx,
+                        clock=clock,
+                    ),
+                    pol,
+                    "Move 5cm.",
+                )
+            finally:
+                pol.close()
+        assert res.stop_reason == "finish" and res.stats["turns_used"] == 2
+        assert (
+            res.stats["environment_success"] is True
+            and res.finish_result["summary"] == "done"
+        )
+        assert robot.moves == [(0.05, 0.0, 0.0)]
+        assert "kept=7" in res.messages[1].get("stdout", "")
+        paths = [p for _, p, _ in srv.requests]
+        assert "/v1/ruainfer/observations" in paths and "/v1/ruainfer/evict" in paths
+        rep = json.loads((tmp_path / "run" / "stateless" / "report.json").read_text())
+        assert rep["stop_reason"] == "finish" and "median (ms)" in rep["timing_table"]
+        assert (tmp_path / "run" / "stateless" / "timings.jsonl").read_text().count(
+            "\n"
+        ) >= 4
 
 
-def test_speculative_early_done_instant_voice_gate_batch_and_safety_denial(
+def test_speculative_early_done_instant_voice_gate_and_safety_denial(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-):
+) -> None:
     monkeypatch.setattr(logging_module, "_output_dir", tmp_path)
     ring, clock = ObservationRing(size=4), SessionClock()
     ring.push(ObsFrame(clock.now(), (_PNG,), state={"step": 0}))
     robot = _MockRobot(tmp_path / "e_ed", solved=False, ring=ring, clock=clock)
-    resps = ["robo.move_delta(dx=0.01)\n", "robo.move_delta(dx=0.09)\n"]
-    with _LoopbackSseServer(resps) as srv:
+    with _LoopbackSseServer(
+        ["robo.move_delta(dx=0.01)\n", "robo.move_delta(dx=0.09)\n"]
+    ) as srv:
         pol = CodePolicyTools(robot, output_dir=tmp_path / "p_ed", timeout_s=10.0)
         try:
             be = ApiStatelessBackend(base_url=srv.url, model="Lento-1.0")
             dec = _ScriptedDecider(done_p=0.95, delay=0.05)
-            kw = {"obs_ring": ring, "clock": clock, "decider": dec}
-            lp = _mk(be, tmp_path / "r_ed", 3, True, 0.8, **kw)
-            res = _run(lp, pol, "Nudge.", n=3)
+            res = _run(
+                _mk(
+                    be,
+                    tmp_path / "r_ed",
+                    3,
+                    0.8,
+                    obs_ring=ring,
+                    clock=clock,
+                    decider=dec,
+                ),
+                pol,
+                "Nudge.",
+                n=3,
+            )
             assert res.stop_reason == "early_done" and res.stats["early_done_triggered"]
-            assert robot.moves == [(0.01, 0.0, 0.0)]
-            assert res.stats["environment_success"] is False
+            assert (
+                robot.moves == [(0.01, 0.0, 0.0)]
+                and res.stats["environment_success"] is False
+            )
         finally:
             pol.close()
 
@@ -428,447 +497,473 @@ def test_speculative_early_done_instant_voice_gate_batch_and_safety_denial(
             q: queue.Queue[str | None] = queue.Queue()
             q.put("move left 3cm")
             be = ApiStatelessBackend(base_url=srv.url, model="Lento-1.0")
-            lp_i = _mk(be, tmp_path / "ri", 2, False, decider=loc, voice_gate=vg)
-            res = _run(lp_i, pol, "um and", n=2, input_queue=q)
-            assert res.stats["instant_hits"] == 1
-            assert rob_i.moves == [(0.0, 0.03, 0.0)] and not srv.requests
+            res = _run(
+                _mk(be, tmp_path / "ri", 2, decider=loc, voice_gate=vg),
+                pol,
+                "um and",
+                n=2,
+                input_queue=q,
+            )
+            assert (
+                res.stats["instant_hits"] == 1
+                and rob_i.moves == [(0.0, 0.03, 0.0)]
+                and not srv.requests
+            )
 
-            dr, wb = _ScriptedDecider(rep_p=0.95), WorkspaceBounds(max_delta_m=0.05)
-            lp_b = _mk(be, tmp_path / "rb", 1, False, decider=dr, workspace_bounds=wb)
+            dr = _ScriptedDecider(rep_p=0.95)
+            lp_b = _mk(
+                be,
+                tmp_path / "rb",
+                1,
+                enable_observer=False,
+                decider=dr,
+                workspace_bounds=WorkspaceBounds(max_delta_m=0.05),
+            )
             srv.reset(["robo.move_delta(dx=0.2)\n"])
             assert _run(lp_b, pol).stats["safety_denials"] == 1
 
-            oc = AsyncObserverConfig(replan_threshold=0.7)
-            lp_ms = _mk(be, tmp_path / "rms", 1, decider=dr, observer_config=oc)
+            lp_ms = _mk(
+                be,
+                tmp_path / "rms",
+                1,
+                decider=dr,
+                observer_config=AsyncObserverConfig(replan_threshold=0.7),
+            )
             srv.reset(["x = 1\n"])
             assert _run(lp_ms, pol, "Drift.").stats["observer_interrupts"] == 1
         finally:
             pol.close()
 
 
-def test_live_mid_act_replan_reentrancy_cancel_deferred_none_cli_and_errors(
+def test_live_mid_act_lossless_replan_cancel_and_stream_errors(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-):
+) -> None:
     monkeypatch.setattr(logging_module, "_output_dir", tmp_path)
     ring, clock = ObservationRing(size=4), SessionClock()
-    bds = {"min_z_m": 0.05, "max_delta_m": 0.15}
-    robot = _MockRobot(tmp_path / "el", solved=None, ring=ring, clock=clock, bounds=bds)
-    args = _args()
-    t1 = (
-        "x = 42\ncaught = False\ntry:\n    robo.block_contact(emit_slip=True)\n"
-        "except Exception:\n    caught = True\n    x = 999\n"
+    robot = _MockRobot(
+        tmp_path / "el",
+        solved=None,
+        ring=ring,
+        clock=clock,
+        bounds={"min_z_m": 0.05, "max_delta_m": 0.15},
     )
+    t1 = "x = 42\ncaught = False\ntry:\n    robo.block_contact(emit_slip=True)\nexcept Exception:\n    caught = True\n    x = 999\n"
     t2 = "print(f'survived={x},{caught}')\nrobo.finish(summary='recovered')\n"
 
     with _LoopbackSseServer([t1, t2]) as srv:
         be = ApiStatelessBackend(base_url=srv.url, model="Lento-1.0")
-        with planner_policy(robot, args, tmp_path / "pl", {}) as (pol, _):
+        with planner_policy(robot, _args(), tmp_path / "pl", {}) as (pol, _):
             assert isinstance(pol, CodePolicyTools) and pol.solved() is None
             assert "observe" not in {t.name for t in pol.robot_tools()}
-            assert pol.observation_ring is ring and pol.session_clock is clock
-            api_ref = stateless_code_api_reference(pol.robot_tools(), pol.data_tools())
-            assert "robo.move_delta" in api_ref and "data.info" in api_ref
-            assert "robo." in stateless_system_prompt(api_ref)
-
-            loc = ProprioceptiveLocalDecider()
+            assert "robo.move_delta" in stateless_code_api_reference(
+                pol.robot_tools(), pol.data_tools()
+            )
             oc = AsyncObserverConfig(min_step_interval=1, replan_threshold=0.7)
-            lp = _mk(be, tmp_path / "rl", decider=loc, observer_config=oc)
-            res = _run(lp, pol, "Grasp.", n=3)
+            res = _run(
+                _mk(
+                    be,
+                    tmp_path / "rl",
+                    decider=ProprioceptiveLocalDecider(),
+                    observer_config=oc,
+                ),
+                pol,
+                "Grasp.",
+                n=3,
+            )
             assert robot.observe_calls == 1 and res.stats["observer_interrupts"] == 1
             assert (
                 res.stop_reason == "finish" and res.stats["environment_success"] is None
             )
             assert any("survived=42,False" in m.get("stdout", "") for m in res.messages)
+            assert pol.interrupt_cell_for_replan("stale", epoch=0) is False
 
-            srv.reset(["x = 1\nrobo.finish(summary='ok')\n"])
-            dr = _ScriptedDecider(rep_p=0.98)
-            oc99 = AsyncObserverConfig(min_step_interval=99, replan_threshold=0.7)
-            lp_dr = _mk(be, tmp_path / "rdr", 1, decider=dr, observer_config=oc99)
-            rob_dr = _MockRobot(tmp_path / "edr", ring=ring, clock=clock)
-            with planner_policy(rob_dr, args, tmp_path / "pdr", {}) as (pol_dr, _):
-                dr_r = _run(lp_dr, pol_dr, "Ok.")
-                assert dr_r.stop_reason == "finish"
-                assert dr_r.stats["observer_interrupts"] == 0
+        robot_c = _MockRobot(tmp_path / "ec")
+        with planner_policy(robot_c, _args(), tmp_path / "pc", {}) as (pol_c, _):
+            cancel = PlannerCancellation()
 
-            b_re = {"min_z_m": 0.05, "max_delta_m": 0.1}
-            rob_re = _MockRobot(tmp_path / "ere", bounds=b_re)
-            with planner_policy(rob_re, args, tmp_path / "pre", {}) as (pol_re, _):
-                srv.reset(["import time\ntime.sleep(2.5)\n"])
-                to_res = _run(lp, pol_re, "Wait.")
-                assert to_res.stats["observer_interrupts"] == 0
-                assert any(m.get("error") for m in to_res.messages)
+            def _wait_and_cancel() -> None:
+                assert robot_c.entered.wait(timeout=3.0)
+                cancel.cancel()
 
-                srv.reset(["robo.block_contact(emit_slip=False)\n"])
-                cancel = PlannerCancellation()
-                tc = threading.Thread(
-                    target=lambda: rob_re.entered.wait(5.0) and cancel.cancel(),
-                    daemon=True,
-                )
-                tc.start()
-                c_res = _run(lp, pol_re, "Hold.", cancellation=cancel)
-                tc.join(timeout=5.0)
-                assert c_res.stop_reason == "cancelled"
+            threading.Thread(target=_wait_and_cancel, daemon=True).start()
+            srv.reset(["robo.block_contact(emit_slip=False)\n"])
+            assert (
+                _run(
+                    _mk(be, tmp_path / "rc", 1, enable_observer=False),
+                    pol_c,
+                    "Block.",
+                    cancellation=cancel,
+                ).stop_reason
+                == "cancelled"
+            )
 
-        ap = ArgumentParser()
-        add_inference_cli_args(ap)
-        base = srv.url.removesuffix("/v1")
-        argv = (
-            f"--ruainfer-url {base} --grounder-model Molmo2-8B --no-evict-on-turn-end"
-        )
-        parsed = ap.parse_args(argv.split())
-        inf_cfg, inf_ctx = resolve_cli_inference(parsed)
-        assert inf_cfg.evict_on_turn_end is False and inf_ctx is not None
-        assert inf_ctx.grounder is not None
-        assert "inference_context" not in sanitize_cli_args(vars(parsed))
-
-        bkw: dict[str, Any] = {
-            "recipe_tag": "r",
-            "robot_name": "m",
-            "dashboard_events": _Sink(),
-        }
-        srv.reset(["robo.finish(summary='evict-ok')\n"])
-        r1 = _MockRobot(tmp_path / "ev1")
-        with planner_policy(r1, args, tmp_path / "pev1", {}) as (p1, _):
-            kw1 = {"output_dir": tmp_path / "b1", "ruainfer_url": base, **bkw}
-            with build_planner("stateless", **kw1) as b1:
-                assert _run(b1, p1).stop_reason == "finish"
-        assert any(p == "/v1/ruainfer/observations" for _, p, _ in srv.requests)
-        ev_n = sum(1 for _, p, _ in srv.requests if p == "/v1/ruainfer/evict")
-        assert ev_n >= 1
-
-        srv.reset(["robo.finish(summary='no-evict')\n"])
-        r2 = _MockRobot(tmp_path / "ev2")
-        try:
-            with planner_policy(r2, args, tmp_path / "pev2", {}) as (p2, _):
-                kw2 = {
-                    "output_dir": tmp_path / "b2",
-                    "inference_context": inf_ctx,
-                    **bkw,
-                }
-                with build_planner("stateless", **kw2) as b2:
-                    assert _run(b2, p2).stop_reason == "finish"
-        finally:
-            inf_ctx.close()
-        assert sum(1 for _, p, _ in srv.requests if p == "/v1/ruainfer/evict") == ev_n
-
-        srv.stream_mode = "eof_no_done"
-        assert any(c.done for c in be.stream_turn(system_prompt="s", user_text="u"))
         srv.stream_mode = "http_500"
         with pytest.raises(RuntimeError, match="HTTP 500"):
             list(be.stream_turn(system_prompt="s", user_text="u"))
-        for bmode in ("http_500", "empty_choices"):
-            srv.batch_mode = bmode
-            with pytest.raises(RuntimeError):
-                be.generate_turn(system_prompt="s", user_text="u")
-
-        r_ok = LlmCheckRequest(planner="stateless", base_url=srv.url, model="Lento-1.0")
-        r_bad = LlmCheckRequest(planner="stateless", base_url=None, model=None)
-        assert check_llm(r_ok).ok is True and check_llm(r_bad).ok is False
+        srv.stream_mode, srv.responses = "eof_no_done", ["x = 1"]
+        assert (
+            "".join(c.text for c in be.stream_turn(system_prompt="s", user_text="u"))
+            == "x = 1"
+        )
 
 
-class _LegacyNoVideosBackend:
-    """Fake backend omitting the optional ``videos`` parameter."""
-
-    def stream_turn(
-        self,
-        *,
-        system_prompt: str,
-        user_text: str,
-        images: Any = (),
-        max_tokens: int = 2048,
-        timeout_s: float | None = None,
-    ):
-        del system_prompt, user_text, images, max_tokens, timeout_s
-        yield StreamChunk("robo.finish(summary='legacy-ok')\n", False)
-        yield StreamChunk("", True)
-
-    def generate_turn(
-        self,
-        *,
-        system_prompt: str,
-        user_text: str,
-        images: Any = (),
-        max_tokens: int = 2048,
-        timeout_s: float | None = None,
-    ) -> BackendTurnResult:
-        del system_prompt, user_text, images, max_tokens, timeout_s
-        return BackendTurnResult("robo.finish(summary='legacy-batch')\n")
-
-
-def test_video_preupload_tail_preplan_hit_rollbacks_async_observer_and_cli(
+def test_dual_track_media_routing_observer_and_preupload(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-):
+) -> None:
     monkeypatch.setattr(logging_module, "_output_dir", tmp_path)
-    dec = _ScriptedDecider(done_p=0.0)
 
-    # 1. Tail Pre-Plan HIT + VideoPreUploader dedup + perception clocks + video_url payload.
-    ring1, clock1 = ObservationRing(size=6), SessionClock()
-    ring1.push(
+    class _DualTrackDecider:
+        def __init__(self) -> None:
+            self.calls: list[dict[str, Any]] = []
+
+        def decide(self, qs: Sequence[Question], **kw: Any) -> list[Answer]:
+            self.calls.append(
+                {
+                    "qs": [q.name for q in qs],
+                    "videos": len(kw.get("videos", ())),
+                    "video_refs": list(kw.get("video_refs", ())),
+                    "images": len(kw.get("images", ())),
+                    "frame_refs": list(kw.get("frame_refs", ())),
+                }
+            )
+            return [
+                Answer(q.name, q.kind, score=0.0, backend="decider:vlm")
+                if q.name == "contact_risk"
+                else Answer(q.name, q.kind, probability=0.80, backend="decider:vlm")
+                for q in qs
+            ]
+
+    ring, clock = ObservationRing(size=8), SessionClock()
+    rgb_a = np.full((32, 32, 3), 30, np.uint8)
+    rgb_b = np.full((32, 32, 3), 210, np.uint8)
+    ring.push(
         ObsFrame(
-            clock1.now(),
-            (_PNG, b"\x89PNG-init-cam"),
+            clock.now(),
+            (_PNG, b"\x89PNG-live-cam0"),
             ({"camera": "target", "static": True}, {"camera": "canvas_cam"}),
             state={"eef_pos": [0.0, 0.0, 0.1]},
             eef_pos=(0.0, 0.0, 0.1),
-            videos=(VideoClip("canvas_cam", b"mp4-init", fps=10, num_frames=8),),
+            videos=(
+                VideoClip("scene_cam", fps=4, num_frames=4, frames=(rgb_a, rgb_b)),
+            ),
         )
     )
-    rob1 = _MockRobot(tmp_path / "e_hit", solved=True, ring=ring1, clock=clock1)
-    t1_hit = "robo.slow_move(dx=0.10, drift_dx=0.005, sleep_s=0.18)\n"
-    t2_hit = "robo.finish(summary='preplanned-hit')\n"
-    with _LoopbackSseServer([t1_hit, t2_hit], enable_media=True) as srv:
-        base = srv.url.removesuffix("/v1")
-        inf_cfg = InferenceConfig(ruainfer_url=base, media_upload_url=base)
-        with build_inference_context(inf_cfg) as inf_ctx:
-            pol1 = CodePolicyTools(rob1, output_dir=tmp_path / "p_hit", timeout_s=10.0)
-            try:
-                be = ApiStatelessBackend(base_url=srv.url, model="Lento-1.0")
-                cfg = SilkyLoopConfig(
-                    max_turns=3,
-                    early_done_threshold=None,
-                    tail_preplan=True,
-                    tail_preplan_lead_s=5.5,
-                    tail_drift_tolerance_m=0.035,
-                    prefer_video_stream=True,
-                    preupload_media=True,
+    rob = _MockRobot(tmp_path / "env_dt", solved=True, ring=ring, clock=clock)
+    pol = CodePolicyTools(rob, output_dir=tmp_path / "pol_dt", timeout_s=10.0)
+    with _LoopbackSseServer(
+        ["robo.slow_move(dx=0.10)\n", "robo.finish(status='success', summary='ok')\n"],
+        enable_media=True,
+    ) as srv:
+        try:
+            with build_inference_context(
+                InferenceConfig(ruainfer_url=srv.origin)
+            ) as ctx:
+                be, dec = (
+                    ApiStatelessBackend(base_url=srv.url, model="Lento-1.0"),
+                    _DualTrackDecider(),
                 )
                 lp = StatelessCodeLoop(
                     backend=be,
-                    output_dir=tmp_path / "r_hit",
-                    config=cfg,
-                    obs_ring=ring1,
-                    clock=clock1,
+                    output_dir=tmp_path / "r_dt",
+                    config=SilkyLoopConfig(
+                        max_turns=3, early_done_threshold=None, tail_preplan_lead_s=0.0
+                    ),
+                    obs_ring=ring,
+                    clock=clock,
                     decider=dec,
-                    inference_ctx=inf_ctx,
+                    inference_ctx=ctx,
                 )
-                res = _run(lp, pol1, "Paint stroke.", n=3)
-                assert res.stop_reason == "finish"
-                assert res.stats["tail_preplan_hits"] == 1
-                assert res.stats["tail_preplan_discards"] == 0
-                chats = [
-                    b for _, p, b in srv.requests if p.endswith("/chat/completions")
-                ]
-                assert len(chats) == 2
-                t2_blocks = chats[1]["messages"][1]["content"]
-                assert any(
-                    blk["type"] == "video_url"
-                    and blk["video_url"]["url"].startswith("file:///dev/shm/")
-                    for blk in t2_blocks
-                )
-                img_blks = [blk for blk in t2_blocks if blk["type"] == "image_url"]
-                assert (
-                    len(img_blks) == 1
-                )  # only static target image, not non-static cam
-                assert '"provisional": true' in t2_blocks[0]["text"]
-                assert "predicted_eef" in t2_blocks[0]["text"]
-                target_ups = [
-                    b
-                    for _, p, b in srv.requests
-                    if p == "/v1/ruainfer/media" and b.get("camera") == "target"
-                ]
-                assert len(target_ups) == 1  # SHA-256 deduplicated static target
-                tlines = [
-                    json.loads(ln)
-                    for ln in (tmp_path / "r_hit/stateless/timings.jsonl")
-                    .read_text()
-                    .splitlines()
-                ]
-                pp_rec = next(r for r in tlines if r["extra"].get("tail_preplanned"))
-                assert (
-                    pp_rec["perception_start_t"]
-                    <= pp_rec["perception_done_t"]
-                    <= pp_rec["request_t"]
-                )
-            finally:
-                pol1.close()
-
-    # 2. EEF-drift ROLLBACK (drift 0.09m > 0.035m).
-    ring2, clock2 = ObservationRing(size=6), SessionClock()
-    rob2 = _MockRobot(tmp_path / "e_drift", ring=ring2, clock=clock2)
-    t1_drift = "robo.slow_move(dx=0.10, drift_dx=0.09, sleep_s=0.18)\n"
-    with _LoopbackSseServer(
-        [t1_drift, "robo.finish(summary='stale')\n", "robo.finish(summary='fresh')\n"]
-    ) as srv:
-        pol2 = CodePolicyTools(rob2, output_dir=tmp_path / "p_drift", timeout_s=10.0)
-        try:
-            be = ApiStatelessBackend(base_url=srv.url, model="Lento-1.0")
-            cfg = SilkyLoopConfig(
-                max_turns=3,
-                early_done_threshold=None,
-                tail_preplan=True,
-                tail_drift_tolerance_m=0.035,
+                res = _run(lp, pol, "Dual track.", n=3)
+            assert res.stop_reason == "finish"
+            chat_reqs = [b for _, p, b in srv.requests if p == "/v1/chat/completions"]
+            assert len(chat_reqs) >= 2
+            for req in chat_reqs:
+                blocks = req["messages"][1]["content"]
+                # Planner receives staged PNG image_url blocks and NEVER video_url.
+                assert not [b for b in blocks if b["type"] == "video_url"]
+                assert len([b for b in blocks if b["type"] == "image_url"]) >= 2
+            # Static target image uploaded exactly once across turns via SHA-256 dedup.
+            media_posts = [b for _, p, b in srv.requests if p == "/v1/ruainfer/media"]
+            assert sum(1 for b in media_posts if b.get("camera") == "target") == 1
+            assert any(
+                b.get("camera") == "scene_cam" and b.get("media_type") == "video/mp4"
+                for b in media_posts
             )
-            lp2 = StatelessCodeLoop(
-                backend=be,
-                output_dir=tmp_path / "r_drift",
-                config=cfg,
-                obs_ring=ring2,
-                clock=clock2,
-                decider=dec,
-            )
-            res2 = _run(lp2, pol2, "Drift test.", n=3)
-            assert res2.stop_reason == "finish"
-            assert res2.stats["tail_preplan_discards"] >= 1
-            assert res2.stats["tail_preplan_hits"] == 0
-            assert (
-                res2.finish_result is not None
-                and res2.finish_result["summary"] == "fresh"
+            # Safety gate & observer received staged scene_cam video_url and zero static target PNGs.
+            assert dec.calls and all(
+                (c["videos"] or c["video_refs"])
+                and not c["images"]
+                and not c["frame_refs"]
+                for c in dec.calls
             )
         finally:
-            pol2.close()
+            pol.close()
 
-    # 3. Turn-error ROLLBACK and Turn-finish ROLLBACK.
-    for label, t1_code, exp_stop in (
-        (
-            "err",
-            "robo.slow_move(dx=0.02, sleep_s=0.16)\nraise RuntimeError('boom')\n",
-            "finish",
-        ),
-        (
-            "fin",
-            "robo.slow_move(dx=0.02, sleep_s=0.16)\nrobo.finish(summary='done-t1')\n",
-            "finish",
-        ),
-    ):
-        r_rb, c_rb = ObservationRing(size=6), SessionClock()
-        rob_rb = _MockRobot(tmp_path / f"e_{label}", ring=r_rb, clock=c_rb)
-        with _LoopbackSseServer([t1_code, "robo.finish(summary='after-rb')\n"]) as srv:
-            pol_rb = CodePolicyTools(
-                rob_rb, output_dir=tmp_path / f"p_{label}", timeout_s=10.0
-            )
-            try:
-                be = ApiStatelessBackend(base_url=srv.url, model="Lento-1.0")
-                cfg = SilkyLoopConfig(
-                    max_turns=3, early_done_threshold=None, tail_preplan=True
-                )
-                lp_rb = StatelessCodeLoop(
-                    backend=be,
-                    output_dir=tmp_path / f"r_{label}",
-                    config=cfg,
-                    obs_ring=r_rb,
-                    clock=c_rb,
-                    decider=dec,
-                )
-                res_rb = _run(lp_rb, pol_rb, "Rollback test.", n=3)
-                assert res_rb.stop_reason == exp_stop
-                assert res_rb.stats["tail_preplan_discards"] >= 1
-            finally:
-                pol_rb.close()
-
-    # 4. Non-blocking AsyncEnvironmentObserver._on_done (never calls get_imgs synchronously
-    #    or when obs_ring already has media; invokes lazily on bg thread only when ring is empty).
-    ring_obs = ObservationRing(size=4)
-    ring_obs.push(
+    # Observer non-contact threshold routing and background thread discipline.
+    dt_ring = ObservationRing(size=4)
+    dt_ring.push(
         ObsFrame(
-            1.0, videos=(VideoClip("canvas_cam", b"mp4-obs", fps=10, num_frames=4),)
+            1.0,
+            (_PNG,),
+            ({"camera": "target", "static": True},),
+            videos=(VideoClip("scene_cam", b"mp4-obs", fps=4, num_frames=4),),
         )
     )
-    rob_obs = _MockRobot(tmp_path / "e_obs", ring=ring_obs)
-    pol_obs = CodePolicyTools(rob_obs, output_dir=tmp_path / "p_obs", timeout_s=10.0)
+    dt_pol = CodePolicyTools(
+        _MockRobot(tmp_path / "e_dt"), output_dir=tmp_path / "p_dt"
+    )
+    calls_tids: list[int] = []
+
+    def _lazy_imgs() -> tuple[list[dict[str, Any]], list[bytes]]:
+        calls_tids.append(threading.get_ident())
+        return [{"camera": "front"}], [_PNG]
+
     try:
-        calls_tids: list[int] = []
-
-        def _lazy_imgs() -> tuple[list[dict[str, Any]], list[bytes]]:
-            calls_tids.append(threading.get_ident())
-            return [{"camera": "front"}], [_PNG]
-
-        seen_imgs: list[tuple[bytes, ...]] = []
-        ring_obs.push(
-            ObsFrame(
-                1.1,
-                (_PNG,),
-                ({"camera": "target", "static": True},),
-                videos=(VideoClip("canvas_cam", b"mp4-obs-2", fps=10, num_frames=4),),
-            )
+        dec_dt = _DualTrackDecider()
+        obs_cfg = AsyncObserverConfig(
+            enabled=True,
+            min_step_interval=1,
+            contact_window_s=0.05,
+            cooldown_s=0.0,
+            replan_threshold=0.7,
+            non_contact_replan_threshold=0.95,
         )
-
-        class _CaptureDecider:
-            def decide(self, questions, **kw):
-                seen_imgs.append(tuple(kw.get("images", ())))
-                return ProprioceptiveLocalDecider().decide(questions, **kw)
-
-        obs_with = AsyncEnvironmentObserver(
-            policy=pol_obs, decider=_CaptureDecider(), obs_ring=ring_obs
+        obs = AsyncEnvironmentObserver(
+            policy=dt_pol, decider=dec_dt, obs_ring=dt_ring, config=obs_cfg
         )
-        obs_with._on_done({"tool": "move_delta", "result": {}}, _lazy_imgs)
-        obs_with.close()
-        assert calls_tids == []  # skipped get_imgs because obs_ring has video media
-        assert seen_imgs == [()]  # static target PNG stripped when live videos present
+        obs.on_act_completed({"tool": "move_delta", "result": {}}, _lazy_imgs)
+        obs.close()
+        assert (
+            calls_tids == []
+        )  # Skips lazy capture because ObservationRing has live video.
+        assert (
+            obs.verdicts[-1].needs_replan is False
+        )  # 0.80 < 0.95 non-contact threshold.
 
-        main_tid = threading.get_ident()
-        obs_empty = AsyncEnvironmentObserver(
-            policy=pol_obs,
+        obs_c = AsyncEnvironmentObserver(
+            policy=dt_pol, decider=dec_dt, obs_ring=dt_ring, config=obs_cfg
+        )
+        assert (
+            obs_c.check_mid_stream("robo.grasp()", state={"in_contact": True})
+            is not None
+        )
+        obs_c.on_act_completed(
+            {"tool": "grasp", "result": {"contact": True}}, _lazy_imgs
+        )
+        obs_c.close()
+        assert (
+            obs_c.verdicts[-1].needs_replan is True
+        )  # 0.80 >= 0.70 contact threshold.
+
+        # Empty ObservationRing triggers background get_imgs() off the main thread.
+        obs_e = AsyncEnvironmentObserver(
+            policy=dt_pol,
             decider=ProprioceptiveLocalDecider(),
             obs_ring=ObservationRing(size=2),
+            config=obs_cfg,
         )
-        obs_empty._on_done({"tool": "move_delta", "result": {}}, _lazy_imgs)
-        obs_empty.close()
-        assert len(calls_tids) == 1 and calls_tids[0] != main_tid
+        obs_e.on_act_completed({"tool": "move_delta", "result": {}}, _lazy_imgs)
+        obs_e.close()
+        assert len(calls_tids) == 1 and calls_tids[0] != threading.get_ident()
     finally:
-        pol_obs.close()
+        dt_pol.close()
 
-    # 5. Legacy backend without `videos` parameter + CLI flag wiring.
-    rob_leg = _MockRobot(tmp_path / "e_leg")
-    pol_leg = CodePolicyTools(rob_leg, output_dir=tmp_path / "p_leg", timeout_s=10.0)
-    try:
-        lp_leg = _mk(_LegacyNoVideosBackend(), tmp_path / "r_leg", n=2, st=True)
-        assert _run(lp_leg, pol_leg, "Legacy.").stop_reason == "finish"
-    finally:
-        pol_leg.close()
+    # Deferred VideoClip H.264 PyAV encoding & background pre-upload integration.
+    clip_d = VideoClip("scene_cam", fps=4, num_frames=4, frames=(rgb_a, rgb_b))
+    enc = encode_clip_mp4(clip_d)
+    assert b"ftyp" in enc[:32] and encode_clip_mp4(clip_d) is enc
 
-    ap = _build_argparser()
-    ns = ap.parse_args(
-        [
-            "--planner",
-            "stateless",
-            "--media-upload-url",
-            "http://127.0.0.1:9001",
-            "--no-tail-preplan",
-            "--tail-preplan-lead-s",
-            "3.25",
-            "--no-prefer-video-stream",
-            "--no-observer",
-            "--observer-replan-threshold",
-            "0.85",
-            "--observer-non-contact-threshold",
-            "0.995",
-        ]
+    class _MemInf:
+        supports_media_upload = True
+
+        def put_media(self, media_id: str, raw: bytes, **_: Any) -> str:
+            assert b"ftyp" in raw[:32]
+            return f"file:///dev/shm/{media_id}.mp4"
+
+    up_ring = ObservationRing(size=4)
+    with VideoPreUploader(inference_ctx=_MemInf(), max_workers=2) as up_bg:
+        up_bg.attach(up_ring)
+        df = ObsFrame(
+            1.0,
+            (_PNG, b"cam1"),
+            ({"camera": "target", "static": True}, {"camera": "canvas_cam"}),
+            videos=(clip_d,),
+        )
+        up_ring.push(df)
+        assert len(up_bg.resolve_planner_images(df, wait_timeout_s=2.0)[0]) == 2
+        assert any(
+            v.remote_uploaded for v in up_bg.resolve_videos(df, wait_timeout_s=2.0)
+        )
+        assert snapshot_video_payloads(df)[0] == ()
+
+
+def test_tail_preplan_hit_drift_rollback_override_ast_eta_and_cli(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(logging_module, "_output_dir", tmp_path)
+
+    # AST-based unstarted ETA classification without hardcoded RoboPaint strings.
+    done_t = ActionTiming(1, 0, "robo.move_pose()", exec_start_t=1.0, exec_done_t=3.5)
+    queued = [
+        Namespace(
+            done=threading.Event(),
+            timing=ActionTiming(1, 1, "robo.ground(query='x')"),
+            stmt=ParsedStatement(1, "p = robo.ground(query='x')"),
+        ),
+        Namespace(
+            done=threading.Event(),
+            timing=ActionTiming(1, 2, "robo.pick()"),
+            stmt=ParsedStatement(2, "robo.pick()"),
+        ),
+        Namespace(
+            done=threading.Event(),
+            timing=ActionTiming(1, 3, "x = 1"),
+            stmt=ParsedStatement(3, "x = 1"),
+        ),
+    ]
+    cnt, wall_s = estimate_unstarted_wall_s(queued, [done_t])
+    assert cnt == 3 and wall_s == pytest.approx(1.2 + 2.5 + 0.02)
+
+    # 1. Cross-turn tail pre-plan hit: 0 ms inter-turn gap and provisional continuity.
+    ring, clock = ObservationRing(size=8), SessionClock()
+    ring.push(
+        ObsFrame(
+            clock.now(),
+            (_PNG, b"\x89PNG-live"),
+            ({"camera": "target", "static": True}, {"camera": "canvas_cam"}),
+            state={"eef_pos": [0.0, 0.0, 0.1]},
+            eef_pos=(0.0, 0.0, 0.1),
+        )
     )
-    assert ns.media_upload_url == "http://127.0.0.1:9001"
-    assert ns.tail_preplan is False and ns.tail_preplan_lead_s == 3.25
-    assert ns.prefer_video_stream is False
-    assert ns.observer is False
-    assert ns.observer_replan_threshold == 0.85
-    assert ns.observer_non_contact_threshold == 0.995
-    b_kw: dict[str, Any] = {
-        "output_dir": tmp_path / "cli_b",
-        "recipe_tag": "r",
-        "robot_name": "m",
-        "dashboard_events": _Sink(),
-        "base_url": "http://127.0.0.1:1/v1",
-        "model": "Lento-1.0",
-        "prefer_video_stream": ns.prefer_video_stream,
-        "tail_preplan": ns.tail_preplan,
-        "tail_preplan_lead_s": ns.tail_preplan_lead_s,
-        "enable_observer": ns.observer,
-        "observer_replan_threshold": ns.observer_replan_threshold,
-        "observer_non_contact_threshold": ns.observer_non_contact_threshold,
-    }
-    with build_planner("stateless", **b_kw) as built:
-        assert isinstance(built, StatelessCodeLoop)
-        assert built._cfg.prefer_video_stream is False
-        assert built._cfg.tail_preplan is False
-        assert built._cfg.tail_preplan_lead_s == 3.25
-        assert built._cfg.enable_observer is False
-        assert built._obs_cfg is not None
-        assert built._obs_cfg.enabled is False
-        assert built._obs_cfg.replan_threshold == 0.85
-        assert built._obs_cfg.non_contact_replan_threshold == 0.995
-    with pytest.raises(ValueError, match="observer_replan_threshold"):
-        build_planner("stateless", **{**b_kw, "observer_replan_threshold": 1.2})
+    rob = _MockRobot(tmp_path / "env_hit", solved=True, ring=ring, clock=clock)
+    pol = CodePolicyTools(rob, output_dir=tmp_path / "pol_hit", timeout_s=10.0)
+    with _LoopbackSseServer(
+        [
+            "robo.slow_move(dx=0.10, drift_dx=0.0, sleep_s=0.16)\n",
+            "robo.finish(status='success', summary='preplan-ok')\n",
+        ],
+        enable_media=True,
+    ) as srv:
+        try:
+            with build_inference_context(
+                InferenceConfig(ruainfer_url=srv.origin)
+            ) as ctx:
+                lp = StatelessCodeLoop(
+                    backend=ApiStatelessBackend(base_url=srv.url, model="Lento-1.0"),
+                    output_dir=tmp_path / "r_hit",
+                    config=SilkyLoopConfig(
+                        max_turns=3, early_done_threshold=None, tail_preplan_lead_s=5.5
+                    ),
+                    obs_ring=ring,
+                    clock=clock,
+                    inference_ctx=ctx,
+                )
+                res = _run(lp, pol, "Paint smoothly.", n=3)
+            assert res.stop_reason == "finish" and res.stats["tail_preplan_hits"] == 1
+            rep = json.loads(
+                (tmp_path / "r_hit" / "stateless" / "report.json").read_text()
+            )
+            assert rep["history"][1]["statements"] == [
+                "robo.finish(status='success', summary='preplan-ok')"
+            ]
+            preplanned_rows = [
+                json.loads(line)
+                for line in (tmp_path / "r_hit" / "stateless" / "timings.jsonl")
+                .read_text()
+                .splitlines()
+                if json.loads(line).get("extra", {}).get("tail_preplanned")
+            ]
+            assert (
+                len(preplanned_rows) == 1
+                and 0.0 <= preplanned_rows[0]["clocks_ms"]["perception"] < 100.0
+            )
+        finally:
+            pol.close()
 
-    # 6. Mid-stream preplan error after stmt 0 is NOT swallowed, empty preplan falls back,
-    #    cancelled SSE generator closes deterministically, and non-preupload batch video works.
+    # 2. Hard-coded tricky EEF-drift rollback (0.062 m > 0.035 m) discards stale pre-plan.
+    ring_d, clk_d = ObservationRing(size=8), SessionClock()
+    ring_d.push(
+        ObsFrame(
+            clk_d.now(),
+            (_PNG,),
+            state={"eef_pos": [0.0, 0.0, 0.1]},
+            eef_pos=(0.0, 0.0, 0.1),
+        )
+    )
+    rob_d = _MockRobot(tmp_path / "e_drift", ring=ring_d, clock=clk_d)
+    pol_d = CodePolicyTools(rob_d, output_dir=tmp_path / "p_drift", timeout_s=10.0)
+    with _LoopbackSseServer(
+        [
+            "robo.slow_move(dx=0.10, drift_dx=0.062, sleep_s=0.14)\n",
+            "robo.finish(status='success', summary='stale')\n",
+            "robo.finish(status='success', summary='replanned')\n",
+        ]
+    ) as srv:
+        try:
+            lp_d = StatelessCodeLoop(
+                backend=ApiStatelessBackend(base_url=srv.url, model="Lento-1.0"),
+                output_dir=tmp_path / "r_drift",
+                config=SilkyLoopConfig(
+                    max_turns=3,
+                    early_done_threshold=None,
+                    tail_preplan_lead_s=5.5,
+                    tail_drift_tolerance_m=0.035,
+                ),
+                obs_ring=ring_d,
+                clock=clk_d,
+            )
+            res_d = _run(lp_d, pol_d, "Drift check.", n=3)
+            assert (
+                res_d.stats["tail_preplan_discards"] >= 1
+                and res_d.stats["tail_preplan_hits"] == 0
+            )
+            assert res_d.finish_result["summary"] == "replanned"
+        finally:
+            pol_d.close()
+
+    # 3. User utterance override discards pending pre-plan cleanly.
+    ring_u, clk_u = ObservationRing(size=8), SessionClock()
+    ring_u.push(
+        ObsFrame(
+            clk_u.now(),
+            (_PNG,),
+            state={"eef_pos": [0.0, 0.0, 0.1]},
+            eef_pos=(0.0, 0.0, 0.1),
+        )
+    )
+    rob_u = _MockRobot(tmp_path / "e_utt", ring=ring_u, clock=clk_u)
+    pol_u = CodePolicyTools(rob_u, output_dir=tmp_path / "p_utt", timeout_s=10.0)
+    with _LoopbackSseServer(
+        [
+            "robo.slow_move(dx=0.10, drift_dx=0.0, sleep_s=0.14)\n",
+            "robo.finish(status='success', summary='stale-utt')\n",
+            "robo.finish(status='success', summary='steered-utt')\n",
+        ]
+    ) as srv:
+        try:
+            lp_u = StatelessCodeLoop(
+                backend=ApiStatelessBackend(base_url=srv.url, model="Lento-1.0"),
+                output_dir=tmp_path / "r_utt",
+                config=SilkyLoopConfig(
+                    max_turns=3,
+                    enable_instant=False,
+                    early_done_threshold=None,
+                    tail_preplan_lead_s=5.5,
+                ),
+                obs_ring=ring_u,
+                clock=clk_u,
+            )
+            q_u: queue.Queue[str | None] = queue.Queue()
+            q_u.put("stop and finish now")
+            res_u = _run(lp_u, pol_u, "Go.", n=3, input_queue=q_u)
+            assert (
+                res_u.stats["tail_preplan_discards"] == 1
+                and res_u.finish_result["summary"] == "steered-utt"
+            )
+        finally:
+            pol_u.close()
+
+    # 4. Mid-stream preplan exception propagates; empty preplan falls back; tail_preplan_lead_s=0 disables.
     with pytest.raises(ValueError, match="tail_preplan_lead_s"):
         SilkyLoopConfig(tail_preplan_lead_s=-1.0)
     with pytest.raises(ValueError, match="tail_drift_tolerance_m"):
@@ -882,379 +977,208 @@ def test_video_preupload_tail_preplan_hit_rollbacks_async_observer_and_cli(
 
         def stream_turn(self, **_: Any):
             self.calls += 1
-            idx = self.calls
-            if idx == 1:
+            if self.calls == 1:
                 yield StreamChunk(
                     "robo.slow_move(dx=0.10, drift_dx=0.0, sleep_s=0.16)\n", False
                 )
                 yield StreamChunk("", True)
                 return
-            if self.mode == "mid_crash" and idx == 2:
+            if self.mode == "mid_crash" and self.calls == 2:
                 try:
                     yield StreamChunk("x = 1\n", False)
                     time.sleep(0.22)
-                    raise RuntimeError("mid-stream SSE drop")
+                    raise RuntimeError("mid-preplan-boom")
                 finally:
                     closed_streams.append(True)
-            if self.mode == "empty_pp" and idx == 2:
-                yield StreamChunk("   \n", False)
+            if self.mode == "empty" and self.calls == 2:
                 yield StreamChunk("", True)
                 return
-            yield StreamChunk("robo.finish(summary='recovered')\n", False)
+            yield StreamChunk(
+                "robo.finish(status='success', summary='fallback-ok')\n", False
+            )
             yield StreamChunk("", True)
 
-        def generate_turn(self, **_: Any) -> BackendTurnResult:
-            self.calls += 1
-            if self.calls == 1:
-                return BackendTurnResult(
-                    "robo.slow_move(dx=0.05, drift_dx=0.0, sleep_s=0.14)\n"
-                )
-            return BackendTurnResult("robo.finish(summary='batch-ok')\n")
-
-    for mode, exp_err in (("mid_crash", True), ("empty_pp", False)):
-        rm, cm = ObservationRing(size=6), SessionClock()
-        rob_m = _MockRobot(tmp_path / f"em_{mode}", ring=rm, clock=cm)
-        pol_m = CodePolicyTools(
-            rob_m, output_dir=tmp_path / f"pm_{mode}", timeout_s=10.0
-        )
-        try:
-            cfg_m = SilkyLoopConfig(
-                max_turns=3, early_done_threshold=None, tail_preplan=True
-            )
-            lp_m = StatelessCodeLoop(
-                backend=_TrickyPreplanBackend(mode),
-                output_dir=tmp_path / f"rm_{mode}",
-                config=cfg_m,
-                obs_ring=rm,
-                clock=cm,
-                decider=dec,
-            )
-            res_m = _run(lp_m, pol_m, "Check preplan edge.", n=3)
-            assert res_m.stop_reason == "finish"
-            if exp_err:
-                assert any(
-                    "mid-stream SSE drop" in (m.get("error") or "")
-                    for m in res_m.messages
-                )
-                assert closed_streams == [True]
-            else:
-                assert res_m.stats["tail_preplan_discards"] >= 1
-        finally:
-            pol_m.close()
-
-    # Non-preupload batch mode with video_stream enabled.
-    rb_ring, rb_clk = ObservationRing(size=4), SessionClock()
-    rb_ring.push(
-        ObsFrame(
-            rb_clk.now(),
-            (_PNG, b"\x89PNG-cam"),
-            ({"camera": "target", "static": True}, {"camera": "canvas_cam"}),
-            state={"robot": {"eef_position_world_m": [0.0, 0.0, 0.1]}},
-            videos=(VideoClip("canvas_cam", b"raw-mp4", fps=10, num_frames=4),),
-        )
-    )
-    rob_nb = _MockRobot(tmp_path / "e_nb", ring=rb_ring, clock=rb_clk)
-    pol_nb = CodePolicyTools(rob_nb, output_dir=tmp_path / "p_nb", timeout_s=10.0)
-    try:
-        cfg_nb = SilkyLoopConfig(
-            max_turns=3,
-            stream_statements=False,
-            early_done_threshold=None,
-            preupload_media=False,
-            prefer_video_stream=True,
-            tail_preplan=True,
-        )
-        lp_nb = StatelessCodeLoop(
-            backend=_TrickyPreplanBackend("batch"),
-            output_dir=tmp_path / "r_nb",
-            config=cfg_nb,
-            obs_ring=rb_ring,
-            clock=rb_clk,
-            decider=dec,
-        )
-        res_nb = _run(lp_nb, pol_nb, "Batch video.", n=3)
-        assert res_nb.stop_reason == "finish"
-        assert res_nb.stats["tail_preplan_hits"] == 1
-    finally:
-        pol_nb.close()
-
-    # Cursor target_eef + wall_remaining_s anchors pre-plan without false drift rollback.
-    ring_t, clk_t = ObservationRing(size=6), SessionClock()
-    rob_t = _MockRobot(tmp_path / "e_tgt", solved=True, ring=ring_t, clock=clk_t)
-    pol_t = CodePolicyTools(rob_t, output_dir=tmp_path / "p_tgt", timeout_s=10.0)
-    t1_tgt = "robo.slow_move(dx=0.10, drift_dx=0.0, sleep_s=0.18)\n"
-    with _LoopbackSseServer(
-        [t1_tgt, "robo.finish(summary='target-anchored')\n"]
-    ) as srv_t:
-        try:
-            be_t = ApiStatelessBackend(base_url=srv_t.url, model="Lento-1.0")
-            cfg_t = SilkyLoopConfig(
-                max_turns=3,
-                early_done_threshold=None,
-                tail_preplan=True,
-                tail_preplan_lead_s=2.0,
-                tail_drift_tolerance_m=0.01,
-            )
-            lp_t = StatelessCodeLoop(
-                backend=be_t,
-                output_dir=tmp_path / "r_tgt",
-                config=cfg_t,
-                obs_ring=ring_t,
-                clock=clk_t,
-                decider=dec,
-            )
-            ring_t.push(
-                ObsFrame(
-                    clk_t.now(),
-                    (_PNG,),
-                    ({"camera": "target", "static": True},),
-                    state={"robot": {"eef_position_world_m": [0.0, 0.0, 0.1]}},
-                    eef_pos=(0.0, 0.0, 0.1),
-                    motion_cursor={
-                        "wall_remaining_s": 0.2,
-                        "remaining_s": 0.2,
-                        "target_eef": [0.10, 0.0, 0.1],
-                    },
-                )
-            )
-            res_t = _run(lp_t, pol_t, "Target anchor.", n=3)
-            assert res_t.stop_reason == "finish"
-            assert res_t.stats["tail_preplan_hits"] == 1
-            assert res_t.stats["tail_preplan_discards"] == 0
-        finally:
-            pol_t.close()
-
-    # 7. Dual-track media routing (PNG-only planner + MP4-only decider/observer),
-    #    non_contact_replan_threshold suppression, and mid-stream skip once queued.
-    dt_ring, dt_clk = ObservationRing(size=4), SessionClock()
-    dt_rob = _MockRobot(tmp_path / "e_dt", solved=True, ring=dt_ring, clock=dt_clk)
-    dt_pol = CodePolicyTools(dt_rob, output_dir=tmp_path / "p_dt", timeout_s=10.0)
-    dec_calls: list[tuple[str, int, int]] = []
-    be_calls: list[tuple[int, int]] = []
-
-    class _DualTrackDecider:
-        def decide(self, questions, **kw):
-            q = questions[0]
-            imgs_n = len(kw.get("images") or ())
-            vids_n = len(kw.get("videos") or ()) + len(kw.get("video_refs") or ())
-            dec_calls.append((q.name, imgs_n, vids_n))
-            if q.name == "needs_replan":
-                return [Answer(q.name, q.kind, probability=0.95, confidence=0.95)]
-            if q.name == "contact_risk":
-                return [Answer(q.name, q.kind, score=0.0, confidence=0.95)]
-            return [Answer(q.name, q.kind, probability=0.0, confidence=0.95)]
-
-    class _DualTrackBackend:
-        def stream_turn(self, *, images=(), videos=(), **_kw):
-            be_calls.append((len(images), len(videos)))
-            for s in (
-                "robo.slow_move(dx=0.02, sleep_s=0.12)\n",
-                "robo.finish(summary='dual-ok')\n",
-            ):
-                yield StreamChunk(text=s, headers_t=time.monotonic())
-
-        def generate_turn(self, **_kw):
-            raise AssertionError("batch unused")
-
-    try:
-        dt_ring.push(
-            ObsFrame(
-                dt_clk.now(),
-                (_PNG, b"cam1", b"cam2", b"cam3", b"cam4"),
-                (
-                    {"camera": "target", "static": True},
-                    {"camera": "scene_cam"},
-                    {"camera": "canvas_cam"},
-                    {"camera": "practice_cam"},
-                    {"camera": "side_cam"},
-                ),
-                state={"robot": {"eef_position_world_m": [0.0, 0.0, 0.1]}},
-                videos=(
-                    VideoClip("scene_cam", b"mp4-scene", fps=10, num_frames=4),
-                    VideoClip("canvas_cam", b"mp4-canvas", fps=10, num_frames=4),
-                ),
-            )
-        )
-        cfg_dt = SilkyLoopConfig(
-            max_turns=3,
-            stream_statements=True,
-            early_done_threshold=None,
-            preupload_media=True,
-            prefer_video_stream=False,
-            tail_preplan=False,
-        )
-        obs_dt = AsyncObserverConfig(
-            min_step_interval=1,
-            cooldown_s=0.0,
-            replan_threshold=0.7,
-            non_contact_replan_threshold=0.995,
-        )
-        lp_dt = StatelessCodeLoop(
-            backend=_DualTrackBackend(),
-            output_dir=tmp_path / "r_dt",
-            config=cfg_dt,
-            obs_ring=dt_ring,
-            clock=dt_clk,
-            decider=_DualTrackDecider(),
-            observer_config=obs_dt,
-        )
-        res_dt = _run(lp_dt, dt_pol, "Dual track.", n=3)
-        assert res_dt.stop_reason == "finish"
-        assert res_dt.stats["observer_interrupts"] == 0
-        assert be_calls == [(5, 0)]
-        assert ("contact_risk", 0, 2) in dec_calls and (
-            "needs_replan",
-            0,
-            1,
-        ) in dec_calls
-
-        # Same 0.95 probability still interrupts immediately during contact window.
-        con_obs = AsyncEnvironmentObserver(
-            policy=dt_pol,
-            decider=_DualTrackDecider(),
-            obs_ring=dt_ring,
-            config=obs_dt,
-        )
-        v_con = con_obs._decide(
-            "robo.grasp()",
-            {},
-            (),
-            dt_ring.newest(),
-            True,
-            1,
-            0,
-            "observer needs_replan",
-        )
-        assert v_con.needs_replan is True
-        v_nc = con_obs._decide(
-            "robo.move_delta()",
-            {},
-            (),
-            dt_ring.newest(),
-            False,
-            1,
-            0,
-            "observer needs_replan",
-        )
-        assert v_nc.needs_replan is False
-        con_obs.close()
-    finally:
-        dt_pol.close()
-
-    # 8. Deferred frame-backed VideoClip encodes asynchronously to H.264 MP4 off-sim.
-    import numpy as np
-
-    from rpent.inference.preupload import (
-        VideoPreUploader,
-        encode_clip_mp4,
-        snapshot_video_payloads,
-    )
-
-    f_a = np.full((64, 64, 3), 30, np.uint8)
-    f_b = np.full((64, 64, 3), 210, np.uint8)
-    def_clip = VideoClip(camera="scene_cam", fps=4, num_frames=4, frames=(f_a, f_b))
-    encoded = encode_clip_mp4(def_clip)
-    assert b"ftyp" in encoded[:32]
-    assert encode_clip_mp4(def_clip) is encoded
-
-    up_urls: list[str] = []
-
-    class _FakeMediaInf:
-        supports_media_upload = True
-
-        def put_media(self, media_id, raw, **_kw):
-            assert b"ftyp" in raw[:32]
-            u = f"file:///dev/shm/{media_id}.mp4"
-            up_urls.append(u)
-            return u
-
-    up_ring = ObservationRing(size=4)
-    up_bg = VideoPreUploader(inference_ctx=_FakeMediaInf(), max_workers=2)
-    up_bg.attach(up_ring)
-    def_frame = ObsFrame(
-        1.0,
-        (_PNG, b"cam1", b"cam2", b"cam3", b"cam4"),
+    for mode, check in (
         (
-            {"camera": "target", "static": True},
-            {"camera": "scene_cam"},
-            {"camera": "canvas_cam"},
-            {"camera": "practice_cam"},
-            {"camera": "side_cam"},
+            "mid_crash",
+            lambda r: (
+                r.stop_reason == "finish"
+                and any(
+                    "mid-preplan-boom" in (m.get("error") or "") for m in r.messages
+                )
+            ),
         ),
-        videos=(def_clip,),
-    )
-    up_ring.push(def_frame)
-    s_imgs, s_vids, _, _ = up_bg.resolve_frame_media(def_frame, prefer_video=False)
-    assert len(s_imgs) == 5 and s_vids == []
-    assert any(up_bg.resolve_frame_media(def_frame, prefer_video=True)[1])
-    raw_v, ref_v = snapshot_video_payloads(def_frame)
-    assert raw_v == () and ref_v and up_urls
-    up_bg.close()
-
-
-def test_batch_mode_aligns_safety_call_cap_with_cell_budget(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Batch mode (stream_statements=False) executes multi-call turns up to cell max_calls."""
-    monkeypatch.setattr(logging_module, "_output_dir", tmp_path)
-    from rpent.stateless.safety_gate import WorkspaceBounds
-
-    class _SeqBatchBackend:
-        def __init__(self, texts: list[str]) -> None:
-            self._texts = list(texts)
-            self._idx = 0
-
-        def stream_turn(self, **_kw: Any):
-            yield StreamChunk("", True)
-
-        def generate_turn(self, **_kw: Any) -> BackendTurnResult:
-            out = self._texts[min(self._idx, len(self._texts) - 1)]
-            self._idx += 1
-            return BackendTurnResult(out)
-
-    ten_moves = "\n".join("robo.move_delta(dx=0.01, dy=0.0, dz=0.0)" for _ in range(10))
-    batch_code = (
-        f"```python\n{ten_moves}\nrobo.finish(status='success', summary='ok')\n```"
-    )
-
-    rob = _MockRobot(
-        tmp_path / "env_batch",
-        bounds={"x_range_m": (-0.5, 0.5), "y_range_m": (-0.5, 0.5), "min_z_m": 0.0},
-    )
-    pol = CodePolicyTools(rob, output_dir=tmp_path / "pol_batch", max_calls=20)
-    try:
-        lp = StatelessCodeLoop(
-            backend=_SeqBatchBackend([batch_code]),
-            output_dir=tmp_path / "out_batch",
-            config=SilkyLoopConfig(
-                max_turns=2, stream_statements=False, early_done_threshold=None
+        (
+            "empty",
+            lambda r: (
+                r.stop_reason == "finish" and r.stats["tail_preplan_discards"] == 1
             ),
+        ),
+    ):
+        r_m, c_m = ObservationRing(size=8), SessionClock()
+        r_m.push(
+            ObsFrame(
+                c_m.now(),
+                (_PNG,),
+                state={"eef_pos": [0.0, 0.0, 0.1]},
+                eef_pos=(0.0, 0.0, 0.1),
+            )
         )
-        rep = _run(lp, pol, n=1)
-        assert rep.stats["safety_denials"] == 0
-        assert len(rob.moves) == 10
-    finally:
-        pol.close()
-
-    # Explicit workspace_bounds override still enforces its own max_calls_per_statement.
-    rob2 = _MockRobot(tmp_path / "env_strict")
-    pol2 = CodePolicyTools(rob2, output_dir=tmp_path / "pol_strict", max_calls=20)
-    try:
-        lp2 = StatelessCodeLoop(
-            backend=_SeqBatchBackend(
-                [
-                    batch_code,
-                    "```python\nrobo.finish(status='success', summary='done')\n```",
-                ]
-            ),
-            output_dir=tmp_path / "out_strict",
-            config=SilkyLoopConfig(
-                max_turns=3, stream_statements=False, early_done_threshold=None
-            ),
-            workspace_bounds=WorkspaceBounds(max_calls_per_statement=2),
+        p_m = CodePolicyTools(
+            _MockRobot(tmp_path / f"e_{mode}", ring=r_m, clock=c_m),
+            output_dir=tmp_path / f"p_{mode}",
+            timeout_s=10.0,
         )
-        rep2 = _run(lp2, pol2, n=1)
-        assert rep2.stats["safety_denials"] >= 1
-        assert len(rob2.moves) == 0
-    finally:
-        pol2.close()
+        try:
+            res_m = _run(
+                StatelessCodeLoop(
+                    backend=_TrickyPreplanBackend(mode),
+                    output_dir=tmp_path / f"o_{mode}",
+                    config=SilkyLoopConfig(
+                        max_turns=3, early_done_threshold=None, tail_preplan_lead_s=5.5
+                    ),
+                    obs_ring=r_m,
+                    clock=c_m,
+                ),
+                p_m,
+                "Go.",
+                n=3,
+            )
+            assert check(res_m)
+        finally:
+            p_m.close()
+    assert closed_streams
+
+    # 5. CLI routing via rpent.cli.main.main (public entrypoint) & build_planner('stateless', ...).
+    class _Captured(Exception):
+        pass
+
+    captured_kw: dict[str, Any] = {}
+
+    def _fake_build(ptype: str, **kw: Any) -> Any:
+        captured_kw["type"] = ptype
+        captured_kw.update(kw)
+        raise _Captured()
+
+    monkeypatch.setattr(cli_main, "build_planner", _fake_build)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "rpent",
+            "--robot",
+            "dummy",
+            "--planner",
+            "stateless",
+            "--base-url",
+            "http://127.0.0.1:1/v1",
+            "--model",
+            "Lento-1.0",
+            "--media-upload-url",
+            "http://127.0.0.1:9001",
+            "--tail-preplan-lead-s",
+            "3.25",
+            "--no-observer",
+            "--observer-replan-threshold",
+            "0.85",
+            "--observer-non-contact-threshold",
+            "0.995",
+        ],
+    )
+    fake_spec = SimpleNamespace(
+        name="dummy",
+        is_real_robot=False,
+        supports_exploration=False,
+        supports_human_interactive_exploration=False,
+        run_flash=None,
+        add_cli_args=lambda *_, **__: None,
+        parse_config=lambda a: RunConfig(
+            recipe_tag="r",
+            output_dir=tmp_path / "cli_run",
+            prompt_vars={},
+            task_desc={},
+            use_memory=False,
+        ),
+        init_runtime=lambda *_: ([], {}),
+        prepare_prompt_vars=None,
+        resolve_dashboard=None,
+        validate_args=None,
+        finalize_run=None,
+        supports_no_am=True,
+        prompts=SimpleNamespace(render=lambda *_, **__: "p"),
+    )
+    monkeypatch.setattr(cli_main, "enumerate_robots", lambda: ("dummy",))
+    monkeypatch.setattr(cli_main, "get_robot_spec", lambda _: fake_spec)
+    monkeypatch.setattr(cli_main, "init_output_dir", lambda p, **_: p)
+    monkeypatch.setattr("rpent.cli.policy.nono", lambda: "/usr/bin/nono")
+    with pytest.raises(_Captured):
+        cli_main.main()
+    assert (
+        captured_kw["type"] == "stateless"
+        and captured_kw["tail_preplan_lead_s"] == 3.25
+    )
+    assert (
+        captured_kw["enable_observer"] is False
+        and captured_kw["observer_replan_threshold"] == 0.85
+    )
+    assert captured_kw["observer_non_contact_threshold"] == 0.995
+    built = build_planner(
+        "stateless",
+        output_dir=tmp_path / "cli_b",
+        recipe_tag="r",
+        robot_name="m",
+        dashboard_events=_Sink(),
+        base_url="http://127.0.0.1:1/v1",
+        model="Lento-1.0",
+        tail_preplan_lead_s=0.0,
+        enable_observer=False,
+        observer_replan_threshold=0.85,
+        observer_non_contact_threshold=0.995,
+    )
+    with built:
+        assert isinstance(built, StatelessCodeLoop)
+        assert (
+            built._cfg.tail_preplan_lead_s == 0.0
+            and built._cfg.enable_observer is False
+        )
+        assert (
+            built._obs_cfg is not None
+            and built._obs_cfg.non_contact_replan_threshold == 0.995
+        )
+    with pytest.raises(ValueError, match="observer_replan_threshold"):
+        build_planner(
+            "stateless",
+            output_dir=tmp_path / "cli_bad",
+            recipe_tag="r",
+            robot_name="m",
+            dashboard_events=_Sink(),
+            base_url="http://127.0.0.1:1/v1",
+            model="Lento-1.0",
+            observer_replan_threshold=1.2,
+        )
+
+    from argparse import ArgumentParser
+
+    ap = ArgumentParser()
+    add_inference_cli_args(ap)
+    assert hasattr(ap.parse_args([]), "ruainfer_url")
+    assert sanitize_cli_args({"a": 1, "inference_context": object()}) == {"a": 1}
+    assert (
+        resolve_cli_inference(Namespace(ruainfer_url=None, base_url=None, model=None))[
+            1
+        ]
+        is None
+    )
+    assert (
+        check_llm(LlmCheckRequest(planner="stateless", model="Lento-1.0")).status
+        == "missing_config"
+    )
+    with _LoopbackSseServer(["ok"]) as srv_chk:
+        assert (
+            check_llm(
+                LlmCheckRequest(
+                    planner="stateless", base_url=srv_chk.url, model="Lento-1.0"
+                )
+            ).ok
+            is True
+        )

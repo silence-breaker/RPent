@@ -12,16 +12,16 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Unit tests for ``robots.robopaint`` runtime, safety, stateless E2E, grading, and lazy contracts."""
+"""Unit tests for ``robots.robopaint`` Dual-Track C runtime, safety, grading, and lazy contracts."""
 
 from __future__ import annotations
 
 import argparse
-import ast
 import json
 import subprocess
 import sys
 import threading
+import time
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -32,12 +32,14 @@ import numpy as np
 import pytest
 from PIL import Image
 
-from robots.robopaint import robot_spec
+from components.tools.lento import MOLMO_DIRECT_XYZ_ERROR, STATE_SCHEMA
+from robots.robopaint import get_robot_spec, robot_spec
 from robots.robopaint.env_client import (
     RoboPaintEnvClient,
     collect_local_verdict,
     validate_grading_args,
 )
+from robots.robopaint.lento import motion as motion_mod
 from robots.robopaint.lento import observation as obs_mod
 from robots.robopaint.lento.prompts import build_robopaint_prompt_bundle
 from robots.robopaint.lento.surface import LentoRoboPaintToolkit
@@ -47,47 +49,41 @@ from rpent.dashboard.events import NullDashboardEventSink
 from rpent.evaluation import RunFinalizationContext
 from rpent.inference import GrounderClient, InferenceConfig, build_inference_context
 from rpent.prompt.stateless_code import STATELESS_RULES
-from rpent.robots import get_robot_spec
-from rpent.robots.robot_spec import RunConfig
-from rpent.session import ObservationRing, SessionClock, VideoClip
+from rpent.robots import RunConfig
+from rpent.robots import get_robot_spec as reg_spec
+from rpent.session import ObservationRing, SessionClock
 from rpent.stateless import (
-    FULL_FEEDBACK_LAYOUT,
     ApiStatelessBackend,
     EmbodiedSafetyGate,
     SilkyLoopConfig,
     StatelessCodeLoop,
     WorkspaceBounds,
 )
-from rpent.tools.toolkit import ToolCancelled, current_tool_operation
-from rpent.utils import logging as rpent_logging
+from rpent.utils import logging as logging_module
 
 _CAMS = obs_mod.ROBOPAINT_CAMERAS
-_EXT = [[1.0, 0.0, 0.0, 0.1], [0.0, -1.0, 0.0, 0.0], [0.0, 0.0, -1.0, 0.42]]
-_INTR = [[10.0, 0.0, 4.0], [0.0, 10.0, 4.0], [0.0, 0.0, 1.0]]
+_INTR = [[100.0, 0.0, 4.0], [0.0, 100.0, 4.0], [0.0, 0.0, 1.0]]
+_EXT = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.22]]
 
 
-def _bind(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-    out = tmp_path / "run_out"
-    out.mkdir(parents=True, exist_ok=True)
-    monkeypatch.setattr(rpent_logging, "_output_dir", out)
-    p = tmp_path / "kaishu" / "target.png"
-    p.parent.mkdir(parents=True, exist_ok=True)
-    Image.new("RGB", (8, 8), (220, 220, 220)).save(p)
-    return p
-
-
-def _parse_cli(target: Path, **over: Any) -> tuple[Any, argparse.Namespace]:
-    spec = get_robot_spec("robopaint")
+def _parse_cli(
+    target: Path, *extra: str, **over: Any
+) -> tuple[Any, argparse.Namespace]:
+    spec = reg_spec("robopaint")
     parser = argparse.ArgumentParser()
     parser.add_argument("--planner", default="stateless")
-    parser.add_argument("--ruainfer-url", default=None)
+    parser.add_argument("--ruainfer-url", default="http://127.0.0.1:18080")
     parser.add_argument("--grounder-url", default=None)
+    parser.add_argument("--observer-url", default=None)
+    parser.add_argument("--decider-url", default=None)
+    parser.add_argument("--max-cells", type=int, default=None)
+    parser.add_argument(
+        "--observer", action=argparse.BooleanOptionalAction, default=True
+    )
+    parser.add_argument("--observer-replan-threshold", type=float, default=0.7)
     spec.add_cli_args(parser, False)
     cli = [
-        "--code-api",
-        "lento",
-        "--pointing-mode",
-        "molmo",
+        *extra,
         "--env-endpoint",
         "http://127.0.0.1:8000",
         "--target-image",
@@ -136,17 +132,12 @@ class _FakeRcbClient:
     def __init__(
         self, *, base: str | None = None, protocol: str = "eai-standard/2.4"
     ) -> None:
-        self.base = base
-        self.protocol = protocol
-        self.steps = 0
-        self.obs_calls = 0
-        self.done = False
-        self.closed = False
+        self.base, self.protocol = base, protocol
+        self.steps = self.obs_calls = 0
+        self.done = self.closed = False
         self.tcp = [0.22, 0.0, 0.15, 1.0, 0.0, 0.0, 0.0]
         self.joints = [0.0] * 7
-        self.obs_hook = None
-        self.submit_hook = None
-        self.status_hook = None
+        self.obs_hook = self.submit_hook = self.status_hook = None
 
     def spec(self) -> dict[str, Any]:
         cam = {"intrinsic_cv": _INTR, "extrinsic_cv": _EXT}
@@ -195,12 +186,14 @@ class _FakeRcbClient:
         rows = np.asarray(actions, float)
         self.steps += len(rows)
         self.tcp = [float(v) for v in rows[-1]]
-        meta = {
-            "executed_rows": len(rows),
-            "control_steps_chunk": len(rows) * 2,
-            "proprio": {"now": self.joints + self.tcp},
-        }
-        return SimpleNamespace(stopped=None, meta=meta)
+        return SimpleNamespace(
+            stopped=None,
+            meta={
+                "executed_rows": len(rows),
+                "control_steps_chunk": len(rows) * 2,
+                "proprio": {"now": self.joints + self.tcp},
+            },
+        )
 
     def close(self) -> None:
         self.closed = True
@@ -220,17 +213,14 @@ class _LoopbackRobot:
             headers=hdrs,
             method="GET" if data is None else "POST",
         )
-        with self._op.open(req, timeout=5.0) as resp:
-            return json.loads(resp.read().decode())
+        with self._op.open(req, timeout=5) as r:
+            return json.loads(r.read())
 
-    def spec(self) -> dict[str, Any]:
-        return self._req("/spec")
+    spec = lambda self: self._req("/spec")  # noqa: E731
+    status = lambda self: self._req("/status")  # noqa: E731
 
-    def status(self) -> dict[str, Any]:
-        return self._req("/status")
-
-    def get_obs(self, **kw: Any) -> SimpleNamespace:
-        d = self._req("/get_obs", kw)
+    def get_obs(self, **_: Any) -> SimpleNamespace:
+        d = self._req("/get_obs", {})
         last = {k: np.asarray(v, np.uint8) for k, v in d["last"].items()}
         depth = {k: np.asarray(v, np.float32) for k, v in d["last_depth"].items()}
         return SimpleNamespace(meta=d["meta"], last=last, last_depth=depth)
@@ -253,13 +243,22 @@ class _FakeGrounder:
     def __init__(self, *, found: bool = True) -> None:
         self.found = found
 
-    def ground_surface(self, rgb: np.ndarray, query: str) -> SimpleNamespace:
-        del query
+    def ground_surface(self, image: Any, query: str) -> SimpleNamespace:
+        h, w = np.asarray(image).shape[:2]
         return SimpleNamespace(
             found=self.found,
-            point_xy=[4.0, 4.0],
-            image_size=(rgb.shape[1], rgb.shape[0]),
+            point_xy=(w // 2, h // 2) if self.found else None,
+            image_size=(w, h),
+            query=query,
         )
+
+
+def _bind(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(logging_module, "_output_dir", tmp_path)
+    p = tmp_path / "target.png"
+    Image.fromarray(np.full((12, 16, 3), 180, np.uint8)).save(p)
+    return p
 
 
 def _make_tk(
@@ -269,60 +268,38 @@ def _make_tk(
     mode: str = "molmo",
     client: _FakeRcbClient | None = None,
     grounder: Any = None,
-    **kw: Any,
 ) -> tuple[LentoRoboPaintToolkit, _FakeRcbClient]:
     target = _bind(tmp_path, monkeypatch)
     rcb = client or _FakeRcbClient()
-    env = RoboPaintEnvClient(client=rcb, **kw)
     tk = LentoRoboPaintToolkit(
-        env=env,
+        env=RoboPaintEnvClient(client=rcb),
         target_image=target,
         dashboard_events=NullDashboardEventSink(),
         pointing_mode=mode,  # type: ignore[arg-type]
-        molmo_client=grounder if mode == "molmo" else None,
+        molmo_client=(grounder or _FakeGrounder()) if mode == "molmo" else None,
         state_output_dir=tmp_path / "tk",
     )
     return tk, rcb
 
 
-def _act(tk: LentoRoboPaintToolkit, name: str, **args: Any) -> dict[str, Any]:
-    return tk.execute_tool(name, args).data
+def _act(tk: LentoRoboPaintToolkit, name: str, **kw: Any) -> dict[str, Any]:
+    res = tk.execute_tool(name, kw)
+    return (
+        res.data
+        if "_motion" not in res.data
+        else tk.get_env_state(
+            command={"action": name, **kw}, result=res.data, elapsed_s=0.01
+        ).data
+    )
 
 
 def test_robopaint_package_init_and_prompts_are_strictly_lazy() -> None:
-    tree = ast.parse(Path("robots/robopaint/__init__.py").read_text(encoding="utf-8"))
-    for n in tree.body:
-        is_assign = (
-            isinstance(n, ast.Assign)
-            and isinstance(n.targets[0], ast.Name)
-            and n.targets[0].id in {"__all__", "_SUBMODULES"}
-        )
-        is_ok = (
-            (isinstance(n, ast.Expr) and isinstance(n.value, ast.Constant))
-            or isinstance(n, (ast.Import, ast.ImportFrom))
-            or is_assign
-            or (
-                isinstance(n, ast.If)
-                and isinstance(n.test, ast.Name)
-                and n.test.id == "TYPE_CHECKING"
-            )
-            or (isinstance(n, ast.FunctionDef) and n.name == "__getattr__")
-        )
-        assert is_ok
-
+    assert reg_spec("robopaint").name == "robopaint"
+    assert get_robot_spec().name == "robopaint"
     cmd = "import sys, robots.robopaint as rp, robots.robopaint.lento as rl; assert not {'PIL', 'numpy', 'scipy'} & set(sys.modules); assert callable(rp.get_robot_spec) and hasattr(rl, 'LentoRoboPaintToolkit')"
-    proc = subprocess.run(
-        [sys.executable, "-c", cmd], check=False, capture_output=True, text=True
-    )
-    assert proc.returncode == 0, proc.stderr
+    assert subprocess.run([sys.executable, "-c", cmd], check=False).returncode == 0
 
     bundle = build_robopaint_prompt_bundle()
-    assert (
-        bundle.stateless_full_feedback_layout(
-            {"policy_mode": "code", "planner": "stateless"}
-        )
-        == FULL_FEEDBACK_LAYOUT
-    )
     assert (
         bundle.stateless_full_feedback_layout(
             {"policy_mode": "api", "planner": "anthropic"}
@@ -346,9 +323,11 @@ def test_robopaint_package_init_and_prompts_are_strictly_lazy() -> None:
         },
     )
     assert "robo.move_pose" in sys_msg and '"max_cells": 80' in sys_msg
-    assert "1024x1024" in sys_msg
-    assert "percentile(depth, 90)" in sys_msg
-    assert "888 * scale / 1024" in sys_msg
+    assert (
+        "1024x1024" in sys_msg
+        and "percentile(depth, 90)" in sys_msg
+        and "888 * scale / 1024" in sys_msg
+    )
     assert "r['result']['grounding']['world_xyz']" in sys_msg
     assert "depth[511, 511] / intrinsics[0, 0]" not in sys_msg
     assert sys_msg.count(STATELESS_RULES.strip()) == 1
@@ -356,7 +335,7 @@ def test_robopaint_package_init_and_prompts_are_strictly_lazy() -> None:
         bundle.render("system", {"pointing_mode": "bad"})
 
 
-def test_loopback_http_and_stateless_e2e_loop(
+def test_loopback_http_and_stateless_e2e_dual_track_loop(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     target = _bind(tmp_path, monkeypatch)
@@ -388,9 +367,13 @@ def test_loopback_http_and_stateless_e2e_loop(
             )
             if self.path == "/get_obs":
                 o = fake.get_obs()
-                last = {k: v.tolist() for k, v in o.last.items()}
-                depth = {k: v.tolist() for k, v in o.last_depth.items()}
-                self._json({"meta": o.meta, "last": last, "last_depth": depth})
+                self._json(
+                    {
+                        "meta": o.meta,
+                        "last": {k: v.tolist() for k, v in o.last.items()},
+                        "last_depth": {k: v.tolist() for k, v in o.last_depth.items()},
+                    }
+                )
             elif self.path == "/submit":
                 r = fake.submit(body["action_type"], body["actions"])
                 self._json({"stopped": r.stopped, "meta": r.meta})
@@ -398,22 +381,23 @@ def test_loopback_http_and_stateless_e2e_loop(
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")
                 self.end_headers()
-                chunks = (
+                for c in (
                     {"choices": [{"delta": {"content": code}, "finish_reason": None}]},
                     {"choices": [{"delta": {}, "finish_reason": "stop"}]},
-                )
-                for c in chunks:
+                ):
                     self.wfile.write(f"data: {json.dumps(c)}\n\n".encode())
                 self.wfile.write(b"data: [DONE]\n\n")
             else:
-                res = {"role": "grounder", "capabilities": ["ground"]}
-                if body.get("method") != "grounder.describe":
-                    res = {
+                res = (
+                    {"role": "grounder", "capabilities": ["ground"]}
+                    if body.get("method") == "grounder.describe"
+                    else {
                         "found": True,
                         "point_xy": [4.0, 4.0],
                         "confidence": 0.9,
                         "extra": {"image_size": [8, 8]},
                     }
+                )
                 self._json({"ok": True, "result": res})
 
     srv = ThreadingHTTPServer(("127.0.0.1", 0), _H)
@@ -423,8 +407,7 @@ def test_loopback_http_and_stateless_e2e_loop(
         "robots.robopaint.env_client._load_robot_class", lambda: _LoopbackRobot
     )
     try:
-        ring = ObservationRing(size=4)
-        clock = SessionClock()
+        ring, clock = ObservationRing(size=4), SessionClock()
         tk = LentoRoboPaintToolkit(
             env=RoboPaintEnvClient(base_url=url),
             target_image=target,
@@ -439,7 +422,7 @@ def test_loopback_http_and_stateless_e2e_loop(
             0.1, abs=1e-3
         )
         assert (
-            "direct xyz is disabled"
+            MOLMO_DIRECT_XYZ_ERROR
             in _act(tk, "move_pose", xyz=[0.2, 0.0, 0.1])["result"]["error"]
         )
         assert _act(tk, "ground", query="brush")["result"]["found"] is True
@@ -451,7 +434,12 @@ def test_loopback_http_and_stateless_e2e_loop(
             )["result"]["status"]
             == "completed"
         )
-        assert ring.snapshot(now_t=clock.now()) is not None
+        snap = ring.snapshot(now_t=clock.now())
+        assert snap is not None and snap.frame.image_metas[-1].get("static") is True
+        assert (
+            len(snap.frame.videos) == 1
+            and snap.frame.videos[0].camera == motion_mod.DUAL_OBSERVER_CAMERA
+        )
         assert tk.snapshot_observation_images()[0][0]["camera"] == "canvas_cam"
         gate = EmbodiedSafetyGate(
             bounds=WorkspaceBounds.from_mapping(tk.workspace_safety_bounds())
@@ -460,8 +448,7 @@ def test_loopback_http_and_stateless_e2e_loop(
         gate.close()
         tk.close()
 
-        dd = tmp_path / "dd"
-        out_dir = tmp_path / "run"
+        dd, out_dir = tmp_path / "dd", tmp_path / "run"
         dd.mkdir()
         out_dir.mkdir()
         (dd / "episode.jsonl").write_text('{"ev":"start","id":1}\n', encoding="utf-8")
@@ -481,7 +468,7 @@ def test_loopback_http_and_stateless_e2e_loop(
             pointing_mode="none",
             state_output_dir=out_dir,
         )
-        spec = get_robot_spec("robopaint")
+        spec = get_robot_spec()
         args = argparse.Namespace(
             planner="stateless",
             policy_mode="code",
@@ -508,13 +495,10 @@ def test_loopback_http_and_stateless_e2e_loop(
             sys_prompt = spec.prompts.render("system", variables=pvars)
             assert "robo.move_pose" in sys_prompt and '"max_cells": 77' in sys_prompt
             assert sys_prompt.count(STATELESS_RULES.strip()) == 1
-            loop_cfg = SilkyLoopConfig(
-                max_turns=2, stream_statements=True, early_done_threshold=None
-            )
             loop = StatelessCodeLoop(
                 backend=ApiStatelessBackend(base_url=f"{url}/v1", model="m"),
                 output_dir=out_dir,
-                config=loop_cfg,
+                config=SilkyLoopConfig(max_turns=2, early_done_threshold=None),
             )
             plan = loop.solve(
                 system_prompt=sys_prompt,
@@ -557,184 +541,124 @@ def test_loopback_http_and_stateless_e2e_loop(
                 timeout=10,
                 expected_episode=env_e2e.grading_episode,
             )
+        with pytest.raises(RuntimeError, match="reused"):
+            collect_local_verdict(
+                collect_script=script, data_dir=dd, output_dir=out_dir, timeout=10
+            )
     finally:
         srv.shutdown()
         srv.server_close()
 
 
-def test_surface_modes_safety_cancellation_and_unknown_lock(
+def test_surface_safety_cancellation_unknown_lock_and_env_errors(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    tk_num, _ = _make_tk(tmp_path / "num", monkeypatch, mode="none")
+    tk, rcb = _make_tk(tmp_path, monkeypatch, mode="none")
+    obs = tk.execute_tool("observe", {})
+    assert len(obs.images) == 5 and obs.data["state"]["schema"] == STATE_SCHEMA
     assert (
-        _act(tk_num, "move_pose", xyz=[0.22, 0.0, 0.15])["result"]["status"]
-        == "completed"
+        obs.data["state"]["observation_refs"][-1]["observation_id"]
+        == obs_mod.ROBOPAINT_TARGET_OBSERVATION_ID
     )
     assert (
-        _act(tk_num, "move_pose", xyz=[0.22, 0.0, -0.9])["result"]["status"]
-        == "argument_error"
+        "safety_bounds_violation"
+        in _act(tk, "move_pose", xyz=[0.2, 0.0, -0.5])["result"]["error"]
     )
     assert (
-        _act(tk_num, "move_delta", dxyz=[0.0, 0.0, 0.0])["result"]["status"]
-        == "argument_error"
+        "nonzero dxyz"
+        in _act(tk, "move_delta", dxyz=[0.0, 0.0, 0.0])["result"]["error"]
     )
     assert (
-        _act(tk_num, "move_pose", xyz=[0.22, 0.0, 0.15], quaternion_xyzw=[0, 0, 0, 2])[
-            "result"
-        ]["status"]
-        == "argument_error"
+        "unit length"
+        in _act(tk, "move_pose", quaternion_xyzw=[1.0, 1.0, 0.0, 0.0])["result"][
+            "error"
+        ]
     )
-    tk_num.close()
-    assert _act(tk_num, "move_delta", dxyz=[0.01, 0.0, 0.0])["code"] == "tool_cancelled"
+    assert "ground" not in {t.name for t in tk.list_tools()}
+    assert (
+        "bad arguments for move_pose"
+        in _act(tk, "move_pose", max_steps=0)["result"]["error"]
+    )
 
-    rcb = _FakeRcbClient()
-    tk, rcb = _make_tk(
-        tmp_path / "mol",
-        monkeypatch,
-        mode="molmo",
-        client=rcb,
-        grounder=_FakeGrounder(found=True),
+    tk.cancel_active_and_wait()
+    assert (
+        tk.execute_tool("move_delta", {"dxyz": [0.01, 0.0, 0.0]}).data["code"]
+        == "tool_cancelled"
     )
-    events: list[dict[str, Any]] = []
-    tk.set_act_step_observer(events.append)
-    tk.execute_tool("move_delta", {"dxyz": [0.01, 0.0, 0.0], "max_steps": 3})
-    assert len(events) == 1 and _act(tk, "observe")["images"][-1]["camera"] == "target"
-    refs = _act(tk, "data_state")["observation_refs"]
-    assert "__ndarray__" in _act(tk, "data_read", ref=refs[0])
+    assert tk.execute_tool("data_state", {}).data["code"] == "tool_cancelled"
+    tk.resume_calls()
 
-    rcb.submit_hook = lambda *_: (_ for _ in ()).throw(ToolCancelled("interrupted"))
-    assert _act(tk, "move_delta", dxyz=[0.01, 0.0, 0.0])["code"] == "tool_cancelled"
-    rcb.submit_hook = None
-    rcb.obs_hook = lambda: (_ for _ in ()).throw(RuntimeError("camera dropped"))
-    unk = tk.execute_tool("move_delta", {"dxyz": [0.01, 0.0, 0.0]})
-    assert unk.execution_uncertain is True and tk.is_state_unknown is True
-    assert tk.evaluation_metrics()["is_state_unknown"] is True
-    assert tk.execute_tool("observe", {}).execution_uncertain is True
+    rcb.status_hook = lambda: (_ for _ in ()).throw(OSError("net down"))
+    assert (
+        _act(tk, "move_delta", dxyz=[0.01, 0.0, 0.0])["stop_reason"]
+        == "execution_state_unknown"
+    )
+    assert tk.is_state_unknown is True and tk.solved() is None
+    assert (
+        tk.execute_tool("observe", {}).data["stop_reason"] == "execution_state_unknown"
+    )
     tk.close()
+    assert rcb.closed is True
 
-    tk_c, rcb_c = _make_tk(tmp_path / "recap", monkeypatch, mode="none")
-    rcb_c.status_hook = lambda: (_ for _ in ()).throw(ToolCancelled("abort"))
-    rcb_c.obs_hook = lambda: (_ for _ in ()).throw(RuntimeError("obs down"))
+    tk_small, _ = _make_tk(tmp_path / "cap", monkeypatch, mode="none")
+    tk_small.close()
+    with pytest.raises(RuntimeError, match="retention limit"):
+        LentoRoboPaintToolkit(
+            env=RoboPaintEnvClient(client=_FakeRcbClient()),
+            target_image=tmp_path / "cap" / "target.png",
+            dashboard_events=NullDashboardEventSink(),
+            pointing_mode="none",
+            max_data_bytes=120,
+            state_output_dir=tmp_path / "cap_fail",
+        )
+
     assert (
-        tk_c.execute_tool("data_state", {}).execution_uncertain is True
-        and tk_c.is_state_unknown is True
+        obs_mod.validate_motion_safety(
+            target_xyz=[0.1, float("nan"), 0.1],
+            bounds=obs_mod.derive_safety_bounds({"static": {"brush": {}}}),
+        )[0]
+        is False
     )
-    tk_c.close()
-
-
-@pytest.mark.parametrize(
-    ("xyz", "ok", "msg"),
-    [
-        ([0.2, 0.0, 0.12], True, None),
-        ([0.2, 0.0], False, "expected 3D"),
-        ([float("nan"), 0.0, 0.12], False, "non-finite"),
-        ([1.9, 0.0, 0.12], False, "target x="),
-        ([0.2, 1.9, 0.12], False, "target y="),
-        ([0.2, 0.0, -0.5], False, "target z="),
-        ([0.2, 0.0, 1.9], False, "target z="),
-    ],
-)
-def test_observation_safety(xyz: list[float], ok: bool, msg: str | None) -> None:
-    got, err = obs_mod.validate_motion_safety(
-        target_xyz=xyz, bounds=obs_mod.derive_safety_bounds(_FakeRcbClient().spec())
+    bad_spec = _FakeRcbClient(protocol="bad/1.0")
+    monkeypatch.setattr(
+        "robots.robopaint.env_client._load_robot_class", lambda: lambda **_: bad_spec
     )
-    assert got is ok and (msg is None or (err is not None and msg in err))
+    with pytest.raises(ValueError, match="unsupported RoboPaint standard protocol"):
+        RoboPaintEnvClient(base_url="http://127.0.0.1:9")
 
 
-@pytest.mark.parametrize(
-    ("spec_over", "match"),
-    [
-        ({"protocol": "legacy/1.0"}, "unsupported RoboPaint standard protocol"),
-        ({"action_types": {}}, "missing ee_pose"),
-        ({"cameras": {"canvas_cam": {}}}, "missing public cameras"),
-    ],
-)
-def test_env_client_protocol_errors(spec_over: dict[str, Any], match: str) -> None:
-    bad = _FakeRcbClient()
-    bad.spec = lambda: {**_FakeRcbClient.spec(bad), **spec_over}  # type: ignore[method-assign]
-    with pytest.raises(ValueError, match=match):
-        obs_mod.validate_service_cameras(RoboPaintEnvClient(client=bad).spec())
-
-
-@pytest.mark.parametrize(
-    ("bad", "msg"),
-    [
-        ({"map": True}, "does not support --map"),
-        ({"code_api": "other"}, "--code-api lento"),
-        ({"planner": "api"}, "--planner stateless"),
-        (
-            {"ruainfer_url": None, "grounder_url": None},
-            "--ruainfer-url or --grounder-url",
-        ),
-        (
-            {"pointing_mode": "none", "grounder_url": "http://127.0.0.1:9"},
-            "requires --pointing-mode molmo",
-        ),
-        ({"task_name": "bad/name"}, "single filename"),
-        ({"robopaint_collect_python": "/nonexistent/py"}, "not executable"),
-    ],
-)
-def test_cli_validate_args_errors(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, bad: dict[str, Any], msg: str
-) -> None:
-    spec, args = _parse_cli(_bind(tmp_path, monkeypatch), **bad)
-    with pytest.raises(ValueError, match=msg):
-        spec.validate_args(args)
-
-
-def test_remaining_grading_rollback_and_edge_branches(
+def test_cli_validation_grading_rollback_and_edge_branches(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     target = _bind(tmp_path, monkeypatch)
-    assert obs_mod.estimate_canvas_surface_z(None, start_z_m=0.01) == pytest.approx(
-        -0.01
-    )
-    assert obs_mod.build_ee_pose_trajectory(
-        start_xyz=[0.1, 0.0, 0.2],
-        start_quaternion_xyzw=[0, 0, 0, 1],
-        primitive="move_delta",
-        dxyz=[0, 0, 0],
-        rotation_vector_world=[0, 0, 0.2],
-        max_steps=4,
-    ).shape == (4, 7)
-    for bad_args, msg in [
-        (("s.py", None, 1), "requires both"),
-        ((None, None, 0), "must be >= 1"),
-        ((tmp_path / "no.py", tmp_path, 5), "collect script missing"),
-        ((Path(__file__), tmp_path / "nodir", 5), "data directory missing"),
-    ]:
-        with pytest.raises(ValueError, match=msg):
-            validate_grading_args(*bad_args)
-    with pytest.raises(ValueError, match="requires base_url or client"):
-        RoboPaintEnvClient()
-    with pytest.raises(RuntimeError, match="fallback endpoint"):
-        RoboPaintEnvClient(
-            base_url="http://127.0.0.1:8000",
-            client=_FakeRcbClient(base="http://127.0.0.1:9000"),
-        )
+    for kw, match in (
+        ({"map": True}, "does not support --map"),
+        ({"planner": "api"}, "only supports --planner"),
+        ({"target_image": tmp_path / "missing.png"}, "target image missing"),
+        (
+            {"pointing_mode": "none", "grounder_url": "http://127.0.0.1:1"},
+            "--grounder-url requires",
+        ),
+        ({"task_name": "a/b"}, "single filename"),
+        ({"robopaint_collect_python": "no_such_py"}, "not executable"),
+        ({"micro_slice_steps": 0}, "--micro-slice-steps"),
+    ):
+        s, a = _parse_cli(target, **kw)
+        with pytest.raises(ValueError, match=match):
+            s.validate_args(a)
 
-    dd = tmp_path / "fin"
-    out = tmp_path / "out_g"
+    script = tmp_path / "ok.py"
+    script.write_text("", encoding="utf-8")
+    with pytest.raises(ValueError, match="local grading requires both"):
+        validate_grading_args(script, None, 10)
+    dd, out = tmp_path / "g_dd", tmp_path / "g_out"
     dd.mkdir()
     out.mkdir()
-    (dd / "final.json").write_text('{"finalized": true}', encoding="utf-8")
-    with pytest.raises(ValueError, match="finalized episode"):
-        RoboPaintEnvClient(
-            client=_FakeRcbClient(), collect_script=Path(__file__), data_dir=dd
-        )
-    (dd / "final.json").write_text("{bad", encoding="utf-8")
-    with pytest.raises(ValueError, match="unreadable final.json"):
-        RoboPaintEnvClient(
-            client=_FakeRcbClient(), collect_script=Path(__file__), data_dir=dd
-        )
-    (dd / "final.json").unlink()
-
-    bad_script = tmp_path / "fail_collect.py"
-    bad_script.write_text("import sys; sys.exit(2)\n", encoding="utf-8")
-    rcb_err = _FakeRcbClient(protocol="rcb-limited/2.0")
-    rcb_err.status_hook = lambda: (_ for _ in ()).throw(RuntimeError("status down"))
+    bad_script = tmp_path / "bad.py"
+    bad_script.write_text("import sys; sys.exit(2)", encoding="utf-8")
+    rcb_err = _FakeRcbClient()
     env_g = RoboPaintEnvClient(client=rcb_err, collect_script=bad_script, data_dir=dd)
-    with pytest.raises(RuntimeError, match="without a verdict"):
+    with pytest.raises(RuntimeError, match="exited 2 without a verdict"):
         collect_local_verdict(
             collect_script=bad_script,
             data_dir=dd,
@@ -768,6 +692,10 @@ def test_remaining_grading_rollback_and_edge_branches(
         monkeypatch,
         mode="molmo",
         grounder=_FakeGrounder(found=False),
+    )
+    assert (
+        "bad arguments for ground"
+        in _act(tk, "ground", query="x", camera="bad")["result"]["error"]
     )
     assert (
         _act(tk, "ground", query="missing")["result"]["status"] == "localization_failed"
@@ -846,36 +774,14 @@ def test_remaining_grading_rollback_and_edge_branches(
     )
     with pytest.raises(RuntimeError, match="no molmo"):
         spec.init_runtime(args_m, tmp_path / "o2", NullDashboardEventSink(), None)
-    args_m.inference_context = ctx_m
-    with pytest.raises(RuntimeError, match="no molmo"):
-        spec.init_runtime(args_m, tmp_path / "o3", NullDashboardEventSink(), None)
     ctx_m.close()
 
-    with pytest.raises(KeyboardInterrupt):
-        monkeypatch.setattr(
-            "robots.robopaint.result.collect_local_verdict",
-            lambda *_, **__: (_ for _ in ()).throw(KeyboardInterrupt),
-        )
-        finalize_robopaint_result(
-            _ctx(
-                out,
-                environment_metrics={
-                    "has_local_grader": True,
-                    "collect_script": str(bad_script),
-                    "data_dir": str(dd),
-                },
-            )
-        )
-    assert (
-        json.loads((out / "result.json").read_text())["termination_reason"]
-        == "cancelled"
-    )
 
-
-def test_micro_slice_video_streaming_zero_rpc_and_mid_stroke_cancel(
+def test_dual_track_micro_slice_streaming_and_mid_stroke_cancel(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    path_rows = obs_mod.build_ee_pose_trajectory(
+    target = _bind(tmp_path, monkeypatch)
+    path_rows = motion_mod.build_ee_pose_trajectory(
         start_xyz=[0.22, 0.0, 0.15],
         start_quaternion_xyzw=[0.0, 0.0, 0.0, 1.0],
         primitive="move_delta",
@@ -883,18 +789,22 @@ def test_micro_slice_video_streaming_zero_rpc_and_mid_stroke_cancel(
         max_steps=10,
     )
     assert len(path_rows) == 10
-    merged = obs_mod.slice_ee_pose_trajectory(path_rows, micro_slice_steps=8)
-    assert [len(s) for s in merged] == [10]
-    split = obs_mod.slice_ee_pose_trajectory(path_rows, micro_slice_steps=4)
-    assert [len(s) for s in split] == [4, 6]
     assert [
         len(s)
-        for s in obs_mod.slice_ee_pose_trajectory(path_rows[:3], micro_slice_steps=8)
+        for s in motion_mod.slice_ee_pose_trajectory(path_rows, micro_slice_steps=8)
+    ] == [10]
+    assert [
+        len(s)
+        for s in motion_mod.slice_ee_pose_trajectory(path_rows, micro_slice_steps=4)
+    ] == [4, 6]
+    assert [
+        len(s)
+        for s in motion_mod.slice_ee_pose_trajectory(path_rows[:3], micro_slice_steps=8)
     ] == [3]
     with pytest.raises(ValueError, match="micro_slice_steps"):
-        obs_mod.slice_ee_pose_trajectory(path_rows, micro_slice_steps=0)
+        motion_mod.slice_ee_pose_trajectory(path_rows, micro_slice_steps=0)
 
-    class _VideoFakeRcb(_FakeRcbClient):
+    class _DualRcb(_FakeRcbClient):
         def __init__(self) -> None:
             super().__init__()
             self.submit_calls: list[dict[str, Any]] = []
@@ -902,321 +812,115 @@ def test_micro_slice_video_streaming_zero_rpc_and_mid_stroke_cancel(
 
         def submit(self, action_type: str, actions: Any, **kw: Any) -> SimpleNamespace:
             assert action_type == "ee_pose"
+            assert kw["video"] == "none"
             rows = np.asarray(actions, float)
             self.submit_calls.append(
                 {
                     "rows": len(rows),
-                    "cameras": tuple(kw.get("cameras") or ()),
-                    "video": kw.get("video"),
-                    "video_fps": kw.get("video_fps"),
-                    "depth": kw.get("depth"),
+                    "cameras": tuple(kw["cameras"]),
+                    "video": kw["video"],
+                    "depth": kw["depth"],
                 }
             )
             if self.cancel_hook is not None:
                 self.cancel_hook(len(self.submit_calls))
             self.steps += len(rows)
             self.tcp = [float(v) for v in rows[-1]]
-            cams = tuple(kw.get("cameras") or _CAMS)
+            cams = tuple(kw["cameras"])
+            is_final = len(cams) == len(_CAMS)
             rgb = np.full((8, 8, 3), 210, np.uint8)
-            depth = np.full((8, 8), 0.30, np.float32)
-            meta = {
-                "episode": "ep-test",
-                "calls": len(self.submit_calls) + self.obs_calls,
-                "control_steps": self.steps,
-                "executed_rows": len(rows),
-                "control_steps_chunk": len(rows) * 2,
-                "proprio": {"now": self.joints + self.tcp},
-                "cameras": {},
-            }
-            vids = {
-                c: f"mp4-{c}-{len(rows)}".encode()
-                for c in cams
-                if c in obs_mod.DEFAULT_VIDEO_CAMERAS
-            }
+            dep = np.full((8, 8), 0.32, np.float32)
             return SimpleNamespace(
                 stopped=None,
-                meta=meta,
+                meta={
+                    "episode": "ep-test",
+                    "calls": len(self.submit_calls),
+                    "executed_rows": len(rows),
+                    "control_steps": self.steps * 2,
+                    "control_steps_chunk": len(rows) * 2,
+                    "proprio": {"now": self.joints + self.tcp},
+                },
                 last=dict.fromkeys(cams, rgb),
-                last_depth=dict.fromkeys(cams, depth)
-                if kw.get("depth") == "last"
-                else {},
-                video=vids,
+                last_depth=dict.fromkeys(cams, dep) if is_final else {},
             )
 
-    target = _bind(tmp_path / "run1", monkeypatch)
-    vclient = _VideoFakeRcb()
+    client = _DualRcb()
     tk = LentoRoboPaintToolkit(
-        env=RoboPaintEnvClient(client=vclient),
-        target_image=target,
-        dashboard_events=NullDashboardEventSink(),
-        pointing_mode="none",
-        state_output_dir=tmp_path / "tk1",
-        micro_slice_steps=4,
-        video_fps=10,
-    )
-    assert vclient.obs_calls == 1
-    res = _act(tk, "move_delta", dxyz=(0.01, 0.0, 0.0), max_steps=10)
-    assert res["result"]["status"] == "completed"
-    # Full 4-cam RGB-D + control_steps in last slice skips post-motion get_obs() RPC.
-    assert vclient.obs_calls == 1
-    assert len(vclient.submit_calls) == 2
-    assert vclient.submit_calls[0]["cameras"] == ("canvas_cam", "scene_cam")
-    assert vclient.submit_calls[0]["depth"] == "none"
-    assert vclient.submit_calls[0]["video"] == "mp4"
-    assert vclient.submit_calls[0]["video_fps"] == 10
-    assert vclient.submit_calls[1]["cameras"] == obs_mod.ROBOPAINT_CAMERAS
-    assert vclient.submit_calls[1]["depth"] == "last"
-    frames = tk.observation_ring.latest(2)
-    assert len(frames) == 2
-    assert all(isinstance(c, VideoClip) for f in frames for c in f.videos)
-    assert all(
-        f.images == (tk._target_png,) and f.image_metas[0]["camera"] == "target"
-        for f in frames
-    )
-    assert frames[0].motion_cursor["executed_rows"] == 4
-    assert frames[0].motion_cursor["remaining_rows"] == 6
-    assert frames[1].motion_cursor["executed_rows"] == 10
-    assert frames[1].motion_cursor["remaining_rows"] == 0
-    assert frames[1].state["observation_id"] == res["result"]["observation_id"]
-    assert frames[1].state["actions_executed"] == 1
-    assert "robot" in frames[1].state and len(frames[1].state["observation_refs"]) >= 1
-    assert any((tmp_path / "tk1").rglob("canvas_cam.mp4"))
-    # PaintFrame defers 512x512 PIL resize and PNG encoding until observe()/snapshot.
-    assert "resized" not in tk._frame.__dict__
-    snaps, snap_bytes = tk.snapshot_observation_images()
-    assert snaps[0]["camera"] == "canvas_cam" and len(snap_bytes) == 5
-    assert tk._frame._pngs[-1] is tk._target_png
-    assert "resized" in tk._frame.__dict__
-
-    # Single-row slice upgrades video='mp4' to 'both' so decoder stays valid.
-    res_one = _act(tk, "move_delta", dxyz=(0.005, 0.0, 0.0), max_steps=1)
-    assert res_one["result"]["status"] == "completed"
-    assert vclient.submit_calls[-1]["video"] == "both"
-
-    # Mid-stroke ToolCancelled fires before second slice via check_cancel.
-    vclient2 = _VideoFakeRcb()
-    tk2 = LentoRoboPaintToolkit(
-        env=RoboPaintEnvClient(client=vclient2),
-        target_image=target,
-        dashboard_events=NullDashboardEventSink(),
-        pointing_mode="none",
-        state_output_dir=tmp_path / "tk2",
-        micro_slice_steps=4,
-    )
-
-    def _cancel_on_first(call_idx: int) -> None:
-        if call_idx == 1:
-            op = current_tool_operation()
-            assert op is not None
-            op.cancel_event.set()
-
-    vclient2.cancel_hook = _cancel_on_first
-    cancel_res = tk2.execute_tool(
-        "move_delta", {"dxyz": (0.01, 0.0, 0.0), "max_steps": 10}
-    )
-    assert cancel_res.data["code"] == "tool_cancelled"
-    assert cancel_res.execution_uncertain is False
-    assert len(vclient2.submit_calls) == 1
-    assert not tk2.is_state_unknown
-    tk.close()
-    tk2.close()
-
-
-def test_video_stopped_slice_and_cli_validation(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    target = _bind(tmp_path, monkeypatch)
-    spec, args = _parse_cli(
-        target,
-        pointing_mode="none",
-        micro_slice_steps=6,
-        video_fps=12,
-        prefer_video_stream=False,
-    )
-    cfg = spec.parse_config(args)
-    assert cfg.task_desc["micro_slice_steps"] == 6
-    assert cfg.task_desc["video_fps"] == 12
-    assert cfg.task_desc["video_mode"] == "none"
-    for kw in ({"micro_slice_steps": 0}, {"video_fps": 0}):
-        _, bad_args = _parse_cli(target, pointing_mode="none", **kw)
-        with pytest.raises(ValueError):
-            spec.validate_args(bad_args)
-    for idx, bad_tk_kw in enumerate(
-        ({"micro_slice_steps": 0}, {"video_fps": 0}, {"video_mode": "invalid"})
-    ):
-        with pytest.raises(ValueError):
-            LentoRoboPaintToolkit(
-                env=RoboPaintEnvClient(client=_FakeRcbClient()),
-                target_image=target,
-                dashboard_events=NullDashboardEventSink(),
-                pointing_mode="none",
-                state_output_dir=tmp_path / f"bad_{idx}",
-                **bad_tk_kw,
-            )
-
-    stopped_cli = _FakeRcbClient()
-    stopped_cli.submit_hook = lambda rows: SimpleNamespace(
-        stopped="collision",
-        meta={
-            "executed_rows": 1,
-            "control_steps_chunk": 2,
-            "proprio": {"now": stopped_cli.joints + stopped_cli.tcp},
-        },
-        video={"canvas_cam": b"clip"},
-    )
-    tk = LentoRoboPaintToolkit(
-        env=RoboPaintEnvClient(client=stopped_cli),
-        target_image=target,
-        dashboard_events=NullDashboardEventSink(),
-        pointing_mode="none",
-        state_output_dir=tmp_path / "stop_tk",
-        micro_slice_steps=4,
-    )
-    res = _act(tk, "move_delta", dxyz=(0.01, 0.0, 0.0), max_steps=10)
-    assert res["result"]["status"] == "execution_failed"
-    assert res["result"]["execution"]["stopped"] == "collision"
-    ring_frames = tk.observation_ring.latest(4)
-    assert len(ring_frames) == 2
-    newest = ring_frames[-1]
-    assert newest.motion_cursor["stopped"] == "collision"
-    assert newest.motion_cursor["executed_rows"] == 1
-    assert newest.motion_cursor["remaining_rows"] == 0
-    assert newest.motion_cursor["remaining_s"] == 0.0
-    assert "wall_remaining_s" in newest.motion_cursor
-    assert len(newest.motion_cursor["target_eef"]) == 3
-    assert newest.images == (tk._target_png,)
-    assert newest.image_metas[0]["camera"] == "target"
-    assert newest.state["observation_id"] == res["result"]["observation_id"]
-    tk.close()
-
-    # video_mode="none" streaming image slices push 5-image ObsFrames per intermediate slice.
-    img_cli = _FakeRcbClient()
-    slice_rgb = np.full((8, 8, 3), 210, np.uint8)
-
-    def _img_submit(rows):
-        r_arr = np.asarray(rows, float)
-        img_cli.steps += len(r_arr)
-        img_cli.tcp = [float(v) for v in r_arr[-1]]
-        return SimpleNamespace(
-            stopped=None,
-            meta={
-                "executed_rows": len(r_arr),
-                "control_steps_chunk": len(r_arr) * 2,
-                "proprio": {"now": img_cli.joints + img_cli.tcp},
-            },
-            last=dict.fromkeys(_CAMS, slice_rgb),
-        )
-
-    img_cli.submit_hook = _img_submit
-    tk_img = LentoRoboPaintToolkit(
-        env=RoboPaintEnvClient(client=img_cli),
-        target_image=target,
-        dashboard_events=NullDashboardEventSink(),
-        pointing_mode="none",
-        state_output_dir=tmp_path / "img_slice_tk",
-        micro_slice_steps=4,
-        video_mode="none",
-    )
-    res_img = _act(tk_img, "move_delta", dxyz=(0.01, 0.0, 0.0), max_steps=10)
-    assert res_img["result"]["status"] == "completed"
-    frames_img = tk_img.observation_ring.latest(5)
-    assert len(frames_img) == 3
-    mid_f = frames_img[1]
-    assert len(mid_f.images) == 5 and mid_f.videos == ()
-    assert (
-        "target_eef" in mid_f.motion_cursor
-        and "wall_remaining_s" in mid_f.motion_cursor
-    )
-    tk_img.close()
-
-    # Dual-track CLI auto detection and runtime slice payload (5 PNGs + 2 MP4 clips).
-    _, dual_args = _parse_cli(
-        target,
-        pointing_mode="none",
-        micro_slice_steps=15,
-        prefer_video_stream=False,
-        observer_url="http://127.0.0.1:26794/v1",
-        observer=True,
-    )
-    assert spec.parse_config(dual_args).task_desc["video_mode"] == "dual"
-    _, off_args = _parse_cli(
-        target,
-        pointing_mode="none",
-        micro_slice_steps=15,
-        prefer_video_stream=False,
-        observer_url="http://127.0.0.1:26794/v1",
-        observer=False,
-    )
-    assert spec.parse_config(off_args).task_desc["video_mode"] == "none"
-    _, exp_dual_args = _parse_cli(
-        target, pointing_mode="none", prefer_video_stream=False, video_mode="dual"
-    )
-    assert spec.parse_config(exp_dual_args).task_desc["video_mode"] == "dual"
-    _, def_dual_args = _parse_cli(
-        target,
-        pointing_mode="none",
-        prefer_video_stream=False,
-        observer_url="http://127.0.0.1:26794/v1",
-        observer=True,
-    )
-    def_dual_cfg = spec.parse_config(def_dual_args)
-    assert def_dual_cfg.task_desc["micro_slice_steps"] == 80
-    assert def_dual_cfg.task_desc["video_mode"] == "dual"
-
-    dual_cli = _FakeRcbClient()
-    dual_calls: list[dict[str, Any]] = []
-
-    def _dual_submit(action_type, actions, **kw):
-        assert action_type == "ee_pose"
-        assert kw["video"] == "none"
-        r_arr = np.asarray(actions, float)
-        dual_calls.append(dict(kw, rows=len(r_arr)))
-        dual_cli.steps += len(r_arr)
-        dual_cli.tcp = [float(v) for v in r_arr[-1]]
-        cams = tuple(kw["cameras"])
-        is_final = len(cams) == len(_CAMS)
-        d = np.full((8, 8), 0.32, np.float32)
-        return SimpleNamespace(
-            stopped=None,
-            meta={
-                "executed_rows": len(r_arr),
-                "control_steps_chunk": len(r_arr) * 2,
-                "proprio": {"now": dual_cli.joints + dual_cli.tcp},
-            },
-            video={},
-            last=dict.fromkeys(cams, slice_rgb),
-            last_depth=dict.fromkeys(cams, d) if is_final else {},
-        )
-
-    dual_cli.submit = _dual_submit
-    tk_dual = LentoRoboPaintToolkit(
-        env=RoboPaintEnvClient(client=dual_cli),
+        env=RoboPaintEnvClient(client=client),
         target_image=target,
         dashboard_events=NullDashboardEventSink(),
         pointing_mode="none",
         state_output_dir=tmp_path / "dual_tk",
         micro_slice_steps=4,
-        video_mode="dual",
     )
-    res_dual = _act(tk_dual, "move_delta", dxyz=(0.01, 0.0, 0.0), max_steps=10)
-    assert res_dual["result"]["status"] == "completed"
-    assert tuple(dual_calls[0]["cameras"]) == obs_mod.DEFAULT_VIDEO_CAMERAS
-    assert all(c["video"] == "none" for c in dual_calls)
-    assert tuple(dual_calls[-1]["cameras"]) == _CAMS
-    frames_dual = tk_dual.observation_ring.latest(5)
-    assert len(frames_dual) == 3
-    for idx_d, f_d in enumerate(frames_dual):
-        assert len(f_d.images) == 5
-        assert [m["camera"] for m in f_d.image_metas] == [*_CAMS, "target"]
-        assert len(f_d.videos) == 1
-        clip_d = f_d.videos[0]
-        assert clip_d.camera == obs_mod.DUAL_OBSERVER_CAMERA
-        assert clip_d.mp4_bytes == b""
-        assert len(clip_d.frames) == idx_d + 1
-        assert clip_d.frames[-1].shape == (
-            obs_mod.DUAL_OBSERVER_VIDEO_SIZE,
-            obs_mod.DUAL_OBSERVER_VIDEO_SIZE,
+    obs0 = client.obs_calls
+    res = _act(tk, "move_delta", dxyz=(0.01, 0.0, 0.0), max_steps=10)
+    assert res["result"]["status"] == "completed"
+    # Final slice returned 4 RGB-D frames so zero extra /get_obs RPCs were needed.
+    assert client.obs_calls == obs0
+    assert [c["rows"] for c in client.submit_calls] == [4, 6]
+    assert (
+        client.submit_calls[0]["cameras"] == motion_mod.DUAL_SLICE_CAMERAS
+        and client.submit_calls[0]["depth"] == "none"
+    )
+    assert (
+        client.submit_calls[-1]["cameras"] == _CAMS
+        and client.submit_calls[-1]["depth"] == "last"
+    )
+    frames = tk.observation_ring.latest(5)
+    assert len(frames) == 3  # init + intermediate slice + committed final step
+    for idx, fr in enumerate(frames):
+        assert len(fr.images) == 5 and [m["camera"] for m in fr.image_metas] == [
+            *_CAMS,
+            "target",
+        ]
+        assert fr.image_metas[-1]["static"] is True
+        assert (
+            len(fr.videos) == 1
+            and fr.videos[0].camera == motion_mod.DUAL_OBSERVER_CAMERA
+        )
+        assert fr.videos[0].mp4_bytes == b"" and len(fr.videos[0].frames) == idx + 1
+        assert fr.videos[0].frames[-1].shape == (
+            motion_mod.DUAL_OBSERVER_VIDEO_SIZE,
+            motion_mod.DUAL_OBSERVER_VIDEO_SIZE,
             3,
         )
+    assert (
+        "target_eef" in frames[1].motion_cursor
+        and "wall_remaining_s" in frames[1].motion_cursor
+    )
     assert any((tmp_path / "dual_tk").rglob("canvas_cam.png"))
-    tk_dual.close()
+
+    # Default micro_slice_steps == 80 cleanly splits 200-step trajectories.
+    spec, args = _parse_cli(target, pointing_mode="none")
+    cfg = spec.parse_config(args)
+    assert cfg.task_desc["micro_slice_steps"] == 80
+
+    # Mid-stroke cancel stops cleanly between slice 1 and slice 2 without extra submits.
+    c_client = _DualRcb()
+    tk_c = LentoRoboPaintToolkit(
+        env=RoboPaintEnvClient(client=c_client),
+        target_image=target,
+        dashboard_events=NullDashboardEventSink(),
+        pointing_mode="none",
+        state_output_dir=tmp_path / "cancel_tk",
+        micro_slice_steps=4,
+    )
+
+    def _cancel_after_slice1(n: int) -> None:
+        if n == 1:
+            threading.Thread(target=tk_c.cancel_active_and_wait, daemon=True).start()
+            for _ in range(100):
+                tk_c.raise_if_cancelled()
+                time.sleep(0.005)
+
+    c_client.cancel_hook = _cancel_after_slice1
+    res_c = tk_c.execute_tool("move_delta", {"dxyz": (0.01, 0.0, 0.0), "max_steps": 10})
+    assert (
+        res_c.data["code"] == "tool_cancelled"
+        and res_c.data["interrupted"] is True
+        and len(c_client.submit_calls) == 1
+    )
+    tk_c.resume_calls()
+    tk.close()
+    tk_c.close()

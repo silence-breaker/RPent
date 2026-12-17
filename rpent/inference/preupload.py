@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Background media pre-uploader and SHA-256 deduplicator for ObsFrame streams."""
+"""Background Dual-Track media pre-uploader and SHA-256 deduplicator."""
 
 from __future__ import annotations
 
@@ -58,7 +58,8 @@ class StagedMedia:
     remote_uploaded: bool
 
 
-def _is_static_ref_image(camera: str, meta: Mapping[str, Any]) -> bool:
+def is_static_ref_image(camera: str, meta: Mapping[str, Any]) -> bool:
+    """Return whether ``camera`` / ``meta`` describes a static reference view."""
     if meta.get("static") is True:
         return True
     role = str(meta.get("role", "")).lower()
@@ -68,7 +69,7 @@ def _is_static_ref_image(camera: str, meta: Mapping[str, Any]) -> bool:
     return "target" in low or "ref" in low
 
 
-def _cam_name(frame: ObsFrame, idx: int) -> tuple[str, dict[str, Any]]:
+def _cam_meta(frame: ObsFrame, idx: int) -> tuple[str, dict[str, Any]]:
     if idx < len(frame.image_metas) and isinstance(frame.image_metas[idx], Mapping):
         meta = dict(frame.image_metas[idx])
         return str(meta.get("camera", f"cam_{idx}")), meta
@@ -102,9 +103,7 @@ def encode_rgb_frames_mp4(frames: Sequence[Any], *, fps: int = 4) -> bytes:
     buf = io.BytesIO()
     with av.open(buf, mode="w", format="mp4") as out:
         st = out.add_stream("libx264", rate=max(1, int(fps)))
-        st.width = w
-        st.height = h
-        st.pix_fmt = "yuv420p"
+        st.width, st.height, st.pix_fmt = w, h, "yuv420p"
         st.options = {"preset": "ultrafast", "crf": "28", "tune": "zerolatency"}
         for arr in arrs:
             vf = av.VideoFrame.from_ndarray(arr, format="rgb24")
@@ -116,7 +115,7 @@ def encode_rgb_frames_mp4(frames: Sequence[Any], *, fps: int = 4) -> bytes:
 
 
 def encode_clip_mp4(clip: VideoClip) -> bytes:
-    """Return ``clip.mp4_bytes`` or encode its deferred ``frames`` with bounded memoization."""
+    """Return ``clip.mp4_bytes`` or encode its deferred ``frames`` with memoization."""
     if clip.mp4_bytes:
         return clip.mp4_bytes
     if not clip.frames:
@@ -158,8 +157,36 @@ def snapshot_video_payloads(
     return tuple(raws), tuple(refs)
 
 
+def resolve_observer_media(
+    obs: ObsFrame | None,
+    *,
+    fallback_images: Sequence[bytes] = (),
+    turn_images: Sequence[Any] = (),
+) -> tuple[tuple[bytes, ...], tuple[str, ...], tuple[bytes, ...], tuple[str, ...]]:
+    """Select video-first media payloads for the background observer or safety gate."""
+    vids, vrefs = snapshot_video_payloads(obs)
+    if vids or vrefs:
+        return (), (), vids, vrefs
+    if fallback_images:
+        return tuple(fallback_images), (), (), ()
+    if turn_images:
+        t_raws = tuple(i.png_bytes for i in turn_images if i.png_bytes)
+        t_refs = tuple(i.frame_ref for i in turn_images if i.frame_ref)
+        if t_raws or t_refs:
+            return t_raws, t_refs, (), ()
+    if obs is None:
+        return (), (), (), ()
+    live = tuple(
+        img
+        for i, img in enumerate(obs.images)
+        if not is_static_ref_image(*_cam_meta(obs, i))
+    )
+    refs = (obs.frame_ref,) if obs.frame_ref else ()
+    return (live or obs.images), refs, (), ()
+
+
 class VideoPreUploader:
-    """Listen to ``ObservationRing`` pushes and stage videos/images in background."""
+    """Listen to ``ObservationRing`` pushes and stage Dual-Track media in background."""
 
     def __init__(
         self,
@@ -196,97 +223,85 @@ class VideoPreUploader:
             self._unregs.append(unreg)
         return unreg
 
-    def _submit_one(
+    def _stage_bytes(
         self,
         *,
         camera: str,
         media_type: str,
         raw: bytes,
+        digest: str,
+        media_id: str,
+        frame: ObsFrame | None,
+        is_video: bool,
+        meta: Mapping[str, Any] | None,
+        t0: float,
+    ) -> StagedMedia:
+        if digest:
+            with self._lock:
+                if cached := self._by_sha.get(digest):
+                    if is_video and frame is not None:
+                        frame.video_refs[camera] = cached.url
+                    return replace(cached, camera=camera)
+        url: str | None = None
+        if raw and self._inf is not None and self._inf.supports_media_upload:
+            url = self._inf.put_media(
+                media_id,
+                raw,
+                media_type=media_type,
+                camera=camera,
+                meta=meta,
+                timeout_s=self._timeout_s,
+            )
+        remote = url is not None
+        final_url = url if url is not None else _data_url(media_type, raw)
+        res = StagedMedia(
+            camera,
+            media_type,
+            final_url,
+            digest,
+            len(raw),
+            t0,
+            self._now(),
+            remote,
+        )
+        if digest:
+            with self._lock:
+                self._by_sha[digest] = res
+        if is_video and frame is not None:
+            frame.video_refs[camera] = final_url
+        return res
+
+    def _submit_media(
+        self,
+        *,
+        camera: str,
+        media_type: str,
         media_id: str,
         frame: ObsFrame | None,
         is_video: bool,
         meta: Mapping[str, Any] | None = None,
+        raw: bytes | None = None,
+        clip: VideoClip | None = None,
     ) -> Future[StagedMedia] | StagedMedia:
-        digest = hashlib.sha256(raw).hexdigest()
+        digest = hashlib.sha256(raw).hexdigest() if raw else ""
         with self._lock:
-            if cached := self._by_sha.get(digest):
-                staged = StagedMedia(
-                    camera=camera,
-                    media_type=media_type,
-                    url=cached.url,
-                    sha256=digest,
-                    byte_size=cached.byte_size,
-                    start_t=cached.start_t,
-                    done_t=cached.done_t,
-                    remote_uploaded=cached.remote_uploaded,
-                )
+            if digest and (cached := self._by_sha.get(digest)):
                 if is_video and frame is not None:
-                    frame.video_refs[camera] = staged.url
-                return staged
-            if existing := self._inflight.get(digest):
+                    frame.video_refs[camera] = cached.url
+                return replace(cached, camera=camera)
+            if digest and (existing := self._inflight.get(digest)):
                 return existing
-            if self._closed:
-                now = self._now()
-                return StagedMedia(
-                    camera,
-                    media_type,
-                    _data_url(media_type, raw),
-                    digest,
-                    len(raw),
-                    now,
-                    now,
-                    False,
-                )
-
-            def _worker() -> StagedMedia:
-                t0 = self._now()
-                url: str | None = None
-                if self._inf is not None and self._inf.supports_media_upload:
-                    url = self._inf.put_media(
-                        media_id,
-                        raw,
-                        media_type=media_type,
-                        camera=camera,
-                        meta=meta,
-                        timeout_s=self._timeout_s,
-                    )
-                remote = url is not None
-                final_url = url if url is not None else _data_url(media_type, raw)
-                t1 = self._now()
-                res = StagedMedia(
-                    camera, media_type, final_url, digest, len(raw), t0, t1, remote
-                )
-                with self._lock:
-                    self._by_sha[digest] = res
-                    self._inflight.pop(digest, None)
-                if is_video and frame is not None:
-                    frame.video_refs[camera] = final_url
-                return res
-
-            fut = self._pool.submit(_worker)
-            self._inflight[digest] = fut
-            return fut
-
-    def _submit_deferred_clip(
-        self,
-        *,
-        clip: VideoClip,
-        media_id: str,
-        frame: ObsFrame,
-        meta: Mapping[str, Any],
-    ) -> Future[StagedMedia] | StagedMedia:
-        with self._lock:
             closed = self._closed
         if closed:
+            data = raw if raw is not None else (encode_clip_mp4(clip) if clip else b"")
+            dig = digest or (hashlib.sha256(data).hexdigest() if data else "")
             now = self._now()
-            raw = encode_clip_mp4(clip)
-            digest = hashlib.sha256(raw).hexdigest() if raw else ""
             return StagedMedia(
-                clip.camera,
-                "video/mp4",
-                _data_url("video/mp4", raw),
-                digest,
-                len(raw),
+                camera,
+                media_type,
+                _data_url(media_type, data),
+                dig,
+                len(data),
                 now,
                 now,
                 False,
@@ -294,98 +309,83 @@ class VideoPreUploader:
 
         def _worker() -> StagedMedia:
             t0 = self._now()
-            raw = encode_clip_mp4(clip)
-            digest = hashlib.sha256(raw).hexdigest()
-            with self._lock:
-                if cached := self._by_sha.get(digest):
-                    frame.video_refs[clip.camera] = cached.url
-                    return replace(cached, camera=clip.camera)
-            url: str | None = None
-            if raw and self._inf is not None and self._inf.supports_media_upload:
-                url = self._inf.put_media(
-                    media_id,
-                    raw,
-                    media_type="video/mp4",
-                    camera=clip.camera,
-                    meta=meta,
-                    timeout_s=self._timeout_s,
+            try:
+                data = (
+                    raw if raw is not None else (encode_clip_mp4(clip) if clip else b"")
                 )
-            remote = url is not None
-            final_url = url if url is not None else _data_url("video/mp4", raw)
-            t1 = self._now()
-            res = StagedMedia(
-                clip.camera, "video/mp4", final_url, digest, len(raw), t0, t1, remote
-            )
-            with self._lock:
-                self._by_sha[digest] = res
-            frame.video_refs[clip.camera] = final_url
-            return res
+                dig = digest or (hashlib.sha256(data).hexdigest() if data else "")
+                return self._stage_bytes(
+                    camera=camera,
+                    media_type=media_type,
+                    raw=data,
+                    digest=dig,
+                    media_id=media_id,
+                    frame=frame,
+                    is_video=is_video,
+                    meta=meta,
+                    t0=t0,
+                )
+            finally:
+                if digest:
+                    with self._lock:
+                        self._inflight.pop(digest, None)
 
-        return self._pool.submit(_worker)
+        fut = self._pool.submit(_worker)
+        if digest:
+            with self._lock:
+                self._inflight[digest] = fut
+        return fut
 
     def on_frame(self, frame: ObsFrame) -> None:
-        """Schedule background encoding and pre-upload for clips and images on ``frame``."""
+        """Schedule background PyAV encoding and pre-upload for clips and images."""
         tasks: list[
             tuple[str, str, Future[StagedMedia] | StagedMedia, dict[str, Any]]
         ] = []
         for clip in frame.videos:
+            meta = {"fps": clip.fps, "num_frames": clip.num_frames}
             if clip.video_ref:
                 frame.video_refs[clip.camera] = clip.video_ref
                 now = self._now()
-                digest = (
+                dig = (
                     hashlib.sha256(clip.mp4_bytes).hexdigest() if clip.mp4_bytes else ""
                 )
                 sm = StagedMedia(
                     clip.camera,
                     "video/mp4",
                     clip.video_ref,
-                    digest,
+                    dig,
                     len(clip.mp4_bytes),
                     now,
                     now,
                     True,
                 )
-                tasks.append(
-                    (
-                        "video",
-                        clip.camera,
-                        sm,
-                        {"fps": clip.fps, "num_frames": clip.num_frames},
-                    )
-                )
+                tasks.append(("video", clip.camera, sm, meta))
                 continue
-            meta = {"fps": clip.fps, "num_frames": clip.num_frames}
-            mid = f"vid-s{frame.seq}-{clip.camera}"
-            if clip.mp4_bytes:
-                item = self._submit_one(
-                    camera=clip.camera,
-                    media_type="video/mp4",
-                    raw=clip.mp4_bytes,
-                    media_id=mid,
-                    frame=frame,
-                    is_video=True,
-                    meta=meta,
-                )
-            elif clip.frames:
-                item = self._submit_deferred_clip(
-                    clip=clip, media_id=mid, frame=frame, meta=meta
-                )
-            else:
+            if not clip.mp4_bytes and not clip.frames:
                 continue
+            item = self._submit_media(
+                camera=clip.camera,
+                media_type="video/mp4",
+                media_id=f"vid-s{frame.seq}-{clip.camera}",
+                frame=frame,
+                is_video=True,
+                meta=meta,
+                raw=clip.mp4_bytes or None,
+                clip=None if clip.mp4_bytes else clip,
+            )
             tasks.append(("video", clip.camera, item, meta))
         for i, png in enumerate(frame.images):
             if not png:
                 continue
-            cam, meta = _cam_name(frame, i)
-            mid = f"img-s{frame.seq}-{cam}"
-            item = self._submit_one(
+            cam, meta = _cam_meta(frame, i)
+            item = self._submit_media(
                 camera=cam,
                 media_type="image/png",
-                raw=png,
-                media_id=mid,
+                media_id=f"img-s{frame.seq}-{cam}",
                 frame=frame,
                 is_video=False,
                 meta=meta,
+                raw=png,
             )
             tasks.append(("image", cam, item, meta))
         with self._lock:
@@ -393,80 +393,106 @@ class VideoPreUploader:
             while len(self._frame_tasks) > _MAX_TRACKED_FRAMES:
                 self._frame_tasks.pop(next(iter(self._frame_tasks)))
 
-    def resolve_frame_media(
-        self,
-        frame: ObsFrame,
-        *,
-        prefer_video: bool = True,
-        wait_timeout_s: float = 0.15,
-    ) -> tuple[list[StagedMedia], list[StagedMedia], float | None, float | None]:
-        """Resolve staged images and videos for ``frame`` within ``wait_timeout_s``."""
+    def _ensure_tasks(
+        self, frame: ObsFrame
+    ) -> list[tuple[str, str, Future[StagedMedia] | StagedMedia, dict[str, Any]]]:
         with self._lock:
             tasks = list(self._frame_tasks.get(id(frame), ()))
         if not tasks and (frame.videos or frame.images):
             self.on_frame(frame)
             with self._lock:
                 tasks = list(self._frame_tasks.get(id(frame), ()))
-        has_videos, has_images = bool(frame.videos), bool(frame.images)
-        deadline = time.monotonic() + max(0.0, float(wait_timeout_s))
-        staged_imgs: list[StagedMedia] = []
-        dyn_imgs: list[StagedMedia] = []
-        staged_vids: list[StagedMedia] = []
-        clips_by_cam = {c.camera: c for c in frame.videos}
-        raw_imgs = {_cam_name(frame, i)[0]: png for i, png in enumerate(frame.images)}
+        return tasks
 
-        for kind, cam, item, meta in tasks:
-            if kind == "image" and prefer_video and has_videos:
-                if not _is_static_ref_image(cam, meta):
-                    continue
-            if kind == "video" and not prefer_video and has_images:
-                continue
-            if isinstance(item, StagedMedia):
-                sm = item
-            else:
-                rem = max(0.0, deadline - time.monotonic())
-                try:
-                    sm = item.result(timeout=rem)
-                except (FutureTimeout, Exception) as exc:
-                    logger.debug("Pre-upload fallback for %s (%s): %s", cam, kind, exc)
-                    raw = (
-                        encode_clip_mp4(clips_by_cam[cam])
-                        if kind == "video" and cam in clips_by_cam
-                        else raw_imgs.get(cam, b"")
-                    )
-                    if not raw:
-                        continue
-                    mtype = "video/mp4" if kind == "video" else "image/png"
-                    now = self._now()
-                    sm = StagedMedia(
-                        cam,
-                        mtype,
-                        _data_url(mtype, raw),
-                        hashlib.sha256(raw).hexdigest(),
-                        len(raw),
-                        now,
-                        now,
-                        False,
-                    )
-            if sm.camera != cam:
-                sm = replace(sm, camera=cam)
-            if kind == "video":
-                frame.video_refs[cam] = sm.url
-                staged_vids.append(sm)
-            else:
-                staged_imgs.append(sm)
-                if not _is_static_ref_image(cam, meta):
-                    dyn_imgs.append(sm)
-
-        if prefer_video and staged_vids:
-            span_m = staged_vids
-        elif not prefer_video and (dyn_imgs or staged_imgs):
-            span_m = dyn_imgs or staged_imgs
+    def _await_task(
+        self,
+        *,
+        kind: str,
+        cam: str,
+        item: Future[StagedMedia] | StagedMedia,
+        deadline: float,
+        fallback_raw: Callable[[], bytes],
+    ) -> StagedMedia | None:
+        if isinstance(item, StagedMedia):
+            sm = item
         else:
-            span_m = (staged_vids + dyn_imgs) or staged_imgs
-        p0 = min((m.start_t for m in span_m), default=None)
-        p1 = max((m.done_t for m in span_m), default=None)
-        return staged_imgs, staged_vids, p0, p1
+            rem = max(0.0, deadline - time.monotonic())
+            try:
+                sm = item.result(timeout=rem)
+            except (FutureTimeout, Exception) as exc:
+                logger.debug("Pre-upload fallback for %s (%s): %s", cam, kind, exc)
+                raw = fallback_raw()
+                if not raw:
+                    return None
+                mtype = "video/mp4" if kind == "video" else "image/png"
+                now = self._now()
+                sm = StagedMedia(
+                    cam,
+                    mtype,
+                    _data_url(mtype, raw),
+                    hashlib.sha256(raw).hexdigest(),
+                    len(raw),
+                    now,
+                    now,
+                    False,
+                )
+        return replace(sm, camera=cam) if sm.camera != cam else sm
+
+    def resolve_planner_images(
+        self, frame: ObsFrame, *, wait_timeout_s: float = 0.15
+    ) -> tuple[list[StagedMedia], float | None, float | None]:
+        """Resolve all staged planner images for ``frame`` and report perception span."""
+        tasks = self._ensure_tasks(frame)
+        deadline = time.monotonic() + max(0.0, float(wait_timeout_s))
+        raw_imgs = {_cam_meta(frame, i)[0]: png for i, png in enumerate(frame.images)}
+        staged: list[StagedMedia] = []
+        dynamic: list[StagedMedia] = []
+        for kind, cam, item, meta in tasks:
+            if kind != "image":
+                continue
+            sm = self._await_task(
+                kind="image",
+                cam=cam,
+                item=item,
+                deadline=deadline,
+                fallback_raw=lambda c=cam: raw_imgs.get(c, b""),
+            )
+            if sm is None:
+                continue
+            staged.append(sm)
+            if not is_static_ref_image(cam, meta):
+                dynamic.append(sm)
+        span = dynamic or staged
+        return (
+            staged,
+            min((m.start_t for m in span), default=None),
+            max((m.done_t for m in span), default=None),
+        )
+
+    def resolve_videos(
+        self, frame: ObsFrame, *, wait_timeout_s: float = 0.15
+    ) -> list[StagedMedia]:
+        """Await background video encode/upload tasks for ``frame``."""
+        tasks = self._ensure_tasks(frame)
+        deadline = time.monotonic() + max(0.0, float(wait_timeout_s))
+        clips = {c.camera: c for c in frame.videos}
+        staged: list[StagedMedia] = []
+        for kind, cam, item, _ in tasks:
+            if kind != "video":
+                continue
+            sm = self._await_task(
+                kind="video",
+                cam=cam,
+                item=item,
+                deadline=deadline,
+                fallback_raw=lambda c=cam: (
+                    encode_clip_mp4(clips[c]) if c in clips else b""
+                ),
+            )
+            if sm is not None:
+                frame.video_refs[cam] = sm.url
+                staged.append(sm)
+        return staged
 
     def close(self) -> None:
         """Detach ring listeners and shut down the background upload pool."""
@@ -485,4 +511,12 @@ class VideoPreUploader:
         self.close()
 
 
-__all__ = ["StagedMedia", "VideoPreUploader", "snapshot_video_payloads"]
+__all__ = [
+    "StagedMedia",
+    "VideoPreUploader",
+    "encode_clip_mp4",
+    "encode_rgb_frames_mp4",
+    "is_static_ref_image",
+    "resolve_observer_media",
+    "snapshot_video_payloads",
+]

@@ -21,32 +21,41 @@ import json
 import math
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from collections.abc import Mapping, Sequence
 from typing import Any, Literal
 
 from rpent.inference.config import GroundResult, RoleEndpointConfig, VerifyResult
+from rpent.utils.rpc import RpcError
 
 DEFAULT_HTTP_TIMEOUT_S = 10.0
 DEFAULT_RPC_TIMEOUT_S = 60.0
-_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+_DIRECT_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+_DIRECT_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 _POINT_MODES = frozenset({"manipulation", "native", "surface"})
 _Mode = Literal["manipulation", "native", "surface"]
 _DIRECT_REF_PREFIXES = ("http://", "https://", "file://", "data:", "ruainfer://")
 
 
-class RpcError(RuntimeError):
+class RoleRpcError(RpcError):
     """Raised when a RUAInfer role RPC endpoint returns an error envelope."""
 
     def __init__(
         self,
         msg: str,
         *,
+        method: str = "rpc",
         status_code: int | None = None,
         code: str | None = None,
     ) -> None:
-        super().__init__(msg)
+        super().__init__(method, msg)
         self.status_code, self.code = status_code, code
+
+
+def _is_direct_url(url: str) -> bool:
+    host = urllib.parse.urlsplit(url).hostname
+    return host is not None and host.lower() in _DIRECT_HOSTS
 
 
 def auth_headers(api_key: str | None) -> dict[str, str]:
@@ -74,8 +83,10 @@ def chat_completions_url(base_url: str) -> str:
 
 
 def open_url_stream(req: urllib.request.Request, *, timeout_s: float) -> Any:
-    """Open a proxy-bypassed streaming HTTP response."""
-    return _OPENER.open(req, timeout=timeout_s)
+    """Open a streaming HTTP response, bypassing proxies only for loopback hosts."""
+    if _is_direct_url(req.full_url):
+        return _DIRECT_OPENER.open(req, timeout=timeout_s)
+    return urllib.request.urlopen(req, timeout=timeout_s)
 
 
 def build_vision_content(
@@ -95,8 +106,12 @@ def build_vision_content(
     for raw in images:
         if raw:
             b64 = base64.b64encode(raw).decode("ascii")
-            u = f"data:image/png;base64,{b64}"
-            blocks.append({"type": "image_url", "image_url": {"url": u}})
+            blocks.append(
+                {
+                    "type": "image_url",
+                    "image_url": {"url": f"data:image/png;base64,{b64}"},
+                }
+            )
     for vr in video_refs:
         if vr:
             u = vr if vr.startswith(_DIRECT_REF_PREFIXES) else f"ruainfer://media/{vr}"
@@ -104,8 +119,12 @@ def build_vision_content(
     for vraw in videos:
         if vraw:
             b64 = base64.b64encode(vraw).decode("ascii")
-            u = f"data:video/mp4;base64,{b64}"
-            blocks.append({"type": "video_url", "video_url": {"url": u}})
+            blocks.append(
+                {
+                    "type": "video_url",
+                    "video_url": {"url": f"data:video/mp4;base64,{b64}"},
+                }
+            )
     return blocks
 
 
@@ -123,7 +142,7 @@ def _req(
         hdrs["Content-Type"] = "application/json"
     req = urllib.request.Request(url, data=data, headers=hdrs, method=method)
     try:
-        with _OPENER.open(req, timeout=timeout_s) as resp:
+        with open_url_stream(req, timeout_s=timeout_s) as resp:
             st, raw = int(resp.status), resp.read()
     except urllib.error.HTTPError as exc:
         st, raw = int(exc.code), exc.read()
@@ -141,7 +160,7 @@ def http_get_json(
     headers: Mapping[str, str] | None = None,
     timeout_s: float = DEFAULT_HTTP_TIMEOUT_S,
 ) -> tuple[int, Any]:
-    """Perform a proxy-bypassed HTTP GET returning ``(status, json)``."""
+    """Perform an HTTP GET returning ``(status, json)``."""
     return _req("GET", url, None, headers, timeout_s)
 
 
@@ -152,7 +171,7 @@ def http_post_json(
     headers: Mapping[str, str] | None = None,
     timeout_s: float = DEFAULT_HTTP_TIMEOUT_S,
 ) -> tuple[int, Any]:
-    """Perform a proxy-bypassed HTTP POST returning ``(status, json)``."""
+    """Perform an HTTP POST returning ``(status, json)``."""
     return _req("POST", url, payload, headers, timeout_s)
 
 
@@ -246,7 +265,9 @@ class RoleRpcTransport:
         """Query ``GET /health`` on the role endpoint."""
         st, body = _req("GET", self.health_url, None, self._headers, timeout_s)
         if st != 200:
-            raise RpcError(f"health {self.health_url} HTTP {st}", status_code=st)
+            raise RoleRpcError(
+                f"health {self.health_url} HTTP {st}", method="health", status_code=st
+            )
         return dict(body) if isinstance(body, Mapping) else {"raw": body}
 
     def wait_for_ready(
@@ -258,7 +279,7 @@ class RoleRpcTransport:
             try:
                 t = min(5.0, max(0.2, deadline - time.monotonic()))
                 return self.health(timeout_s=t)
-            except (OSError, RpcError) as exc:
+            except (OSError, RoleRpcError) as exc:
                 if (rem := deadline - time.monotonic()) <= 0:
                     raise TimeoutError(f"{self.health_url} not ready: {exc}") from exc
                 time.sleep(min(poll_interval_s, rem))
@@ -276,15 +297,15 @@ class RoleRpcTransport:
         st, body = _req("POST", self.rpc_url, env, self._headers, t)
         if st >= 400:
             detail = body.get("error", body) if isinstance(body, Mapping) else body
-            raise RpcError(f"RPC {method!r} HTTP {st}: {detail}", status_code=st)
+            raise RoleRpcError(f"HTTP {st}: {detail}", method=method, status_code=st)
         if not isinstance(body, Mapping):
-            raise RpcError(f"RPC {method!r} returned non-object payload")
+            raise RoleRpcError("returned non-object payload", method=method)
         if body.get("ok") is False:
             err = body.get("error")
             m = isinstance(err, Mapping)
             code = str(err["code"]) if m and err.get("code") is not None else None
             msg = (err.get("message") or err) if m else err
-            raise RpcError(f"RPC {method!r} error: {msg}", code=code)
+            raise RoleRpcError(f"{msg}", method=method, code=code)
         dec = _decode_rpc(body)
         return dec["result"] if "result" in dec else dec
 

@@ -91,7 +91,7 @@ def planner_policy(
     try:
         if st:
             from rpent.prompt.stateless_code import stateless_code_api_reference
-            from rpent.stateless.contracts import DEFAULT_MAX_CELLS, StatelessLimits
+            from rpent.stateless import DEFAULT_MAX_CELLS, StatelessLimits
 
             pfx = policy.data_tool_prefix or "data_"
             api_ref = stateless_code_api_reference(

@@ -30,6 +30,7 @@ from rpent.inference.transport import (
     chat_completions_url,
     post_chat_completion,
 )
+from rpent.planner.utils.sdk import json_object
 from rpent.utils.logging import get_logger
 
 logger = get_logger("inference.decider")
@@ -271,16 +272,12 @@ def _extract_json(raw_text: str) -> dict[str, Any]:
         s = "\n".join(
             ls[1 : (-1 if ls[-1].strip().startswith("```") else None)]
         ).strip()
-    try:
-        obj = json.loads(s)
-    except json.JSONDecodeError:
-        i, j = s.find("{"), s.rfind("}")
-        if i < 0 or j <= i:
-            raise ValueError(f"no JSON object in decider reply: {raw_text!r}") from None
-        obj = json.loads(s[i : j + 1])
-    if not isinstance(obj, dict):
-        raise ValueError(f"expected JSON object, got {type(obj).__name__}")
-    return obj
+    if (obj := json_object(s)) is not None:
+        return obj
+    i, j = s.find("{"), s.rfind("}")
+    if i >= 0 and j > i and (obj := json_object(s[i : j + 1])) is not None:
+        return obj
+    raise ValueError(f"no JSON object in decider reply: {raw_text!r}")
 
 
 def _coerce_num(val: Any) -> float | None:
@@ -310,7 +307,7 @@ def _coerce_prob(item: Mapping[str, Any]) -> float | None:
                 return 1.0
             if low in {"no", "false"}:
                 return 0.0
-        elif (num := _coerce_num(val)) is not None:
+        if (num := _coerce_num(val)) is not None:
             return num
     return None
 

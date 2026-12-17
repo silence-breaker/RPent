@@ -45,7 +45,7 @@ RoboPaint
    * - 项目
      - 说明
    * - 观测
-     - 画布、场景、侧面与练习区四张 512 × 512 预览图及目标原图；``data.state()`` 与 ``data.read(ref)`` 提供位姿、原始彩色图、深度图和标定矩阵。
+     - 双轨观测流：规划器接收画布、场景、侧面与练习区四张 512 × 512 预览图及目标原图，后台观察器接收异步编码的 256 × 256 ``scene_cam`` MP4 切片视频；``data.state()`` 与 ``data.read(ref)`` 提供位姿、原始彩色图、深度图和标定矩阵。
    * - 动作
      - ``robo.move_pose``、``robo.move_delta``、``robo.ground``\ （Molmo）和 ``robo.finish``\ （无夹爪工具）。
    * - 奖励与成功判定
@@ -84,7 +84,7 @@ RoboPaint
      --robopaint-data-dir "$RCB_DATA"
 
 - **本地判分**：``--robopaint-collect-script`` 与 ``--robopaint-data-dir`` 必须同时传入；``RCB_DATA`` 须已存在且不含上一轮已完结的 ``final.json``。判分需独立虚拟环境时传入 ``--robopaint-collect-python``，不判分则同时省略两个参数。
-- **流式执行、思考模式与步数上限**：通过 ``--stream-statements`` / ``--no-stream-statements`` 控制语句流式下发（默认开启），通过 ``--enable-thinking`` / ``--no-enable-thinking`` 控制思考链输出（默认关闭以降低延迟），并用 ``--max-cells`` 调整代码片段上限（默认 ``800``）。
+- **尾部预规划、微切片、思考模式与步数上限**：通过 ``--tail-preplan-lead-s`` 调整跨轮尾部预规划提前量（默认 ``5.5``，``<= 0`` 关闭），通过 ``--micro-slice-steps`` 设置微切片步长（默认 ``80``），通过 ``--enable-thinking`` / ``--no-enable-thinking`` 控制思考链输出（默认关闭以降低延迟），并用 ``--max-cells`` 调整代码片段上限（默认 ``800``）。
 - **角色发现与定位**：传入 ``--ruainfer-url "$RUAINFER_URL"`` 时会自动从清单发现规划器、定位器、判别器、观察器与全双工角色。若不通过 RUAInfer，可将其替换为 ``--planner-url``\ （或 ``--base-url``）、``--planner-model``\ （或 ``--model``）及 ``--grounder-url``\ （并按需附加 ``--decider-url`` / ``--decider-model``、``--observer-url`` / ``--observer-model``）。不用 Molmo 时传入 ``--pointing-mode none`` 并省略 ``--grounder-url``。暂不支持语义地图、探索模式与 Dashboard。
 
 查看结果
