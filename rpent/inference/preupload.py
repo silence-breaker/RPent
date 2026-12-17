@@ -40,6 +40,7 @@ if TYPE_CHECKING:
 logger = get_logger("inference.preupload")
 _MAX_TRACKED_FRAMES = 32
 _MAX_CLIP_CACHE = 32
+_MAX_DYNAMIC_SHA_CACHE = 32
 _CLIP_CACHE_LOCK = threading.Lock()
 _CLIP_MP4_CACHE: OrderedDict[tuple[int, float, float, int], bytes] = OrderedDict()
 
@@ -208,12 +209,18 @@ class VideoPreUploader:
             thread_name_prefix="rpent-preupload",
         )
         self._lock = threading.Lock()
-        self._by_sha: dict[str, StagedMedia] = {}
+        self._by_sha: OrderedDict[str, StagedMedia] = OrderedDict()
+        self._static_by_sha: dict[str, StagedMedia] = {}
         self._inflight: dict[str, Future[StagedMedia]] = {}
-        self._frame_tasks: dict[
+        self._frame_tasks: OrderedDict[
             int,
-            list[tuple[str, str, Future[StagedMedia] | StagedMedia, dict[str, Any]]],
-        ] = {}
+            tuple[
+                ObsFrame,
+                list[
+                    tuple[str, str, Future[StagedMedia] | StagedMedia, dict[str, Any]]
+                ],
+            ],
+        ] = OrderedDict()
         self._unregs: list[Callable[[], None]] = []
         self._closed = False
 
@@ -226,6 +233,29 @@ class VideoPreUploader:
         with self._lock:
             self._unregs.append(unreg)
         return unreg
+
+    def _lookup_cached_locked(self, digest: str, is_static: bool) -> StagedMedia | None:
+        if not digest:
+            return None
+        if is_static:
+            return self._static_by_sha.get(digest)
+        cached = self._by_sha.get(digest)
+        if cached is not None:
+            self._by_sha.move_to_end(digest)
+        return cached
+
+    def _store_cached_locked(
+        self, digest: str, is_static: bool, staged: StagedMedia
+    ) -> None:
+        if not digest:
+            return
+        if is_static:
+            self._static_by_sha[digest] = staged
+            return
+        self._by_sha[digest] = staged
+        self._by_sha.move_to_end(digest)
+        while len(self._by_sha) > _MAX_DYNAMIC_SHA_CACHE:
+            self._by_sha.popitem(last=False)
 
     def _stage_bytes(
         self,
@@ -240,9 +270,15 @@ class VideoPreUploader:
         meta: Mapping[str, Any] | None,
         t0: float,
     ) -> StagedMedia:
+        is_static = not is_video and is_static_ref_image(camera, meta or {})
+        eff_meta = (
+            {**dict(meta or {}), "static": True}
+            if is_static
+            else (dict(meta) if meta else None)
+        )
         if digest:
             with self._lock:
-                if cached := self._by_sha.get(digest):
+                if cached := self._lookup_cached_locked(digest, is_static):
                     if is_video and frame is not None:
                         frame.video_refs[camera] = cached.url
                     return replace(cached, camera=camera)
@@ -253,7 +289,7 @@ class VideoPreUploader:
                 raw,
                 media_type=media_type,
                 camera=camera,
-                meta=meta,
+                meta=eff_meta,
                 timeout_s=self._timeout_s,
             )
         remote = url is not None
@@ -270,7 +306,7 @@ class VideoPreUploader:
         )
         if digest:
             with self._lock:
-                self._by_sha[digest] = res
+                self._store_cached_locked(digest, is_static, res)
         if is_video and frame is not None:
             frame.video_refs[camera] = final_url
         return res
@@ -288,8 +324,14 @@ class VideoPreUploader:
         clip: VideoClip | None = None,
     ) -> Future[StagedMedia] | StagedMedia:
         digest = hashlib.sha256(raw).hexdigest() if raw else ""
+        is_static = not is_video and is_static_ref_image(camera, meta or {})
+        eff_meta = (
+            {**dict(meta or {}), "static": True}
+            if is_static
+            else (dict(meta) if meta else None)
+        )
         with self._lock:
-            if digest and (cached := self._by_sha.get(digest)):
+            if digest and (cached := self._lookup_cached_locked(digest, is_static)):
                 if is_video and frame is not None:
                     frame.video_refs[camera] = cached.url
                 return replace(cached, camera=camera)
@@ -326,7 +368,7 @@ class VideoPreUploader:
                     media_id=media_id,
                     frame=frame,
                     is_video=is_video,
-                    meta=meta,
+                    meta=eff_meta,
                     t0=t0,
                 )
             finally:
@@ -396,20 +438,26 @@ class VideoPreUploader:
             )
             tasks.append(("image", cam, item, meta))
         with self._lock:
-            self._frame_tasks[id(frame)] = tasks
+            self._frame_tasks[id(frame)] = (frame, tasks)
+            self._frame_tasks.move_to_end(id(frame))
             while len(self._frame_tasks) > _MAX_TRACKED_FRAMES:
-                self._frame_tasks.pop(next(iter(self._frame_tasks)))
+                self._frame_tasks.popitem(last=False)
 
     def _ensure_tasks(
         self, frame: ObsFrame
     ) -> list[tuple[str, str, Future[StagedMedia] | StagedMedia, dict[str, Any]]]:
         with self._lock:
-            tasks = list(self._frame_tasks.get(id(frame), ()))
-        if not tasks and (frame.videos or frame.images):
+            entry = self._frame_tasks.get(id(frame))
+            if entry is not None and entry[0] is frame:
+                self._frame_tasks.move_to_end(id(frame))
+                return list(entry[1])
+        if frame.videos or frame.images:
             self.on_frame(frame)
             with self._lock:
-                tasks = list(self._frame_tasks.get(id(frame), ()))
-        return tasks
+                entry = self._frame_tasks.get(id(frame))
+                if entry is not None and entry[0] is frame:
+                    return list(entry[1])
+        return []
 
     def _await_task(
         self,

@@ -504,3 +504,53 @@ def test_omni_stream_recovers_from_idle_session_done() -> None:
         assert len(ans) == 1 and ans[0].probability == pytest.approx(0.09)
     finally:
         srv.stop()
+
+
+def test_preupload_bounds_dynamic_sha_cache_and_tags_static_meta() -> None:
+    uploads: list[tuple[str, str, dict[str, Any] | None]] = []
+
+    class _FakeInf:
+        supports_media_upload = True
+
+        def put_media(
+            self,
+            media_id: str,
+            raw_bytes: bytes,
+            *,
+            media_type: str = "video/mp4",
+            camera: str = "primary",
+            meta: dict[str, Any] | None = None,
+            timeout_s: float = 5.0,
+        ) -> str:
+            del raw_bytes, media_type, timeout_s
+            uploads.append((media_id, camera, dict(meta) if meta else None))
+            return f"ruainfer://media/{media_id}"
+
+    uploader = VideoPreUploader(
+        inference_ctx=_FakeInf(),  # type: ignore[arg-type]
+        encode_observer_clips=False,
+    )
+    target_bytes = b"TARGET_STATIC_BYTES"
+    dyn0_bytes = b"DYN_FRAME_0"
+    for i in range(40):
+        dyn = dyn0_bytes if i == 0 else f"DYN_FRAME_{i}".encode()
+        frame = ObsFrame(
+            t=float(i),
+            images=(target_bytes, dyn),
+            image_metas=({"camera": "target"}, {"camera": "scene_cam"}),
+        )
+        uploader.resolve_planner_images(frame, wait_timeout_s=2.0)
+
+    target_uploads = [u for u in uploads if u[1] == "target"]
+    assert len(target_uploads) == 1
+    assert target_uploads[0][2] == {"camera": "target", "static": True}
+
+    revisit = ObsFrame(
+        t=99.0,
+        images=(target_bytes, dyn0_bytes),
+        image_metas=({"camera": "target"}, {"camera": "scene_cam"}),
+    )
+    uploader.resolve_planner_images(revisit, wait_timeout_s=2.0)
+    assert len([u for u in uploads if u[1] == "target"]) == 1
+    assert len([u for u in uploads if u[1] == "scene_cam"]) == 41
+    uploader.close()
