@@ -18,10 +18,13 @@ from __future__ import annotations
 
 import math
 import os
+import urllib.parse
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from enum import Enum
 from typing import Any, Literal, Protocol, runtime_checkable
+
+RoleProtocol = Literal["openai_http", "omni_stream", "role_rpc"]
 
 
 class ModelRole(str, Enum):
@@ -101,7 +104,7 @@ class RoleEndpointConfig:
 
     role: ModelRole
     url: str | None = None
-    protocol: Literal["openai_http", "role_rpc"] = "openai_http"
+    protocol: RoleProtocol = "openai_http"
     model_id: str | None = None
     api_key: str | None = None
     timeout_s: float | None = None
@@ -109,12 +112,33 @@ class RoleEndpointConfig:
     extra: dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
-        if self.protocol not in ("openai_http", "role_rpc"):
+        if self.protocol not in ("openai_http", "omni_stream", "role_rpc"):
             raise ValueError(f"invalid protocol {self.protocol!r}")
         if self.timeout_s is not None and (
             not math.isfinite(self.timeout_s) or self.timeout_s <= 0
         ):
             raise ValueError("timeout_s must be finite and positive")
+
+    @property
+    def ws_stream_url(self) -> str | None:
+        """Return WebSocket ``/v1/video/chat/stream`` URL for ``omni_stream`` roles."""
+        ws = self.extra.get("ws_url")
+        if isinstance(ws, str) and ws.strip():
+            return ws.strip()
+        if not self.url:
+            return None
+        raw = self.url.strip()
+        if raw.startswith(("ws://", "wss://")):
+            return raw
+        if self.protocol != "omni_stream" and "video_stream" not in self.capabilities:
+            return None
+        parsed = urllib.parse.urlsplit(raw)
+        if not parsed.netloc:
+            return None
+        scheme = "wss" if parsed.scheme == "https" else "ws"
+        return urllib.parse.urlunsplit(
+            (scheme, parsed.netloc, "/v1/video/chat/stream", "", "")
+        )
 
     def merged_with(self, ov: RoleEndpointConfig | None) -> RoleEndpointConfig:
         """Overlay explicit fields from ``ov`` onto this endpoint."""
@@ -122,14 +146,16 @@ class RoleEndpointConfig:
             return self
         has_u = ov.url is not None
         u = ov.url if has_u else self.url
-        p = ov.protocol if has_u else self.protocol
+        ex = {**self.extra, **ov.extra}
+        has_ws = isinstance(ov.extra.get("ws_url"), str) and bool(
+            str(ov.extra["ws_url"]).strip()
+        )
+        p = ov.protocol if (has_u or has_ws) else self.protocol
         ts = ov.timeout_s if ov.timeout_s is not None else self.timeout_s
         m = ov.model_id or self.model_id
         k = ov.api_key or self.api_key
         c = ov.capabilities or self.capabilities
-        return RoleEndpointConfig(
-            self.role, u, p, m, k, ts, c, {**self.extra, **ov.extra}
-        )
+        return RoleEndpointConfig(self.role, u, p, m, k, ts, c, ex)
 
 
 def _clean(val: Any) -> str | None:
@@ -203,17 +229,28 @@ class InferenceConfig:
         eps: dict[str, RoleEndpointConfig | None] = {}
         for role in ALL_MODEL_ROLES:
             n, up = role.value, role.value.upper()
-            proto: Literal["openai_http", "role_rpc"] = (
+            proto: RoleProtocol = (
                 "openai_http" if role in OPENAI_HTTP_ROLES else "role_rpc"
             )
             ua, ue, ma, me = _ALIASES.get(role, ((), (), (), ()))
             url = _pick((f"{n}_url", *ua), (f"RPENT_{up}_URL", *ue))
+            ws_url = _pick((f"{n}_ws_url",), (f"RPENT_{up}_WS_URL",))
             mid = _pick((f"{n}_model", *ma), (f"RPENT_{up}_MODEL", *me))
             key = _pick((f"{n}_api_key",), (f"RPENT_{up}_API_KEY",))
-            if key is None and proto == "openai_http":
+            ex: dict[str, Any] = {}
+            if ws_url is None and url and url.startswith(("ws://", "wss://")):
+                ws_url = url
+            if ws_url:
+                proto = "omni_stream"
+                ex["ws_url"] = ws_url
+                if url is None:
+                    url = ws_url
+            if key is None and proto in ("openai_http", "omni_stream"):
                 key = default_key
             ep = (
-                RoleEndpointConfig(role, url, proto, mid, key) if (url or mid) else None
+                RoleEndpointConfig(role, url, proto, mid, key, extra=ex)
+                if (url or mid or ws_url)
+                else None
             )
             eps[n] = ep
         obs, pln = eps["observer"], eps["planner"]

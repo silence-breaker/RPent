@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Shared grounder-client connection and stop-eligibility helpers for robot specs."""
+"""Shared constants, prompt guidance, grounder connect, and stop-eligibility helpers."""
 
 from __future__ import annotations
 
@@ -25,6 +25,14 @@ from rpent.evaluation import RunFinalizationContext
 from rpent.inference import InferenceConfig
 from rpent.planner.stop import resolve_stop_info
 
+DEFAULT_CONTROL_HZ = 20
+MAX_TRAJECTORY_ROWS = 200
+DEFAULT_MAX_STEPS = 20
+DEFAULT_MICRO_SLICE_STEPS = 80
+OBSERVER_FRAME_SIZE = 256
+OBSERVER_CLIP_FPS = 4
+OBSERVER_CLIP_WINDOW = 6
+
 _BOOLS = (
     "execution_certain",
     "result_delivery_complete",
@@ -32,6 +40,17 @@ _BOOLS = (
     "allow_new_session",
     "process_interrupted",
 )
+
+
+def move_delta_guidance(ref_view: str = "agentview") -> str:
+    """Return shared camera-to-world displacement guidance."""
+    return (
+        f"Use {ref_view} as visual reference for motion direction. move_delta.dxyz "
+        "is a world displacement in meters from measured EEF start; use camera "
+        "calibration when converting image directions. Read world_from_camera via "
+        "data.read() and observation_refs; its first three rotation columns point "
+        "image-right, image-down, optical-forward."
+    )
 
 
 def inference_config_from_args(args: argparse.Namespace) -> InferenceConfig:

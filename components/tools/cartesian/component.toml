@@ -1,0 +1,8 @@
+schema = 2
+name = "tool-cartesian"
+probe = "components.tools.cartesian"
+python = ">=3.10,<3.13"
+# Shared model-agnostic Cartesian SE(3) code-policy toolkit, trajectory streaming, and runtime helpers.
+planner = true
+
+dependencies = ["pillow>=10", "scipy"]

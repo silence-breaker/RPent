@@ -49,10 +49,11 @@ _INCOMPLETE_RE = re.compile(
     r"from|please|uh|um)\s*$|\.\.\.\s*$)",
     re.I,
 )
-_SYS_PROMPT = (
+DECIDER_SYSTEM_PROMPT = (
     'Answer strictly as JSON: {"answers": [{"name": str, ...}]}. '
     "yes_no->probability[0,1]; choice->choice&probabilities; score->score[0,levels-1]."
 )
+_SYS_PROMPT = DECIDER_SYSTEM_PROMPT
 
 
 @dataclass(frozen=True)
@@ -346,6 +347,53 @@ def _parse_answer(q: Question, item: Mapping[str, Any], ms: float, be: str) -> A
     )
 
 
+def build_decider_query_prompt(
+    questions: Sequence[Question],
+    *,
+    text: str = "",
+    state: Mapping[str, Any] | None = None,
+) -> str:
+    """Serialize ``questions`` and optional context into decider JSON prompt text."""
+    validate_questions(questions)
+    qs = [
+        {
+            "name": q.name,
+            "kind": q.kind,
+            "prompt": q.prompt,
+            **({"options": list(q.options)} if q.options else {}),
+            **({"levels": q.levels} if q.levels is not None else {}),
+        }
+        for q in questions
+    ]
+    u_obj: dict[str, Any] = {"questions": qs}
+    if text:
+        u_obj["text"] = text
+    if state:
+        u_obj["state"] = dict(state)
+    return json.dumps(u_obj, ensure_ascii=False, default=str)
+
+
+def parse_decider_answers(
+    questions: Sequence[Question],
+    raw_reply: str,
+    latency_ms: float,
+    backend: str,
+) -> list[Answer]:
+    """Parse structured ``answers`` JSON returned by a VLM decider."""
+    raw_ans = _extract_json(raw_reply).get("answers")
+    if not isinstance(raw_ans, list):
+        raise ValueError("decider JSON missing 'answers' list")
+    by_n = {
+        str(e["name"]): e for e in raw_ans if isinstance(e, Mapping) and "name" in e
+    }
+    out: list[Answer] = []
+    for q in questions:
+        if q.name not in by_n:
+            raise ValueError(f"decider response omitted question {q.name!r}")
+        out.append(_parse_answer(q, by_n[q.name], latency_ms, backend))
+    return out
+
+
 class OpenAICompatibleDecider:
     """Small VLM decider backed by an OpenAI-compatible ``/chat/completions`` API."""
 
@@ -378,24 +426,8 @@ class OpenAICompatibleDecider:
         state: Mapping[str, Any] | None = None,
     ) -> list[Answer]:
         """Evaluate all ``questions`` in a single multimodal VLM call."""
-        validate_questions(questions)
+        raw_u = build_decider_query_prompt(questions, text=text, state=state)
         t0 = time.perf_counter()
-        qs = [
-            {
-                "name": q.name,
-                "kind": q.kind,
-                "prompt": q.prompt,
-                **({"options": list(q.options)} if q.options else {}),
-                **({"levels": q.levels} if q.levels is not None else {}),
-            }
-            for q in questions
-        ]
-        u_obj: dict[str, Any] = {"questions": qs}
-        if text:
-            u_obj["text"] = text
-        if state:
-            u_obj["state"] = dict(state)
-        raw_u = json.dumps(u_obj, ensure_ascii=False, default=str)
         uc = build_vision_content(
             raw_u,
             images=images,
@@ -406,7 +438,7 @@ class OpenAICompatibleDecider:
         body = {
             "model": self.model,
             "messages": [
-                {"role": "system", "content": _SYS_PROMPT},
+                {"role": "system", "content": DECIDER_SYSTEM_PROMPT},
                 {"role": "user", "content": uc},
             ],
             "temperature": 0.0,
@@ -420,19 +452,8 @@ class OpenAICompatibleDecider:
             timeout_s=self.timeout_s,
             label="decider",
         )
-        raw_ans = _extract_json(raw_c).get("answers")
-        if not isinstance(raw_ans, list):
-            raise ValueError("decider JSON missing 'answers' list")
-        by_n = {
-            str(e["name"]): e for e in raw_ans if isinstance(e, Mapping) and "name" in e
-        }
         ms = round((time.perf_counter() - t0) * 1000.0, 2)
-        out: list[Answer] = []
-        for q in questions:
-            if q.name not in by_n:
-                raise ValueError(f"decider response omitted question {q.name!r}")
-            out.append(_parse_answer(q, by_n[q.name], ms, self._backend))
-        return out
+        return parse_decider_answers(questions, raw_c, ms, self._backend)
 
 
 class CompositeDecider:
@@ -450,6 +471,11 @@ class CompositeDecider:
             raise ValueError("short_circuit_confidence must be in [0, 1]")
         self.local = local if local is not None else ProprioceptiveLocalDecider()
         self.remote, self.short_circuit_confidence = remote, sc
+
+    @property
+    def streams_live_video(self) -> bool:
+        """Whether ``remote`` maintains an active live video-stream session."""
+        return bool(getattr(self.remote, "streams_live_video", False))
 
     def decide(
         self,
@@ -490,3 +516,24 @@ class CompositeDecider:
         for idx, ans in zip(pending, rem, strict=True):
             merged[idx] = ans
         return merged
+
+
+__all__ = [
+    "Answer",
+    "CompositeDecider",
+    "DECIDER_SYSTEM_PROMPT",
+    "Decider",
+    "OpenAICompatibleDecider",
+    "ProprioceptiveLocalDecider",
+    "Question",
+    "QuestionKind",
+    "addressed_to_agent",
+    "build_decider_query_prompt",
+    "contact_risk",
+    "intent_complete",
+    "needs_replan",
+    "parse_decider_answers",
+    "step_done",
+    "target_choice",
+    "validate_questions",
+]

@@ -189,7 +189,10 @@ class AsyncEnvironmentObserver:
         epoch: int,
         prefix: str,
     ) -> ObserverVerdict:
-        u_imgs, refs, u_vids, vrefs = resolve_observer_media(obs, fallback_images=imgs)
+        use_clips = not getattr(self._decider, "streams_live_video", False)
+        u_imgs, refs, u_vids, vrefs = resolve_observer_media(
+            obs, fallback_images=imgs, include_videos=use_clips
+        )
         ans = self._decider.decide(
             [needs_replan()],
             text=plan,

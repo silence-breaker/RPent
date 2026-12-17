@@ -45,7 +45,7 @@ Observation and Action
    * - Item
      - Description
    * - Observation
-     - Dual-Track stream: four 512 × 512 live previews (canvas, scene, side, practice) plus the original target image for the planner, paired with asynchronous 256 × 256 ``scene_cam`` MP4 clips for the background observer; ``data.state()`` and ``data.read(ref)`` expose pose, native RGB, depth, and calibration.
+     - Dual-Track stream: four 512 × 512 live previews (canvas, scene, side, practice) plus the original target image for the planner, paired with live ``scene_cam`` video frames streamed over WebSocket to ``vllm-omni`` (or 256 × 256 MP4 clips for HTTP observers); ``data.state()`` and ``data.read(ref)`` expose pose, native RGB, depth, and calibration via shared ``tool-cartesian``.
    * - Action
      - ``robo.move_pose``, ``robo.move_delta``, ``robo.ground`` (Molmo), and ``robo.finish`` (no gripper).
    * - Reward / success
@@ -77,7 +77,7 @@ Attach RPent to the running RoboPaint service with Molmo grounding, RUAInfer mul
 
 .. code-block:: bash
 
-   rpent --robot robopaint --planner stateless --policy-mode code --code-api lento --no-am --no-map \
+   rpent --robot robopaint --planner stateless --policy-mode code --no-am --no-map \
      --ruainfer-url "$RUAINFER_URL" --pointing-mode molmo \
      --env-endpoint "$ROBOPAINT_URL" --target-image "$TARGET_IMAGE" \
      --robopaint-collect-script "$EFE_ROOT/embodied_first_exam/standard/rcb_limited.py" \

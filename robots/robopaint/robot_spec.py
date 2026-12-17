@@ -22,14 +22,17 @@ from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from components.tools.lento import connect_grounder, inference_config_from_args
+from components.tools.cartesian import (
+    DEFAULT_MICRO_SLICE_STEPS,
+    connect_grounder,
+    inference_config_from_args,
+)
 from robots.robopaint.env_client import (
     DEFAULT_COLLECT_TIMEOUT_S,
     RoboPaintEnvClient,
     validate_grading_args,
 )
-from robots.robopaint.lento.motion import DEFAULT_MICRO_SLICE_STEPS
-from robots.robopaint.lento.prompts import build_robopaint_prompt_bundle
+from robots.robopaint.prompts import build_robopaint_prompt_bundle
 from robots.robopaint.result import finalize_robopaint_result
 from rpent.dashboard.events import DashboardEventSink
 from rpent.inference import InferenceContext, build_inference_context
@@ -81,9 +84,7 @@ def get_toolkit(
     """Build the Dual-Track RoboPaint toolkit over the connected service client."""
     if mode != "evaluation":
         raise ValueError(f"RoboPaint supports evaluation only, got {mode!r}")
-    if (api := config.task_desc.get("code_api", "lento")) != "lento":
-        raise ValueError(f"RoboPaint only supports --code-api lento, got {api!r}")
-    from robots.robopaint.lento.surface import LentoRoboPaintToolkit
+    from robots.robopaint.toolkit import RoboPaintToolkit
 
     td = config.task_desc
     instr = str(
@@ -92,7 +93,7 @@ def get_toolkit(
     env = runtime_kwargs["env"]
     owned_ctx = runtime_kwargs.get("owned_inference_context")
     try:
-        return LentoRoboPaintToolkit(
+        return RoboPaintToolkit(
             env=env,
             target_image=td["target_image"],
             dashboard_events=dashboard_events,
@@ -118,7 +119,6 @@ def get_toolkit(
 def _add_cli_args(parser: argparse.ArgumentParser, use_dashboard: bool) -> None:
     req = not use_dashboard
     add = parser.add_argument
-    add("--code-api", choices=["lento"], default="lento")
     add("--env-endpoint", default=None, required=req, help="RoboPaint HTTP URL.")
     add("--target-image", type=Path, default=None, required=req, help="Target PNG.")
     add("--task-instruction", default="", help="Override /spec task_text.")
@@ -140,10 +140,6 @@ def _expand_python(py: str | None) -> str | None:
 def _validate_args(args: argparse.Namespace) -> None:
     if args.map:
         raise ValueError("RoboPaint does not support --map; use --no-map")
-    if args.code_api != "lento":
-        raise ValueError(
-            f"RoboPaint only supports --code-api lento, got {args.code_api!r}"
-        )
     if (planner := vars(args).get("planner")) != "stateless":
         raise ValueError(
             f"RoboPaint only supports --planner stateless, got {planner!r}"
@@ -191,13 +187,11 @@ def _parse_config(args: argparse.Namespace) -> RunConfig:
         recipe_tag=task,
         output_dir=out,
         prompt_vars={
-            "code_api": args.code_api,
             "pointing_mode": args.pointing_mode,
             "task_instruction": instr,
         },
         task_desc={
             "task": task,
-            "code_api": args.code_api,
             "env_endpoint": str(args.env_endpoint),
             "target_image": str(target),
             "pointing_mode": args.pointing_mode,

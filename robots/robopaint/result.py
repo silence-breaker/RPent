@@ -20,7 +20,7 @@ from collections.abc import Mapping
 from dataclasses import replace
 from pathlib import Path
 
-from components.tools.lento import evaluate_stop_eligibility
+from components.tools.cartesian import evaluate_stop_eligibility
 from robots.robopaint.env_client import DEFAULT_COLLECT_TIMEOUT_S, collect_local_verdict
 from rpent.evaluation import RunFinalizationContext, write_json_atomic
 from rpent.utils.logging import get_logger

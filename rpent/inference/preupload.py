@@ -162,11 +162,13 @@ def resolve_observer_media(
     *,
     fallback_images: Sequence[bytes] = (),
     turn_images: Sequence[Any] = (),
+    include_videos: bool = True,
 ) -> tuple[tuple[bytes, ...], tuple[str, ...], tuple[bytes, ...], tuple[str, ...]]:
     """Select video-first media payloads for the background observer or safety gate."""
-    vids, vrefs = snapshot_video_payloads(obs)
-    if vids or vrefs:
-        return (), (), vids, vrefs
+    if include_videos:
+        vids, vrefs = snapshot_video_payloads(obs)
+        if vids or vrefs:
+            return (), (), vids, vrefs
     if fallback_images:
         return tuple(fallback_images), (), (), ()
     if turn_images:
@@ -195,10 +197,12 @@ class VideoPreUploader:
         clock: SessionClock | None = None,
         max_workers: int = 4,
         upload_timeout_s: float = 5.0,
+        encode_observer_clips: bool = True,
     ) -> None:
         self._inf = inference_ctx
         self._clock = clock
         self._timeout_s = float(upload_timeout_s)
+        self._encode_observer_clips = bool(encode_observer_clips)
         self._pool = ThreadPoolExecutor(
             max_workers=max(1, int(max_workers)),
             thread_name_prefix="rpent-preupload",
@@ -341,39 +345,42 @@ class VideoPreUploader:
         tasks: list[
             tuple[str, str, Future[StagedMedia] | StagedMedia, dict[str, Any]]
         ] = []
-        for clip in frame.videos:
-            meta = {"fps": clip.fps, "num_frames": clip.num_frames}
-            if clip.video_ref:
-                frame.video_refs[clip.camera] = clip.video_ref
-                now = self._now()
-                dig = (
-                    hashlib.sha256(clip.mp4_bytes).hexdigest() if clip.mp4_bytes else ""
+        if self._encode_observer_clips:
+            for clip in frame.videos:
+                meta = {"fps": clip.fps, "num_frames": clip.num_frames}
+                if clip.video_ref:
+                    frame.video_refs[clip.camera] = clip.video_ref
+                    now = self._now()
+                    dig = (
+                        hashlib.sha256(clip.mp4_bytes).hexdigest()
+                        if clip.mp4_bytes
+                        else ""
+                    )
+                    sm = StagedMedia(
+                        clip.camera,
+                        "video/mp4",
+                        clip.video_ref,
+                        dig,
+                        len(clip.mp4_bytes),
+                        now,
+                        now,
+                        True,
+                    )
+                    tasks.append(("video", clip.camera, sm, meta))
+                    continue
+                if not clip.mp4_bytes and not clip.frames:
+                    continue
+                item = self._submit_media(
+                    camera=clip.camera,
+                    media_type="video/mp4",
+                    media_id=f"vid-s{frame.seq}-{clip.camera}",
+                    frame=frame,
+                    is_video=True,
+                    meta=meta,
+                    raw=clip.mp4_bytes or None,
+                    clip=None if clip.mp4_bytes else clip,
                 )
-                sm = StagedMedia(
-                    clip.camera,
-                    "video/mp4",
-                    clip.video_ref,
-                    dig,
-                    len(clip.mp4_bytes),
-                    now,
-                    now,
-                    True,
-                )
-                tasks.append(("video", clip.camera, sm, meta))
-                continue
-            if not clip.mp4_bytes and not clip.frames:
-                continue
-            item = self._submit_media(
-                camera=clip.camera,
-                media_type="video/mp4",
-                media_id=f"vid-s{frame.seq}-{clip.camera}",
-                frame=frame,
-                is_video=True,
-                meta=meta,
-                raw=clip.mp4_bytes or None,
-                clip=None if clip.mp4_bytes else clip,
-            )
-            tasks.append(("video", clip.camera, item, meta))
+                tasks.append(("video", clip.camera, item, meta))
         for i, png in enumerate(frame.images):
             if not png:
                 continue

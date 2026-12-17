@@ -45,7 +45,7 @@ RoboPaint
    * - 项目
      - 说明
    * - 观测
-     - 双轨观测流：规划器接收画布、场景、侧面与练习区四张 512 × 512 预览图及目标原图，后台观察器接收异步编码的 256 × 256 ``scene_cam`` MP4 切片视频；``data.state()`` 与 ``data.read(ref)`` 提供位姿、原始彩色图、深度图和标定矩阵。
+     - 双轨观测流：规划器接收画布、场景、侧面与练习区四张 512 × 512 预览图及目标原图，后台观察器支持通过 WebSocket 将实时 ``scene_cam`` 帧直推给 ``vllm-omni``\ （或回退到 256 × 256 MP4 切片）；基于通用 ``tool-cartesian`` 工具能力，``data.state()`` 与 ``data.read(ref)`` 提供位姿、原始彩色图、深度图与标定矩阵。
    * - 动作
      - ``robo.move_pose``、``robo.move_delta``、``robo.ground``\ （Molmo）和 ``robo.finish``\ （无夹爪工具）。
    * - 奖励与成功判定
@@ -77,7 +77,7 @@ RoboPaint
 
 .. code-block:: bash
 
-   rpent --robot robopaint --planner stateless --policy-mode code --code-api lento --no-am --no-map \
+   rpent --robot robopaint --planner stateless --policy-mode code --no-am --no-map \
      --ruainfer-url "$RUAINFER_URL" --pointing-mode molmo \
      --env-endpoint "$ROBOPAINT_URL" --target-image "$TARGET_IMAGE" \
      --robopaint-collect-script "$EFE_ROOT/embodied_first_exam/standard/rcb_limited.py" \

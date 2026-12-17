@@ -34,7 +34,6 @@ from rpent.inference import (
     Decider,
     InferenceContext,
     ProprioceptiveLocalDecider,
-    VideoPreUploader,
 )
 from rpent.planner.base import Planner, PlannerCancellation, PlannerResult
 from rpent.planner.stop import resolve_stop_info
@@ -74,6 +73,7 @@ from rpent.stateless.turn_exec import (
     prepare_turn_media,
     pump_stream,
     run_instant_turn,
+    setup_loop_observer_transport,
     start_early_done_check,
 )
 from rpent.tools import Toolkit
@@ -147,6 +147,7 @@ class StatelessCodeLoop(Planner):
         self._out_dir.mkdir(parents=True, exist_ok=True)
         self._cfg, self._ring = config or SilkyLoopConfig(), obs_ring
         self._inf, self._owns_inf = inference_ctx, bool(owns_inference_ctx)
+        self._explicit_decider = decider is not None
         if decider is not None:
             self._decider: Decider = decider
         elif inference_ctx is not None:
@@ -182,11 +183,18 @@ class StatelessCodeLoop(Planner):
         decls = tk.robot_tools() if is_cp else tk.list_tools()
         ring = self._ring if self._ring is not None else tk.observation_ring
         clock = self._clock or tk.session_clock or SessionClock()
+        decider, omni_sess, uploader = setup_loop_observer_transport(
+            inference_ctx=self._inf,
+            ring=ring,
+            clock=clock,
+            base_decider=self._decider,
+            explicit_decider=self._explicit_decider,
+        )
         raw_b = tk.workspace_safety_bounds()
         b = self._bounds or (WorkspaceBounds.from_mapping(raw_b) if raw_b else None)
         gate = self._gate or EmbodiedSafetyGate(
             bounds=b,
-            decider=self._decider,
+            decider=decider,
             risk_threshold=self._cfg.risk_threshold,
             confirmations=self._cfg.confirmations,
         )
@@ -203,21 +211,20 @@ class StatelessCodeLoop(Planner):
         obs: AsyncEnvironmentObserver | None = None
         if self._cfg.enable_observer and is_cp:
             obs = AsyncEnvironmentObserver(
-                policy=tk, decider=self._decider, obs_ring=ring, config=self._obs_cfg
+                policy=tk, decider=decider, obs_ring=ring, config=self._obs_cfg
             )
             obs.attach()
-        uploader = VideoPreUploader(inference_ctx=self._inf, clock=clock)
-        if ring is not None:
-            uploader.attach(ring)
         return LoopContext(
             toolkit=tk,
             ring=ring,
             clock=clock,
+            decider=decider,
             gate=gate,
             owns_gate=self._gate is None,
             exec_q=queue.Queue(16),
             observer=obs,
             uploader=uploader,
+            omni_session=omni_sess,
             ppool=ThreadPoolExecutor(max_workers=1, thread_name_prefix="rpent-preplan"),
             timings=[],
             tool_params={d.name: tuple(d.args_schema.model_fields) for d in decls},
@@ -400,6 +407,8 @@ class StatelessCodeLoop(Planner):
         ctx.uploader.close()
         if ctx.observer is not None:
             ctx.observer.close()
+        if ctx.omni_session is not None:
+            ctx.omni_session.close()
         if ctx.owns_gate:
             ctx.gate.close()
 
@@ -655,7 +664,7 @@ class StatelessCodeLoop(Planner):
                             pst["last_tool_result"] = out.last_tool_result
                         ctx.p_hold, ctx.p_box = start_early_done_check(
                             epool,
-                            self._decider,
+                            ctx.decider,
                             self._cfg.early_done_threshold,
                             user_message,
                             post,

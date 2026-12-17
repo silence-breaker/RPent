@@ -5,7 +5,7 @@ planner = true
 python = ">=3.10,<3.13"
 # RoboPaint attaches over HTTP to an external Embodied First Exam RoboPaint
 # eai-standard ManiSkill/SAPIEN service and optional Molmo grounding service.
-requires = ["tool-lento"]
+requires = ["tool-cartesian"]
 
 dependencies = [
   "av<19",

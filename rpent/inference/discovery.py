@@ -30,14 +30,17 @@ from rpent.inference.config import (
     ModelRole,
     ObservationUploadResult,
     RoleEndpointConfig,
+    RoleProtocol,
     parse_model_role,
 )
 from rpent.inference.decider import (
+    DECIDER_SYSTEM_PROMPT,
     CompositeDecider,
     Decider,
     OpenAICompatibleDecider,
     ProprioceptiveLocalDecider,
 )
+from rpent.inference.omni_stream import OmniStreamDecider, OmniVideoStreamSession
 from rpent.inference.transport import (
     GrounderClient,
     RoleRpcTransport,
@@ -57,7 +60,7 @@ OBSERVATIONS_PATH = "/v1/ruainfer/observations"
 MEDIA_UPLOAD_PATH = "/v1/ruainfer/media"
 EVICT_PATH = "/v1/ruainfer/evict"
 _KNOWN = frozenset(
-    "url base_url endpoint protocol model_id model api_key timeout_s capabilities".split()
+    "url base_url endpoint ws_url protocol model_id model api_key timeout_s capabilities".split()
 )
 
 
@@ -80,9 +83,21 @@ class RUAInferManifest:
 
 def _resolve_url(raw_url: str, base_url: str) -> str:
     s = raw_url.strip()
-    if s.startswith(("http://", "https://")):
+    if s.startswith(("http://", "https://", "ws://", "wss://")):
         return s
     return urllib.parse.urljoin(base_url.rstrip("/") + "/", s.lstrip("/"))
+
+
+def _resolve_ws_url(raw_ws: str, base_url: str) -> str:
+    s = raw_ws.strip()
+    if s.startswith(("ws://", "wss://")):
+        return s
+    joined = _resolve_url(s, base_url)
+    if joined.startswith("https://"):
+        return "wss://" + joined[len("https://") :]
+    if joined.startswith("http://"):
+        return "ws://" + joined[len("http://") :]
+    return joined
 
 
 def _split_sub(key: str) -> tuple[str, bool]:
@@ -91,26 +106,43 @@ def _split_sub(key: str) -> tuple[str, bool]:
 
 
 def _parse_role(role: ModelRole, entry: Any, base_url: str) -> RoleEndpointConfig:
-    dproto = "openai_http" if role in OPENAI_HTTP_ROLES else "role_rpc"
+    dproto: RoleProtocol = "openai_http" if role in OPENAI_HTTP_ROLES else "role_rpc"
     if isinstance(entry, str):
-        return RoleEndpointConfig(role, _resolve_url(entry, base_url), dproto)  # type: ignore[arg-type]
+        u = _resolve_url(entry, base_url)
+        p: RoleProtocol = "omni_stream" if u.startswith(("ws://", "wss://")) else dproto
+        return RoleEndpointConfig(role, u, p)
     if not isinstance(entry, Mapping):
         raise ManifestDiscoveryError(f"invalid role entry for {role.value!r}")
-    raw_url = entry.get("url") or entry.get("base_url") or entry.get("endpoint")
+    raw_url = (
+        entry.get("url")
+        or entry.get("base_url")
+        or entry.get("endpoint")
+        or entry.get("ws_url")
+    )
     if not isinstance(raw_url, str) or not raw_url.strip():
         raise ManifestDiscoveryError(f"role {role.value!r} is missing a valid 'url'")
-    rp = str(entry.get("protocol") or dproto).strip().lower()
-    proto = "openai_http" if rp in ("openai", "openai_http", "http") else "role_rpc"
+    rp = str(entry.get("protocol") or entry.get("api") or dproto).strip().lower()
+    if rp in ("omni_stream", "omni", "ws") or raw_url.strip().startswith(
+        ("ws://", "wss://")
+    ):
+        proto: RoleProtocol = "omni_stream"
+    elif rp in ("openai", "openai_http", "http"):
+        proto = "openai_http"
+    else:
+        proto = "role_rpc"
     caps = entry.get("capabilities")
     seq = isinstance(caps, Sequence) and not isinstance(caps, (str, bytes))
     mid = entry.get("model_id") or entry.get("model")
     ts = float(entry["timeout_s"]) if entry.get("timeout_s") is not None else None
     key = str(entry["api_key"]) if entry.get("api_key") else None
     ex = {str(k): v for k, v in entry.items() if k not in _KNOWN}
+    raw_ws = entry.get("ws_url")
+    if isinstance(raw_ws, str) and raw_ws.strip():
+        ex["ws_url"] = _resolve_ws_url(raw_ws, base_url)
     ctup = tuple(str(c) for c in caps) if seq else ()
     url = _resolve_url(raw_url, base_url)
     mstr = str(mid).strip() if mid else None
-    return RoleEndpointConfig(role, url, proto, mstr, key, ts, ctup, ex)  # type: ignore[arg-type]
+    return RoleEndpointConfig(role, url, proto, mstr, key, ts, ctup, ex)
 
 
 def fetch_ruainfer_manifest(
@@ -246,16 +278,66 @@ class InferenceContext:
                 )
             return self._grounder_client
 
+    def build_omni_stream_session(
+        self,
+        *,
+        role: ModelRole | None = None,
+        system_prompt: str | None = DECIDER_SYSTEM_PROMPT,
+        query_timeout_s: float = 10.0,
+    ) -> OmniVideoStreamSession | None:
+        """Build a live ``OmniVideoStreamSession`` if any streaming role exposes a ``ws_url``."""
+        order = (
+            (role,)
+            if role is not None
+            else (ModelRole.DECIDER, ModelRole.OBSERVER, ModelRole.DUPLEX)
+        )
+        for cand in order:
+            ep = self.endpoint(cand)
+            if ep is None or not (ws_url := ep.ws_stream_url):
+                continue
+            hdrs = auth_headers(ep.api_key) if ep.api_key else None
+            return OmniVideoStreamSession(
+                ws_url,
+                model=ep.model_id,
+                system_prompt=system_prompt,
+                query_timeout_s=ep.timeout_s or query_timeout_s,
+                headers=hdrs,
+            )
+        return None
+
     def build_decider(
         self,
         *,
+        omni_session: OmniVideoStreamSession | None = None,
         timeout_s: float = 2.0,
         short_circuit_confidence: float = 0.85,
         enable_thinking: bool = False,
     ) -> Decider:
-        """Build a ``CompositeDecider`` backed by ``decider`` (or ``observer``) role."""
+        """Build a ``CompositeDecider`` backed by ``omni_stream`` or HTTP ``decider``/``observer``."""
         ep, rem = self.decider_endpoint or self.observer, None
-        if ep is not None and ep.url:
+        if omni_session is not None:
+            t = (
+                ep.timeout_s
+                if (ep is not None and ep.timeout_s is not None)
+                else max(timeout_s, 10.0)
+            )
+            rem = OmniStreamDecider(omni_session, borrow_session=True, timeout_s=t)
+        elif (
+            ep is not None
+            and ep.protocol == "omni_stream"
+            and (ws_url := ep.ws_stream_url)
+        ):
+            t = ep.timeout_s if ep.timeout_s is not None else max(timeout_s, 10.0)
+            hdrs = auth_headers(ep.api_key) if ep.api_key else None
+            sess = OmniVideoStreamSession(
+                ws_url,
+                model=ep.model_id,
+                system_prompt=DECIDER_SYSTEM_PROMPT,
+                query_timeout_s=t,
+                headers=hdrs,
+            )
+            rem = OmniStreamDecider(sess, borrow_session=False, timeout_s=t)
+        elif ep is not None and ep.url:
             t = ep.timeout_s if ep.timeout_s is not None else timeout_s
             kw = {
                 "api_key": ep.api_key,

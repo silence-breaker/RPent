@@ -12,25 +12,23 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""EnvState-backed RGB-D capture, calibration, safety bounds, and lazy image helpers."""
+"""RoboPaint RGB-D capture, canvas calibration, and brush safety bounds."""
 
 from __future__ import annotations
 
 import hashlib
-import math
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
-from functools import cached_property
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 
-from components.tools.lento import encode_png_bytes
-from rpent.session import StepRecord
+from components.tools.cartesian import CartesianSafetyBounds
 from rpent.utils.transforms import invert_transform, transform_points
 
 ROBOPAINT_CAMERAS = ("canvas_cam", "scene_cam", "side_cam", "practice_cam")
+ROBOPAINT_SLICE_CAMERAS = ("canvas_cam", "scene_cam")
+ROBOPAINT_OBSERVER_CAMERA = "scene_cam"
 ROBOPAINT_MODEL_IMAGE_SIZE = 512
 ROBOPAINT_MAX_DATA_BYTES = 512 * 1024 * 1024
 ROBOPAINT_TARGET_OBSERVATION_ID = "robopaint:target"
@@ -44,29 +42,6 @@ PLUNGE_MARGIN_M = 0.005
 WORKSPACE_X_RANGE_M = (-0.80, 0.50)
 WORKSPACE_Y_RANGE_M = (-0.65, 0.65)
 WORKSPACE_MAX_Z_M = 0.85
-
-
-@dataclass(frozen=True)
-class RoboPaintSafetyBounds:
-    """Workspace and safe Z-plunge limits derived from /spec and calibrated RGB-D."""
-
-    surface_z_m: float
-    min_z_m: float
-    max_z_m: float
-    x_range_m: tuple[float, float]
-    y_range_m: tuple[float, float]
-    max_plunge_below_surface_m: float
-
-    def to_dict(self) -> dict[str, Any]:
-        """Return a JSON-serializable bounds dictionary for safety gates."""
-        return {
-            "surface_z_m": self.surface_z_m,
-            "min_z_m": self.min_z_m,
-            "max_z_m": self.max_z_m,
-            "x_range_m": list(self.x_range_m),
-            "y_range_m": list(self.y_range_m),
-            "max_plunge_below_surface_m": self.max_plunge_below_surface_m,
-        }
 
 
 def estimate_canvas_surface_z(
@@ -116,7 +91,7 @@ def derive_safety_bounds(
     arrays: Mapping[str, Mapping[str, np.ndarray]] | None = None,
     *,
     start_z_m: float | None = None,
-) -> RoboPaintSafetyBounds:
+) -> CartesianSafetyBounds:
     """Derive conservative workspace and Z-plunge limits from ``/spec`` and RGB-D."""
     brush = dict(((spec.get("static") or {}).get("brush")) or {})
     stop = (
@@ -127,7 +102,7 @@ def derive_safety_bounds(
     )
     plunge = max(float(stop), 0.005) + PLUNGE_MARGIN_M
     sz = estimate_canvas_surface_z(arrays, start_z_m=start_z_m)
-    return RoboPaintSafetyBounds(
+    return CartesianSafetyBounds(
         surface_z_m=round(sz, 6),
         min_z_m=round(sz - plunge, 6),
         max_z_m=WORKSPACE_MAX_Z_M,
@@ -135,32 +110,6 @@ def derive_safety_bounds(
         y_range_m=WORKSPACE_Y_RANGE_M,
         max_plunge_below_surface_m=round(plunge, 6),
     )
-
-
-def validate_motion_safety(
-    *, target_xyz: Sequence[float], bounds: RoboPaintSafetyBounds
-) -> tuple[bool, str | None]:
-    """Fast (<1 ms) workspace and safe Z-plunge check before submitting a stroke."""
-    if len(target_xyz) != 3:
-        return (
-            False,
-            f"safety_bounds_violation: expected 3D target_xyz, got {target_xyz!r}",
-        )
-    coords = [float(v) for v in target_xyz]
-    if not all(math.isfinite(v) for v in coords):
-        return False, f"safety_bounds_violation: non-finite target_xyz {target_xyz!r}"
-    limits = (
-        ("x", coords[0], bounds.x_range_m),
-        ("y", coords[1], bounds.y_range_m),
-        ("z", coords[2], (bounds.min_z_m, bounds.max_z_m)),
-    )
-    for ax, val, (lo, hi) in limits:
-        if not (lo <= val <= hi):
-            return (
-                False,
-                f"safety_bounds_violation: target {ax}={val:.4f} outside [{lo:.4f}, {hi:.4f}]",
-            )
-    return True, None
 
 
 def load_target_image(target_image: Path | str) -> tuple[Path, str, np.ndarray]:
@@ -286,7 +235,7 @@ def prepare_step_capture(
 def prepare_step_from_result(
     env: Any, res: Any, *, task_id: str, validate_depth: bool = False
 ) -> dict[str, Any] | None:
-    """Build step payload directly from a ``submit()`` result when all 4 RGB-D frames are present."""
+    """Build step payload directly from a ``submit()`` result when all 4 RGB-D frames exist."""
     if res is None:
         return None
     meta = getattr(res, "meta", None)
@@ -309,66 +258,3 @@ def prepare_step_from_result(
     return _prepare_from_obs_like(
         env.spec(), res, task_id=task_id, validate_depth=validate_depth
     )
-
-
-@dataclass(frozen=True)
-class PaintFrame:
-    """The committed observation and its five planner views, lazily resized and encoded."""
-
-    record: StepRecord
-    raw_rgbs: dict[str, np.ndarray]
-    target: np.ndarray
-    target_png: bytes | None = None
-
-    @cached_property
-    def resized(self) -> dict[str, np.ndarray]:
-        """Lazily resize native camera frames to ``512x512`` model previews."""
-        from PIL import Image
-
-        sz = (ROBOPAINT_MODEL_IMAGE_SIZE, ROBOPAINT_MODEL_IMAGE_SIZE)
-        return {
-            cam: np.asarray(
-                Image.fromarray(rgb).resize(sz, Image.Resampling.LANCZOS), np.uint8
-            )
-            for cam, rgb in self.raw_rgbs.items()
-        }
-
-    @cached_property
-    def _pngs(self) -> tuple[bytes, ...]:
-        cam_pngs = tuple(encode_png_bytes(img) for img in self.resized.values())
-        tgt_png = (
-            self.target_png
-            if self.target_png is not None
-            else encode_png_bytes(self.target)
-        )
-        return (*cam_pngs, tgt_png)
-
-    def images(self) -> tuple[list[dict[str, Any]], list[bytes]]:
-        """Return ordered image metadata dicts and PNG payloads for the four cameras and target."""
-        st = self.record.state
-        sz = ROBOPAINT_MODEL_IMAGE_SIZE
-        metas = [
-            {
-                "camera": c,
-                "observation_id": st["observation_id"],
-                "width": sz,
-                "height": sz,
-                "native_width": st["native_sizes"][c][0],
-                "native_height": st["native_sizes"][c][1],
-                "label": CANVAS_CAM_LABEL
-                if c == "canvas_cam"
-                else f"Current camera: {c}",
-            }
-            for c in self.raw_rgbs
-        ]
-        metas.append(
-            {
-                "camera": "target",
-                "observation_id": ROBOPAINT_TARGET_OBSERVATION_ID,
-                "width": self.target.shape[1],
-                "height": self.target.shape[0],
-                "label": TARGET_IMAGE_LABEL,
-                "static": True,
-            }
-        )
-        return metas, list(self._pngs)

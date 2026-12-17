@@ -106,7 +106,6 @@ PROMPT_VARIABLES = {
         "policy_backend": "pi05",
     },
     "robopaint": {
-        "code_api": "lento",
         "pointing_mode": "molmo",
         "task_instruction": "Copy target glyph onto the main sheet.",
     },

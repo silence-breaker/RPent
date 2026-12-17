@@ -27,6 +27,7 @@ from rpent.code_policy import CodePolicyTools
 from rpent.inference import (
     Decider,
     InferenceContext,
+    OmniVideoStreamSession,
     VideoPreUploader,
     resolve_observer_media,
     step_done,
@@ -101,6 +102,7 @@ class LoopContext:
     toolkit: Toolkit
     ring: ObservationRing | None
     clock: SessionClock
+    decider: Decider
     gate: EmbodiedSafetyGate
     owns_gate: bool
     exec_q: queue.Queue[ExecItem | None]
@@ -115,11 +117,42 @@ class LoopContext:
     max_t: int
     deadline: float
     cancellation: PlannerCancellation | None
+    omni_session: OmniVideoStreamSession | None = None
     hist: list[HistoryEntry] = field(default_factory=list)
     abort: threading.Event = field(default_factory=threading.Event)
     p_hold: threading.Event | None = None
     p_box: dict[str, Any] | None = None
     last_m: LastInstantMotion | None = None
+
+
+def setup_loop_observer_transport(
+    *,
+    inference_ctx: InferenceContext | None,
+    ring: ObservationRing | None,
+    clock: SessionClock,
+    base_decider: Decider,
+    explicit_decider: bool,
+    timeout_s: float = 5.0,
+) -> tuple[Decider, OmniVideoStreamSession | None, VideoPreUploader]:
+    """Wire live ``vllm-omni`` video streaming when advertised, else clip pre-upload."""
+    omni_sess: OmniVideoStreamSession | None = None
+    decider = base_decider
+    if not explicit_decider and inference_ctx is not None:
+        omni_sess = inference_ctx.build_omni_stream_session()
+        if omni_sess is not None:
+            if ring is not None:
+                omni_sess.attach(ring)
+            decider = inference_ctx.build_decider(
+                omni_session=omni_sess, timeout_s=timeout_s
+            )
+    uploader = VideoPreUploader(
+        inference_ctx=inference_ctx,
+        clock=clock,
+        encode_observer_clips=omni_sess is None,
+    )
+    if ring is not None:
+        uploader.attach(ring)
+    return decider, omni_sess, uploader
 
 
 def capture_observation(ctx: LoopContext) -> ObsFrame | None:
@@ -276,7 +309,10 @@ def run_instant_turn(
     plan = plan_instant(intent, ctx.tool_params, last_motion=ctx.last_m)
     if plan is None:
         return None
-    imgs, refs, vids, vrefs = resolve_observer_media(obs)
+    use_clips = ctx.omni_session is None and not getattr(
+        ctx.decider, "streams_live_video", False
+    )
+    imgs, refs, vids, vrefs = resolve_observer_media(obs, include_videos=use_clips)
     st = dict(obs.state) if obs else {}
     if obs is not None and obs.eef_pos is not None:
         st.setdefault("eef_pos", list(obs.eef_pos))
@@ -326,7 +362,12 @@ def pump_stream(
     ft = obs.t if obs is not None else None
     p0_c = min(p0, req_t) if p0 is not None else None
     p1_c = min(p1, req_t) if p1 is not None else None
-    s_imgs, s_refs, s_vids, s_vrefs = resolve_observer_media(obs, turn_images=t_imgs)
+    use_clips = ctx.omni_session is None and not getattr(
+        ctx.decider, "streams_live_video", False
+    )
+    s_imgs, s_refs, s_vids, s_vrefs = resolve_observer_media(
+        obs, turn_images=t_imgs, include_videos=use_clips
+    )
 
     def _emit(stmt: ParsedStatement, ht: float | None) -> None:
         if stop_ev.is_set():
@@ -395,7 +436,8 @@ def start_early_done_check(
 ) -> tuple[threading.Event, dict[str, Any]]:
     """Run speculative background ``step_done`` evaluation for the next turn."""
     hold, box = threading.Event(), {"triggered": False, "prob": None}
-    imgs, refs, vids, vrefs = resolve_observer_media(obs)
+    use_clips = not getattr(decider, "streams_live_video", False)
+    imgs, refs, vids, vrefs = resolve_observer_media(obs, include_videos=use_clips)
 
     def _check() -> None:
         try:

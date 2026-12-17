@@ -32,18 +32,25 @@ import numpy as np
 import pytest
 from PIL import Image
 
-from components.tools.lento import MOLMO_DIRECT_XYZ_ERROR, STATE_SCHEMA
+from components.tools.cartesian import (
+    DEFAULT_MICRO_SLICE_STEPS,
+    MOLMO_DIRECT_XYZ_ERROR,
+    OBSERVER_FRAME_SIZE,
+    STATE_SCHEMA,
+    build_se3_trajectory,
+    slice_se3_trajectory,
+    validate_cartesian_motion,
+)
 from robots.robopaint import get_robot_spec, robot_spec
+from robots.robopaint import observations as obs_mod
 from robots.robopaint.env_client import (
     RoboPaintEnvClient,
     collect_local_verdict,
     validate_grading_args,
 )
-from robots.robopaint.lento import motion as motion_mod
-from robots.robopaint.lento import observation as obs_mod
-from robots.robopaint.lento.prompts import build_robopaint_prompt_bundle
-from robots.robopaint.lento.surface import LentoRoboPaintToolkit
+from robots.robopaint.prompts import build_robopaint_prompt_bundle
 from robots.robopaint.result import finalize_robopaint_result
+from robots.robopaint.toolkit import RoboPaintToolkit
 from rpent.cli.policy import configure_policy, planner_policy
 from rpent.dashboard.events import NullDashboardEventSink
 from rpent.evaluation import RunFinalizationContext
@@ -268,10 +275,10 @@ def _make_tk(
     mode: str = "molmo",
     client: _FakeRcbClient | None = None,
     grounder: Any = None,
-) -> tuple[LentoRoboPaintToolkit, _FakeRcbClient]:
+) -> tuple[RoboPaintToolkit, _FakeRcbClient]:
     target = _bind(tmp_path, monkeypatch)
     rcb = client or _FakeRcbClient()
-    tk = LentoRoboPaintToolkit(
+    tk = RoboPaintToolkit(
         env=RoboPaintEnvClient(client=rcb),
         target_image=target,
         dashboard_events=NullDashboardEventSink(),
@@ -282,7 +289,7 @@ def _make_tk(
     return tk, rcb
 
 
-def _act(tk: LentoRoboPaintToolkit, name: str, **kw: Any) -> dict[str, Any]:
+def _act(tk: RoboPaintToolkit, name: str, **kw: Any) -> dict[str, Any]:
     res = tk.execute_tool(name, kw)
     return (
         res.data
@@ -296,7 +303,7 @@ def _act(tk: LentoRoboPaintToolkit, name: str, **kw: Any) -> dict[str, Any]:
 def test_robopaint_package_init_and_prompts_are_strictly_lazy() -> None:
     assert reg_spec("robopaint").name == "robopaint"
     assert get_robot_spec().name == "robopaint"
-    cmd = "import sys, robots.robopaint as rp, robots.robopaint.lento as rl; assert not {'PIL', 'numpy', 'scipy'} & set(sys.modules); assert callable(rp.get_robot_spec) and hasattr(rl, 'LentoRoboPaintToolkit')"
+    cmd = "import sys, robots.robopaint as rp, components.tools.cartesian as ct; assert not {'PIL', 'numpy', 'scipy'} & set(sys.modules); assert callable(rp.get_robot_spec) and callable(rp.get_toolkit) and hasattr(ct, 'CartesianRobotToolkit')"
     assert subprocess.run([sys.executable, "-c", cmd], check=False).returncode == 0
 
     bundle = build_robopaint_prompt_bundle()
@@ -408,7 +415,7 @@ def test_loopback_http_and_stateless_e2e_dual_track_loop(
     )
     try:
         ring, clock = ObservationRing(size=4), SessionClock()
-        tk = LentoRoboPaintToolkit(
+        tk = RoboPaintToolkit(
             env=RoboPaintEnvClient(base_url=url),
             target_image=target,
             dashboard_events=NullDashboardEventSink(),
@@ -438,7 +445,7 @@ def test_loopback_http_and_stateless_e2e_dual_track_loop(
         assert snap is not None and snap.frame.image_metas[-1].get("static") is True
         assert (
             len(snap.frame.videos) == 1
-            and snap.frame.videos[0].camera == motion_mod.DUAL_OBSERVER_CAMERA
+            and snap.frame.videos[0].camera == obs_mod.ROBOPAINT_OBSERVER_CAMERA
         )
         assert tk.snapshot_observation_images()[0][0]["camera"] == "canvas_cam"
         gate = EmbodiedSafetyGate(
@@ -461,7 +468,7 @@ def test_loopback_http_and_stateless_e2e_dual_track_loop(
             encoding="utf-8",
         )
         env_e2e = RoboPaintEnvClient(base_url=url, collect_script=script, data_dir=dd)
-        tk_e2e = LentoRoboPaintToolkit(
+        tk_e2e = RoboPaintToolkit(
             env=env_e2e,
             target_image=target,
             dashboard_events=NullDashboardEventSink(),
@@ -473,7 +480,6 @@ def test_loopback_http_and_stateless_e2e_dual_track_loop(
             planner="stateless",
             policy_mode="code",
             no_am=True,
-            code_api="lento",
             code_timeout_s=15.0,
             code_max_calls=20,
             no_images=False,
@@ -483,7 +489,6 @@ def test_loopback_http_and_stateless_e2e_dual_track_loop(
             recipe_tag="k",
             output_dir=out_dir,
             prompt_vars={
-                "code_api": "lento",
                 "pointing_mode": "none",
                 "task_instruction": "Draw",
             },
@@ -603,7 +608,7 @@ def test_surface_safety_cancellation_unknown_lock_and_env_errors(
     tk_small, _ = _make_tk(tmp_path / "cap", monkeypatch, mode="none")
     tk_small.close()
     with pytest.raises(RuntimeError, match="retention limit"):
-        LentoRoboPaintToolkit(
+        RoboPaintToolkit(
             env=RoboPaintEnvClient(client=_FakeRcbClient()),
             target_image=tmp_path / "cap" / "target.png",
             dashboard_events=NullDashboardEventSink(),
@@ -613,7 +618,7 @@ def test_surface_safety_cancellation_unknown_lock_and_env_errors(
         )
 
     assert (
-        obs_mod.validate_motion_safety(
+        validate_cartesian_motion(
             target_xyz=[0.1, float("nan"), 0.1],
             bounds=obs_mod.derive_safety_bounds({"static": {"brush": {}}}),
         )[0]
@@ -781,7 +786,7 @@ def test_dual_track_micro_slice_streaming_and_mid_stroke_cancel(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     target = _bind(tmp_path, monkeypatch)
-    path_rows = motion_mod.build_ee_pose_trajectory(
+    path_rows = build_se3_trajectory(
         start_xyz=[0.22, 0.0, 0.15],
         start_quaternion_xyzw=[0.0, 0.0, 0.0, 1.0],
         primitive="move_delta",
@@ -789,20 +794,18 @@ def test_dual_track_micro_slice_streaming_and_mid_stroke_cancel(
         max_steps=10,
     )
     assert len(path_rows) == 10
+    assert [len(s) for s in slice_se3_trajectory(path_rows, micro_slice_steps=8)] == [
+        10
+    ]
+    assert [len(s) for s in slice_se3_trajectory(path_rows, micro_slice_steps=4)] == [
+        4,
+        6,
+    ]
     assert [
-        len(s)
-        for s in motion_mod.slice_ee_pose_trajectory(path_rows, micro_slice_steps=8)
-    ] == [10]
-    assert [
-        len(s)
-        for s in motion_mod.slice_ee_pose_trajectory(path_rows, micro_slice_steps=4)
-    ] == [4, 6]
-    assert [
-        len(s)
-        for s in motion_mod.slice_ee_pose_trajectory(path_rows[:3], micro_slice_steps=8)
+        len(s) for s in slice_se3_trajectory(path_rows[:3], micro_slice_steps=8)
     ] == [3]
     with pytest.raises(ValueError, match="micro_slice_steps"):
-        motion_mod.slice_ee_pose_trajectory(path_rows, micro_slice_steps=0)
+        slice_se3_trajectory(path_rows, micro_slice_steps=0)
 
     class _DualRcb(_FakeRcbClient):
         def __init__(self) -> None:
@@ -845,7 +848,7 @@ def test_dual_track_micro_slice_streaming_and_mid_stroke_cancel(
             )
 
     client = _DualRcb()
-    tk = LentoRoboPaintToolkit(
+    tk = RoboPaintToolkit(
         env=RoboPaintEnvClient(client=client),
         target_image=target,
         dashboard_events=NullDashboardEventSink(),
@@ -860,7 +863,7 @@ def test_dual_track_micro_slice_streaming_and_mid_stroke_cancel(
     assert client.obs_calls == obs0
     assert [c["rows"] for c in client.submit_calls] == [4, 6]
     assert (
-        client.submit_calls[0]["cameras"] == motion_mod.DUAL_SLICE_CAMERAS
+        client.submit_calls[0]["cameras"] == obs_mod.ROBOPAINT_SLICE_CAMERAS
         and client.submit_calls[0]["depth"] == "none"
     )
     assert (
@@ -877,12 +880,12 @@ def test_dual_track_micro_slice_streaming_and_mid_stroke_cancel(
         assert fr.image_metas[-1]["static"] is True
         assert (
             len(fr.videos) == 1
-            and fr.videos[0].camera == motion_mod.DUAL_OBSERVER_CAMERA
+            and fr.videos[0].camera == obs_mod.ROBOPAINT_OBSERVER_CAMERA
         )
         assert fr.videos[0].mp4_bytes == b"" and len(fr.videos[0].frames) == idx + 1
         assert fr.videos[0].frames[-1].shape == (
-            motion_mod.DUAL_OBSERVER_VIDEO_SIZE,
-            motion_mod.DUAL_OBSERVER_VIDEO_SIZE,
+            OBSERVER_FRAME_SIZE,
+            OBSERVER_FRAME_SIZE,
             3,
         )
     assert (
@@ -894,11 +897,11 @@ def test_dual_track_micro_slice_streaming_and_mid_stroke_cancel(
     # Default micro_slice_steps == 80 cleanly splits 200-step trajectories.
     spec, args = _parse_cli(target, pointing_mode="none")
     cfg = spec.parse_config(args)
-    assert cfg.task_desc["micro_slice_steps"] == 80
+    assert cfg.task_desc["micro_slice_steps"] == DEFAULT_MICRO_SLICE_STEPS
 
     # Mid-stroke cancel stops cleanly between slice 1 and slice 2 without extra submits.
     c_client = _DualRcb()
-    tk_c = LentoRoboPaintToolkit(
+    tk_c = RoboPaintToolkit(
         env=RoboPaintEnvClient(client=c_client),
         target_image=target,
         dashboard_events=NullDashboardEventSink(),
