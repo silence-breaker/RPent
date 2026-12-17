@@ -53,6 +53,10 @@ class OmniStreamError(RuntimeError):
     """Raised when the ``vllm-omni`` WebSocket handshake or query fails."""
 
 
+class _ServerErrorEvent(OmniStreamError):
+    """Explicit server ``error`` event or query timeout that must not retry."""
+
+
 def _recv_http_header(sock: socket.socket) -> bytes:
     buf = bytearray()
     while b"\r\n\r\n" not in buf:
@@ -271,6 +275,7 @@ class OmniVideoStreamSession:
         self._ws: _OmniWebSocket | None = None
         self._frames_sent = 0
         self._last_frame_sha = ""
+        self._last_frame_bytes: bytes | None = None
 
         self._cond = threading.Condition()
         self._pending_frame: ObsFrame | None = None
@@ -391,6 +396,7 @@ class OmniVideoStreamSession:
         with self._ws_lock:
             self._frames_sent += 1
             self._last_frame_sha = digest
+            self._last_frame_bytes = image_bytes
 
     def push_audio_chunk(self, pcm16_bytes: bytes) -> None:
         """Send one PCM16 16kHz mono ``audio.chunk`` payload over the WebSocket."""
@@ -409,37 +415,62 @@ class OmniVideoStreamSession:
         """Run one ``video.query`` turn over the streamed context and return reply text."""
         eff_to = float(timeout_s) if timeout_s is not None else self.query_timeout_s
         req = json.dumps({"type": "video.query", "text": prompt})
+        deadline = time.monotonic() + eff_to
         with self._query_lock:
-            ws = self._ensure_connected()
-            try:
-                ws.send_text(req)
-            except Exception:
-                self._reset_ws(ws)
+            for attempt in range(2):
                 ws = self._ensure_connected()
-                ws.send_text(req)
-            parts: list[str] = []
-            deadline = time.monotonic() + eff_to
-            while True:
-                rem = deadline - time.monotonic()
-                if rem <= 0:
-                    raise OmniStreamError(
-                        f"omni video.query timed out after {eff_to:.1f}s"
-                    )
-                ev = json.loads(ws.recv_text(timeout_s=rem))
-                etype = str(ev.get("type") or "")
-                if etype == "response.text.delta":
-                    parts.append(str(ev.get("delta") or ev.get("text") or ""))
-                elif etype == "response.text.done":
-                    final = ev.get("text")
-                    if isinstance(final, str) and final:
-                        return final
-                    return "".join(parts)
-                elif etype in ("response.done", "done"):
-                    return "".join(parts)
-                elif etype == "error":
-                    raise OmniStreamError(
-                        str(ev.get("message") or ev.get("error") or ev)
-                    )
+                parts: list[str] = []
+                try:
+                    if attempt > 0:
+                        with self._ws_lock:
+                            cached = self._last_frame_bytes
+                        if cached:
+                            ws.send_text(
+                                json.dumps(
+                                    {
+                                        "type": "video.frame",
+                                        "data": base64.b64encode(cached).decode(
+                                            "ascii"
+                                        ),
+                                    }
+                                )
+                            )
+                    ws.send_text(req)
+                    while True:
+                        rem = deadline - time.monotonic()
+                        if rem <= 0:
+                            raise _ServerErrorEvent(
+                                f"omni video.query timed out after {eff_to:.1f}s"
+                            )
+                        ev = json.loads(ws.recv_text(timeout_s=rem))
+                        etype = str(ev.get("type") or "")
+                        if etype == "response.text.delta":
+                            parts.append(str(ev.get("delta") or ev.get("text") or ""))
+                        elif etype == "response.text.done":
+                            final = ev.get("text")
+                            if isinstance(final, str) and final:
+                                return final
+                            return "".join(parts)
+                        elif etype in ("response.done", "done"):
+                            return "".join(parts)
+                        elif etype == "session.done":
+                            if parts:
+                                return "".join(parts)
+                            raise OmniStreamError(
+                                "omni session closed after idle timeout"
+                            )
+                        elif etype == "error":
+                            raise _ServerErrorEvent(
+                                str(ev.get("message") or ev.get("error") or ev)
+                            )
+                except _ServerErrorEvent:
+                    raise
+                except (OmniStreamError, OSError):
+                    self._reset_ws(ws)
+                    if attempt == 0 and not parts and time.monotonic() < deadline:
+                        continue
+                    raise
+        raise OmniStreamError("omni video.query failed after reconnect")
 
     def close(self) -> None:
         """Detach ring listeners, stop background sender, and close the WebSocket."""

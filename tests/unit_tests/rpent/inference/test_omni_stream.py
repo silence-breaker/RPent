@@ -87,10 +87,15 @@ def _ws_recv(conn: socket.socket, buf: bytearray) -> tuple[int, bytes]:
 
 
 class _OmniTestServer:
-    def __init__(self, *, reply_prob: float = 0.05) -> None:
+    def __init__(
+        self, *, reply_prob: float = 0.05, idle_close_once: bool = False
+    ) -> None:
         self.events: list[dict[str, Any]] = []
+        self.conn_events: list[list[dict[str, Any]]] = []
+        self.conn_count = 0
         self.pongs: list[bytes] = []
         self.reply_prob = reply_prob
+        self.idle_close_once = idle_close_once
         self._lock = threading.Lock()
         self._srv: ThreadingHTTPServer | None = None
         self.port = 0
@@ -126,6 +131,11 @@ class _OmniTestServer:
                     conn = self.connection
                     conn.settimeout(5.0)
                     rx_buf = bytearray()
+                    with parent._lock:
+                        parent.conn_count += 1
+                        conn_idx = parent.conn_count
+                        cur_events: list[dict[str, Any]] = []
+                        parent.conn_events.append(cur_events)
                     try:
                         while True:
                             op, raw = _ws_recv(conn, rx_buf)
@@ -140,6 +150,18 @@ class _OmniTestServer:
                             ev = json.loads(raw.decode("utf-8"))
                             with parent._lock:
                                 parent.events.append(ev)
+                                cur_events.append(ev)
+                            if (
+                                parent.idle_close_once
+                                and conn_idx == 1
+                                and ev.get("type") == "video.frame"
+                            ):
+                                _ws_send(
+                                    conn,
+                                    0x1,
+                                    json.dumps({"type": "session.done"}).encode(),
+                                )
+                                break
                             if ev.get("type") == "video.query":
                                 _ws_send(conn, 0x9, b"hb")
                                 _ws_send(
@@ -459,5 +481,26 @@ def test_stateless_code_loop_uses_omni_stream_without_mp4_encode(
         types = {ev["type"] for ev in srv.events}
         assert {"session.config", "video.frame", "video.done"} <= types
         assert any(q.name == "step_done" for q in (step_done("x"),))
+    finally:
+        srv.stop()
+
+
+def test_omni_stream_recovers_from_idle_session_done() -> None:
+    srv = _OmniTestServer(reply_prob=0.09, idle_close_once=True).start()
+    try:
+        ws_url = f"ws://127.0.0.1:{srv.port}/v1/video/chat/stream"
+        sess = OmniVideoStreamSession(ws_url, model="omni-test", modalities=("text",))
+        sess.push_video_frame(b"FRAME_1")
+        time.sleep(0.05)
+        dec = OmniStreamDecider(sess, borrow_session=False, timeout_s=3.0)
+        ans = dec.decide([needs_replan()], text="after idle close")
+        dec.close()
+        assert srv.conn_count == 2
+        assert [e["type"] for e in srv.conn_events[1][:3]] == [
+            "session.config",
+            "video.frame",
+            "video.query",
+        ]
+        assert len(ans) == 1 and ans[0].probability == pytest.approx(0.09)
     finally:
         srv.stop()
