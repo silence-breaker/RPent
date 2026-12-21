@@ -1348,7 +1348,10 @@ class InterTurnSpeculator:
                         + (1.0 - self._ema_alpha) * self.ema_plan_s
                     )
                 )
-            if exec_elapsed_s > 0:
+            # Skip Turn 1 for ema_exec_s so one-time worker/sandbox cold start
+            # does not over-delay Turn 2's speculative pre-trigger.
+            is_cold_turn = self._ctx is not None and self._ctx.turn == 1
+            if exec_elapsed_s > 0 and not is_cold_turn:
                 self.ema_exec_s = (
                     exec_elapsed_s
                     if self.ema_exec_s is None
