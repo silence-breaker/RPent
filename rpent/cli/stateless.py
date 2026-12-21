@@ -39,6 +39,7 @@ DEFAULT_CODEX_STREAM_MAX_RETRIES = 0
 STATELESS_BACKENDS = ("codex", "api", "stream")
 _API_LIKE_BACKENDS = frozenset({"api", "stream"})
 STATELESS_TOOL_CHOICES = ("auto", "required", "python")
+DUPLEX_PIPELINE_MODES = ("adaptive", "strict")
 
 
 def _flag_was_passed(argv: Sequence[str], flag: str) -> bool:
@@ -87,6 +88,24 @@ def add_stateless_cli_args(parser: argparse.ArgumentParser) -> None:
         help=(
             "Override tool_choice for --planner stateless --stateless-backend api "
             "(auto, required, or python). Defaults to auto for Qwen models and python otherwise."
+        ),
+    )
+    parser.add_argument(
+        "--duplex-pipeline",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help=(
+            "Enable or disable inter-turn speculative pre-triggering for "
+            "--stateless-backend stream (default: enabled)."
+        ),
+    )
+    parser.add_argument(
+        "--duplex-pipeline-mode",
+        choices=DUPLEX_PIPELINE_MODES,
+        default="adaptive",
+        help=(
+            "Validation mode for inter-turn speculative turns under "
+            "--stateless-backend stream: adaptive (default) or strict."
         ),
     )
     parser.add_argument(
@@ -297,6 +316,9 @@ _STATELESS_ONLY_FLAGS = (
     "--observer-mid-act-min-steps",
     "--observer-mid-act-confirm-count",
     "--observer-planning-poll-interval-s",
+    "--duplex-pipeline",
+    "--no-duplex-pipeline",
+    "--duplex-pipeline-mode",
 )
 
 
@@ -402,6 +424,18 @@ def validate_stateless_args(
     ):
         raise ValueError(
             "--stateless-tool-choice requires --stateless-backend api/stream"
+        )
+    if (
+        argv is not None
+        and (
+            _flag_was_passed(argv, "--duplex-pipeline")
+            or _flag_was_passed(argv, "--no-duplex-pipeline")
+            or _flag_was_passed(argv, "--duplex-pipeline-mode")
+        )
+        and backend != "stream"
+    ):
+        raise ValueError(
+            "--duplex-pipeline/--duplex-pipeline-mode require --stateless-backend stream"
         )
     if (
         argv is not None

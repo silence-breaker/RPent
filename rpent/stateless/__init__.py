@@ -59,6 +59,8 @@ from rpent.stateless.contracts import (
 from rpent.stateless.duplex_stream import (
     DuplexExecutionResult,
     DuplexTurnExecutor,
+    InterTurnSpeculator,
+    SpeculativeTurnHandle,
     StreamingApiStatelessBackend,
 )
 from rpent.stateless.feedback_layout import (

@@ -338,6 +338,8 @@ def build_planner(
     max_cells: int = 120,
     max_input_tokens: int = 300_000,
     stateless_tool_choice: str | None = None,
+    duplex_pipeline: bool = True,
+    duplex_pipeline_mode: str = "adaptive",
     turn_retries: int = 3,
     capacity_fast_retries: int | None = None,
     turn_retry_backoff_s: float = 30.0,
@@ -550,6 +552,8 @@ def build_planner(
             async_observer=observer_instance,
             auto_bind_observer=async_observer,
             inference_context=inference_context,
+            duplex_pipeline=duplex_pipeline,
+            duplex_pipeline_mode=duplex_pipeline_mode,
         )
     if planner_type == "claude_code":
         from rpent.planner.claude_code import ClaudeCodePlanner

@@ -145,7 +145,19 @@ class RoboPaintPromptBundle(PromptBundle):
         if variant != "system" or self.stateless_full_feedback_layout(v) is None:
             return super().render(variant, variables=variables)
         body, mode = _render_body(v)
-        if v.get("stateless_backend") == "api" or v.get("transport") in {"api", "chat"}:
+        if v.get("stateless_backend") == "stream":
+            body = body.replace(
+                "tools.mcp__rpent__python(code=...)", "python(code=...)"
+            ).replace(
+                "The host executes it only after the model turn ends.",
+                "Complete top-level robo.* statements execute incrementally while you stream; "
+                "prefer sequential top-level calls separated by blank lines over wrapping all "
+                "strokes in one giant top-level loop.",
+            )
+        elif v.get("stateless_backend") == "api" or v.get("transport") in {
+            "api",
+            "chat",
+        }:
             body = body.replace(
                 "tools.mcp__rpent__python(code=...)", "python(code=...)"
             )

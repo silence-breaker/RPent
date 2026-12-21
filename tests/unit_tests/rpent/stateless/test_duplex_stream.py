@@ -514,3 +514,321 @@ def test_duplex_consecutive_turns_no_keepalive_retry(
         pol.close()
         srv.shutdown()
         srv.server_close()
+
+
+def _sse_tool_chunk(code: str, call_id: str) -> bytes:
+    payload = {
+        "choices": [
+            {
+                "delta": {
+                    "tool_calls": [
+                        {
+                            "index": 0,
+                            "id": call_id,
+                            "function": {
+                                "name": "python",
+                                "arguments": json.dumps({"code": code}),
+                            },
+                        }
+                    ]
+                }
+            }
+        ]
+    }
+    return f"data: {json.dumps(payload)}\n\n".encode("utf-8")
+
+
+def test_inter_turn_pipeline_overlaps_multi_act_robopaint_style(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(logging_module, "_output_dir", tmp_path)
+
+    class _SlowRobo(_FakeDuplexRobot):
+        def __init__(self, root: Path) -> None:
+            self.pose_done_times: list[float] = []
+            super().__init__(root)
+
+        @tool(readonly=False)
+        def move_pose(self, xyz: list[float]) -> ToolResult:
+            self.calls.append(f"move_pose:{xyz}")
+            self.move_started.set()
+            time.sleep(0.12)
+            self.pose_done_times.append(time.monotonic())
+            return ToolResult(
+                data={
+                    "result": {"status": "completed", "final_eef_pos": xyz},
+                    "state": {
+                        "observation_id": f"obs_{len(self.calls)}",
+                        "robot": {"eef_pos": xyz},
+                    },
+                }
+            )
+
+    rob = _SlowRobo(tmp_path / "env_pipe")
+    pol = CodePolicyTools(rob, output_dir=tmp_path / "pol_pipe", max_calls=32)
+    req_times: list[float] = []
+    req_lock = threading.Lock()
+    scripts = [
+        "for i in range(2):\n    robo.move_pose(xyz=[0.1 * i, 0.2, 0.9])\n",
+        "for i in range(2):\n    robo.move_pose(xyz=[0.2 + 0.1 * i, 0.2, 0.9])\n",
+        'robo.finish(status="success", summary="pipelined")\n',
+    ]
+
+    class _Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_POST(self) -> None:
+            _ = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+            with req_lock:
+                cur = len(req_times)
+                req_times.append(time.monotonic())
+            code = scripts[min(cur, len(scripts) - 1)]
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            try:
+                if cur >= 1:
+                    time.sleep(0.08)
+                self.wfile.write(_sse_tool_chunk(code, f"pipe_t{cur + 1}"))
+                self.wfile.write(b"data: [DONE]\n\n")
+                self.wfile.flush()
+            except OSError:
+                return
+
+        def log_message(self, format: str, *args: Any) -> None:
+            del format, args
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        be = StreamingApiStatelessBackend(
+            base_url=f"http://127.0.0.1:{srv.server_port}/v1",
+            model_name="RLinf/Lento-1.0-Qwen",
+        )
+        loop = StatelessCodeLoop(
+            backend=be,
+            output_dir=tmp_path / "out_pipe",
+            max_cells=5,
+            duplex_pipeline=True,
+            duplex_pipeline_mode="adaptive",
+        )
+        res = loop.solve(
+            system_prompt="Use the registered `python(code=...)` tool to submit.",
+            user_message="Draw strokes with inter-turn pipelining",
+            toolkit=pol,
+            max_turns=5,
+        )
+        assert res.stop_reason == "finish"
+        assert len(req_times) == 3
+        # Turn 2 must start before Turn 1 finishes its 2nd slow move_pose.
+        assert req_times[1] < rob.pose_done_times[1]
+        # Turn 3 must chain-start before Turn 2 finishes its 2nd slow move_pose.
+        assert req_times[2] < rob.pose_done_times[3]
+        rep = json.loads(
+            (tmp_path / "out_pipe" / "stateless" / "duplex_report.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        pipe = rep["inter_turn_pipeline"]
+        assert pipe["launched"] >= 2
+        assert pipe["committed"] >= 2
+        assert pipe["total_inter_turn_overlap_ms"] > 0
+        assert rep["total_overlap_ms"] >= pipe["total_inter_turn_overlap_ms"]
+        t2 = json.loads(
+            (tmp_path / "out_pipe" / "stateless" / "turn_0002.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        assert t2["duplex"]["inter_turn_speculated"] is True
+        assert t2["duplex"]["inter_turn_overlap_ms"] > 0
+    finally:
+        pol.close()
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_inter_turn_pipeline_discards_on_act_error_and_recovers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(logging_module, "_output_dir", tmp_path)
+
+    class _ErrRobo(_FakeDuplexRobot):
+        @tool(readonly=False)
+        def move_pose(self, xyz: list[float]) -> ToolResult:
+            self.calls.append(f"move_pose:{xyz}")
+            self.move_started.set()
+            time.sleep(0.15)
+            return ToolResult(
+                data={
+                    "result": {"status": "completed", "final_eef_pos": xyz},
+                    "state": {
+                        "observation_id": "obs_after_move",
+                        "robot": {"eef_pos": xyz},
+                    },
+                }
+            )
+
+    rob = _ErrRobo(tmp_path / "env_pipe_err")
+    pol = CodePolicyTools(rob, output_dir=tmp_path / "pol_pipe_err", max_calls=32)
+    req_lock = threading.Lock()
+    req_idx = {"n": 0}
+    spec_started = threading.Event()
+
+    class _Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_POST(self) -> None:
+            _ = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+            with req_lock:
+                cur = req_idx["n"]
+                req_idx["n"] += 1
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            try:
+                if cur == 0:
+                    code = "robo.move_pose(xyz=[0.1, 0.2, 0.3])\n\nrobo.fail_action()\n"
+                    self.wfile.write(_sse_tool_chunk(code, "err_t1"))
+                elif cur == 1:
+                    # Speculative Turn 2: MUST be discarded and NEVER executed!
+                    spec_started.set()
+                    time.sleep(0.05)
+                    code = "robo.move_pose(xyz=[0.9, 0.9, 0.9])\n"
+                    self.wfile.write(_sse_tool_chunk(code, "err_t2_spec"))
+                else:
+                    code = 'robo.finish(status="success", summary="recovered")\n'
+                    self.wfile.write(_sse_tool_chunk(code, "err_t2_real"))
+                self.wfile.write(b"data: [DONE]\n\n")
+                self.wfile.flush()
+            except OSError:
+                return
+
+        def log_message(self, format: str, *args: Any) -> None:
+            del format, args
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        be = StreamingApiStatelessBackend(
+            base_url=f"http://127.0.0.1:{srv.server_port}/v1",
+            model_name="RLinf/Lento-1.0-Qwen",
+        )
+        loop = StatelessCodeLoop(
+            backend=be,
+            output_dir=tmp_path / "out_pipe_err",
+            max_cells=5,
+            duplex_pipeline=True,
+        )
+        res = loop.solve(
+            system_prompt="Use the registered `python(code=...)` tool to submit.",
+            user_message="Discard speculative turn on ACT failure",
+            toolkit=pol,
+            max_turns=5,
+        )
+        assert res.stop_reason == "finish"
+        assert "move_pose:[0.9, 0.9, 0.9]" not in rob.calls
+        assert "fail_action" in rob.calls
+        assert "finish:success" in rob.calls
+        rep = json.loads(
+            (tmp_path / "out_pipe_err" / "stateless" / "duplex_report.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        pipe = rep["inter_turn_pipeline"]
+        assert spec_started.is_set()
+        assert pipe["discarded"] >= 1
+        assert pipe["committed"] == 0
+    finally:
+        pol.close()
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_inter_turn_pipeline_discards_on_finish(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(logging_module, "_output_dir", tmp_path)
+    rob = _FakeDuplexRobot(tmp_path / "env_pipe_fin")
+    pol = CodePolicyTools(rob, output_dir=tmp_path / "pol_pipe_fin", max_calls=32)
+    req_count = {"n": 0}
+
+    class _Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_POST(self) -> None:
+            _ = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+            req_count["n"] += 1
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            code = 'robo.move_pose(xyz=[0.1, 0.2, 0.3])\n\nrobo.finish(status="success", summary="done")\n'
+            self.wfile.write(_sse_tool_chunk(code, "fin_t1"))
+            self.wfile.write(b"data: [DONE]\n\n")
+            self.wfile.flush()
+
+        def log_message(self, format: str, *args: Any) -> None:
+            del format, args
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        be = StreamingApiStatelessBackend(
+            base_url=f"http://127.0.0.1:{srv.server_port}/v1",
+            model_name="RLinf/Lento-1.0-Qwen",
+        )
+        loop = StatelessCodeLoop(
+            backend=be,
+            output_dir=tmp_path / "out_pipe_fin",
+            max_cells=5,
+            duplex_pipeline=True,
+        )
+        res = loop.solve(
+            system_prompt="Use the registered `python(code=...)` tool to submit.",
+            user_message="Finish without speculating next turn",
+            toolkit=pol,
+            max_turns=5,
+        )
+        assert res.stop_reason == "finish"
+        assert req_count["n"] == 1
+        rep = json.loads(
+            (tmp_path / "out_pipe_fin" / "stateless" / "duplex_report.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        assert rep["inter_turn_pipeline"]["launched"] == 0
+    finally:
+        pol.close()
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_robopaint_stream_prompt_mentions_incremental_execution() -> None:
+    from robots.robopaint.lento.prompts import RoboPaintPromptBundle
+
+    bundle = RoboPaintPromptBundle(prompts={})
+    stream_text = bundle.render(
+        "system",
+        variables={
+            "policy_mode": "code",
+            "planner": "stateless",
+            "stateless_backend": "stream",
+            "transport": "api",
+        },
+    )
+    assert "The host executes it only after the model turn ends." not in stream_text
+    assert "execute incrementally" in stream_text
+    assert "python(code=...)" in stream_text
+
+    api_text = bundle.render(
+        "system",
+        variables={
+            "policy_mode": "code",
+            "planner": "stateless",
+            "stateless_backend": "api",
+            "transport": "api",
+        },
+    )
+    assert "The host executes it only after the model turn ends." in api_text
