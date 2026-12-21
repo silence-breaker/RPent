@@ -20,7 +20,6 @@ import ast
 import io
 import json
 import keyword
-import re
 import tokenize
 from dataclasses import dataclass
 
@@ -38,12 +37,6 @@ _XML_ENVELOPE_TAGS = frozenset(
 _THINK_OPEN = "<think>"
 _THINK_CLOSE = "</think>"
 _INTERRUPT_TAG = "<interrupt>"
-_PREFETCH_RE = re.compile(
-    r"robo\.(segment|ground|locate)\(\s*"
-    r"(?:(?:prompt|query|target)\s*=\s*)?(['\"])([^'\"\n]{2,120})\2"
-    r"(?:[^()\n]{0,80}?camera\s*=\s*(['\"])([A-Za-z0-9_]+)\4)?"
-    r"[^()\n]{0,80}\)"
-)
 _COMPOUND = (
     ast.If,
     ast.For,
@@ -69,22 +62,12 @@ class ParsedStatement:
     done_t: float | None = None
 
 
-@dataclass(frozen=True)
-class PrefetchHint:
-    """Speculative read-only perception hint detected inside streamed code."""
-
-    method: str
-    prompt: str
-    camera: str | None = None
-
-
 class IncrementalStatementParser:
     """Emit complete top-level Python statements from streaming LLM text deltas.
 
     Strips ``<think>...</think>`` reasoning blocks and Qwen XML ``python(code)``
     envelope tags, latches ``<interrupt>`` control tags across arbitrary chunk
-    boundaries, preserves Python ``<`` comparisons, and extracts deduplicated
-    speculative ``PrefetchHint`` events for ``robo.segment/ground/locate``.
+    boundaries, and preserves Python ``<`` comparisons.
     """
 
     def __init__(self) -> None:
@@ -98,10 +81,6 @@ class IncrementalStatementParser:
         self._interrupt_pending = False
         self._tag_buf = ""
         self._thinking_chunks: list[str] = []
-        self._prefetch_text = ""
-        self._prefetch_pos = 0
-        self._seen_prefetch: set[tuple[str, str | None, str]] = set()
-        self._pending_hints: list[PrefetchHint] = []
         self._idx = 0
 
     @property
@@ -124,14 +103,6 @@ class IncrementalStatementParser:
         self._interrupt_pending = False
         return True
 
-    def drain_prefetch_hints(self) -> list[PrefetchHint]:
-        """Return and clear newly detected speculative perception hints."""
-        if not self._pending_hints:
-            return []
-        hints = list(self._pending_hints)
-        self._pending_hints.clear()
-        return hints
-
     def feed(self, delta: str, *, now: float | None = None) -> list[ParsedStatement]:
         """Feed an incremental text delta and return newly completed statements."""
         if not delta:
@@ -139,7 +110,6 @@ class IncrementalStatementParser:
         visible = self._filter_control_tags(delta)
         if not visible:
             return []
-        self._scan_prefetch_hints(visible)
         out: list[ParsedStatement] = []
         for ch in visible:
             self._buf += ch
@@ -163,7 +133,6 @@ class IncrementalStatementParser:
         out: list[ParsedStatement] = []
         if self._buf:
             tail, self._buf = self._buf + "\n", ""
-            self._scan_prefetch_hints(tail)
             out.extend(self._process(tail, now))
         if self._held is not None:
             out.extend(self._pop_held(now))
@@ -220,21 +189,6 @@ class IncrementalStatementParser:
             else:
                 out.append(ch)
         return "".join(out)
-
-    def _scan_prefetch_hints(self, text: str) -> None:
-        self._prefetch_text += text
-        scan_start = max(0, self._prefetch_pos - 220)
-        for match in _PREFETCH_RE.finditer(self._prefetch_text, scan_start):
-            method = match.group(1)
-            prompt = match.group(3).strip()
-            camera = match.group(5) or None
-            key = (method, camera, prompt)
-            if prompt and key not in self._seen_prefetch:
-                self._seen_prefetch.add(key)
-                self._pending_hints.append(
-                    PrefetchHint(method=method, prompt=prompt, camera=camera)
-                )
-        self._prefetch_pos = len(self._prefetch_text)
 
     # ------------------------------------------------------------------
     # Incremental AST statement framing

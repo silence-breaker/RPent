@@ -59,6 +59,8 @@ from rpent.stateless.contracts import (
 from rpent.stateless.duplex_stream import (
     DuplexExecutionResult,
     DuplexTurnExecutor,
+    InterTurnSpeculator,
+    SpeculativeTurnHandle,
     StreamingApiStatelessBackend,
 )
 from rpent.stateless.feedback_layout import (
@@ -122,6 +124,7 @@ __all__ = [
     "HISTORY_FIRST_INPUT_GUIDANCE",
     "HISTORY_INPUT_GUIDANCE",
     "HISTORY_INPUT_POLICY",
+    "InterTurnSpeculator",
     "LEGACY_HISTORY_INPUT_GUIDANCE",
     "MAP_INPUT_GUIDANCE",
     "MAP_INPUT_POLICY",
@@ -133,6 +136,7 @@ __all__ = [
     "PYTHON_TOOL_SCHEMA",
     "RELATION_COLUMNS",
     "SUPPORTED_FULL_FEEDBACK_LAYOUTS",
+    "SpeculativeTurnHandle",
     "StatelessBackend",
     "StatelessCodeLoop",
     "StatelessLimits",

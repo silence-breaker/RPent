@@ -400,6 +400,7 @@ class StatelessCodeLoop(Planner):
         inference_context: InferenceContext | None = None,
         evict_on_turn_end: bool = True,
         auto_bind_observer: bool = True,
+        duplex_pipeline: str = "off",
     ) -> None:
         if (
             full_feedback_layout is not None
@@ -408,6 +409,8 @@ class StatelessCodeLoop(Planner):
             raise ValueError(
                 f"unsupported full_feedback_layout: {full_feedback_layout!r}"
             )
+        if duplex_pipeline not in {"off", "adaptive", "strict"}:
+            raise ValueError(f"unsupported duplex_pipeline: {duplex_pipeline!r}")
         if max_cells is not None and (type(max_cells) is not int or max_cells < 1):
             raise ValueError("max_cells must be a positive integer or None")
         if type(max_input_tokens) is not int or max_input_tokens < 1:
@@ -463,6 +466,7 @@ class StatelessCodeLoop(Planner):
         self.full_feedback_layout = full_feedback_layout
         self.inference_context = inference_context
         self.evict_on_turn_end = bool(evict_on_turn_end)
+        self.duplex_pipeline = duplex_pipeline
         self._standalone_evict_supported: bool | None = None
         if (
             async_observer is None
@@ -618,6 +622,16 @@ class StatelessCodeLoop(Planner):
             dashboard_interaction=dashboard_interaction,
         )
 
+        observer_on_act_completed: (
+            Callable[
+                [
+                    dict[str, Any],
+                    Callable[[], tuple[list[dict[str, Any]], list[bytes]]],
+                ],
+                None,
+            ]
+            | None
+        ) = None
         if self.async_observer is not None:
             self.async_observer.set_output_dir(self.output_dir)
 
@@ -748,7 +762,7 @@ class StatelessCodeLoop(Planner):
                 on_planner_interrupt=_on_planner_interrupt,
                 on_capture_live_images=toolkit.capture_live_observation_images,
             )
-            toolkit.set_act_completed_hook(_on_act_completed)
+            observer_on_act_completed = _on_act_completed
             toolkit.set_act_step_hooks(
                 on_act_started=_on_act_started,
                 on_act_step=_on_act_step,
@@ -792,12 +806,39 @@ class StatelessCodeLoop(Planner):
         duplex_stmts = 0
         duplex_coalesced = 0
         duplex_aborts = 0
-        duplex_prefetch = 0
+        speculator: Any = None
+        last_turn_exec_done_t = 0.0
+        last_turn_cell_meta: dict[str, Any] | None = None
+        last_turn_cell_calls: list[dict[str, Any]] = []
+        last_turn_verdict: dict[str, Any] | None = None
+        last_turn_execution_certain = True
         if duplex_enabled:
-            from rpent.stateless.duplex_stream import DuplexTurnExecutor
+            from rpent.stateless.duplex_executor import DuplexTurnExecutor
+            from rpent.stateless.duplex_pipeline import InterTurnSpeculator
 
             duplex_executor = DuplexTurnExecutor(toolkit, stop_event=stop_event)
             duplex_clock = SessionClock()
+            if self.duplex_pipeline != "off" and callable(
+                getattr(self.backend, "start_speculative_turn", None)
+            ):
+                speculator = InterTurnSpeculator(
+                    self.backend,
+                    mode=self.duplex_pipeline,
+                    format_image_label=_format_camera_label,
+                )
+
+        if observer_on_act_completed is not None or speculator is not None:
+
+            def _chained_on_act_completed(
+                entry: dict[str, Any],
+                provide_images: Callable[[], tuple[list[dict[str, Any]], list[bytes]]],
+            ) -> None:
+                if observer_on_act_completed is not None:
+                    observer_on_act_completed(entry, provide_images)
+                if speculator is not None:
+                    speculator.on_act_completed(entry, provide_images)
+
+            toolkit.set_act_completed_hook(_chained_on_act_completed)
 
         try:
             for turn in range(1, effective_max_cells + 1):
@@ -1049,9 +1090,120 @@ class StatelessCodeLoop(Planner):
                         error="no submission attempt executed",
                     )
                     duplex_exec: Any = None
+                    inter_turn_speculated = False
+                    inter_turn_overlap_ms = 0.0
                     frame_t = duplex_clock.now() if duplex_clock is not None else 0.0
                     cancelled_at_attempt = False
                     attempt_index = 0
+
+                    def _build_spec_prompt(
+                        obs_s: dict[str, Any],
+                        imgs: list[TurnImage],
+                        tentative_cell: dict[str, Any],
+                    ) -> str:
+                        _, rendered, _ = build_fitted_turn_context(
+                            state=_state_with_measurements_cutoff(
+                                obs_s, stale_measurements_cutoff
+                            ),
+                            limits=limits,
+                            namespace_epoch=toolkit.namespace_epoch,
+                            cell_records=[*cell_records, tentative_cell],
+                            observer_alerts=active_observer_alerts or None,
+                            system_prompt=effective_system_prompt,
+                            image_count=len(imgs),
+                            target_input_tokens=self._compaction_target_tokens(
+                                discovered_max_context=discovered_max_context
+                            ),
+                            full_feedback_layout=self.full_feedback_layout,
+                            ensure_ascii=(self.backend.transport_name == "api"),
+                            min_omitted_cells=compaction_start_idx,
+                        )
+                        check_input_budget(
+                            self.max_input_tokens,
+                            effective_system_prompt,
+                            rendered,
+                            *(
+                                img.label
+                                for img in imgs
+                                if not getattr(self.backend, "no_images", False)
+                            ),
+                        )
+                        return rendered
+
+                    def _begin_speculator(timeout_val: float | None) -> None:
+                        if speculator is None or duplex_clock is None:
+                            return
+                        speculator.begin_turn(
+                            turn=turn,
+                            cell_index=cells_executed + 1,
+                            base_state=obs_state,
+                            base_images=turn_images,
+                            system_prompt=effective_system_prompt,
+                            active_alerts_count=len(active_observer_alerts),
+                            build_prompt=_build_spec_prompt,
+                            clock=duplex_clock,
+                            can_speculate=(
+                                turn < effective_max_cells and not stop_event.is_set()
+                            ),
+                            attempt_timeout_s=timeout_val,
+                        )
+
+                    def _finish_speculator(
+                        res_obj: BackendTurnResult, exec_obj: Any
+                    ) -> None:
+                        if speculator is None:
+                            return
+                        plan_s = (
+                            max(
+                                0.0,
+                                exec_obj.overlap_span.stream_done_t
+                                - exec_obj.overlap_span.request_t,
+                            )
+                            if exec_obj is not None
+                            else res_obj.elapsed_s
+                        )
+                        meta_ex = exec_obj.cell_meta if exec_obj is not None else {}
+                        aborted_turn = bool(
+                            res_obj.status != "completed"
+                            or (exec_obj is not None and exec_obj.stream_aborted)
+                            or meta_ex.get("exception") is not None
+                            or any(
+                                bool(meta_ex.get(k))
+                                for k in (
+                                    "interrupted",
+                                    "timed_out",
+                                    "observer_interrupted",
+                                    "namespace_reset",
+                                )
+                            )
+                        )
+                        speculator.finish_turn_exec(
+                            plan_elapsed_s=plan_s,
+                            exec_elapsed_s=exec_obj.exec_elapsed_s
+                            if exec_obj is not None
+                            else 0.0,
+                            aborted=aborted_turn,
+                            verdict=exec_obj.verdict if exec_obj is not None else None,
+                        )
+
+                    spec_handle: Any = None
+                    spec_overlap_ms = 0.0
+                    if (
+                        speculator is not None
+                        and turn > 1
+                        and observer_replan_idx == 0
+                        and context_overflow_retries == 0
+                        and not stop_event.is_set()
+                    ):
+                        spec_handle, spec_overlap_ms, _ = speculator.pop_and_validate(
+                            current_alerts_count=len(active_observer_alerts),
+                            turn_k_cell_meta=last_turn_cell_meta,
+                            turn_k_cell_calls=last_turn_cell_calls,
+                            turn_k_verdict=last_turn_verdict,
+                            turn_k_execution_certain=last_turn_execution_certain,
+                            turn_k_exec_done_t=last_turn_exec_done_t,
+                        )
+
                     while True:
                         attempt_index += 1
                         if stop_event.is_set():
@@ -1089,12 +1241,18 @@ class StatelessCodeLoop(Planner):
 
                         attempt_started = time.monotonic()
                         duplex_exec = None
+                        active_spec, spec_handle = spec_handle, None
                         try:
                             if duplex_enabled:
                                 predicted_duplex_cell = toolkit.current_cell + 1
                                 if self.async_observer is not None:
+                                    obs_imgs = (
+                                        active_spec.images
+                                        if active_spec is not None
+                                        else turn_images
+                                    )
                                     ref_images = (
-                                        _select_observer_reference_images(turn_images)
+                                        _select_observer_reference_images(obs_imgs)
                                         if (
                                             not self.no_images
                                             and self.async_observer.config.include_images
@@ -1106,30 +1264,61 @@ class StatelessCodeLoop(Planner):
                                         "",
                                         reference_images=ref_images,
                                     )
+                                _begin_speculator(attempt_timeout_s)
+                                on_done = (
+                                    speculator.on_stream_done
+                                    if speculator is not None
+                                    else None
+                                )
                                 try:
-                                    turn_result, duplex_exec = (
-                                        self.backend.submit_and_execute_turn(
-                                            turn=turn,
-                                            next_cell_index=cells_executed + 1,
-                                            system_prompt=effective_system_prompt,
-                                            user_text=user_text,
-                                            images=turn_images,
-                                            timeout_s=attempt_timeout_s,
+                                    if active_spec is not None:
+                                        turn_result, duplex_exec = active_spec.commit(
                                             executor=duplex_executor,
                                             clock=duplex_clock,
                                             timings=duplex_timings,
-                                            frame_t=frame_t,
+                                            on_stream_done=on_done,
                                         )
-                                    )
+                                    else:
+                                        turn_result, duplex_exec = (
+                                            self.backend.submit_and_execute_turn(
+                                                turn=turn,
+                                                next_cell_index=cells_executed + 1,
+                                                system_prompt=effective_system_prompt,
+                                                user_text=user_text,
+                                                images=turn_images,
+                                                timeout_s=attempt_timeout_s,
+                                                executor=duplex_executor,
+                                                clock=duplex_clock,
+                                                timings=duplex_timings,
+                                                frame_t=frame_t,
+                                                on_stream_done=on_done,
+                                            )
+                                        )
                                 finally:
                                     if self.async_observer is not None:
                                         self.async_observer.end_cell(
                                             predicted_duplex_cell
                                         )
+                                _finish_speculator(turn_result, duplex_exec)
+                                if active_spec is not None:
+                                    ran_any = (
+                                        duplex_exec is not None
+                                        and duplex_exec.statements_executed > 0
+                                    )
+                                    if (
+                                        turn_result.status != "completed"
+                                        and not ran_any
+                                        and not stop_event.is_set()
+                                    ):
+                                        attempt_index -= 1
+                                        continue
+                                    inter_turn_speculated = True
+                                    inter_turn_overlap_ms = spec_overlap_ms
+                                    user_text = active_spec.user_text
+                                    turn_images = list(active_spec.images)
                                 if duplex_exec is not None:
                                     duplex_stmts += duplex_exec.statements_executed
                                     duplex_coalesced += duplex_exec.coalesced_statements
-                                    duplex_prefetch += duplex_exec.prefetch_hints
                                     if duplex_exec.stream_aborted:
                                         duplex_aborts += 1
                                     if duplex_exec.statements_executed > 0:
@@ -1788,7 +1977,10 @@ class StatelessCodeLoop(Planner):
                                     "statements_executed": duplex_exec.statements_executed,
                                     "coalesced_statements": duplex_exec.coalesced_statements,
                                     "stream_aborted": duplex_exec.stream_aborted,
-                                    "prefetch_hints": duplex_exec.prefetch_hints,
+                                    "inter_turn_speculated": inter_turn_speculated,
+                                    "inter_turn_overlap_ms": round(
+                                        inter_turn_overlap_ms, 2
+                                    ),
                                     "overlap_saved_ms": round(
                                         (
                                             duplex_exec.overlap_span.overlap_saved_s
@@ -1808,6 +2000,19 @@ class StatelessCodeLoop(Planner):
                         "elapsed_s": round(time.monotonic() - turn_started, 4),
                     },
                 )
+
+                last_turn_exec_done_t = (
+                    duplex_exec.overlap_span.last_exec_done_t
+                    if (
+                        duplex_exec is not None
+                        and duplex_exec.overlap_span.last_exec_done_t is not None
+                    )
+                    else (duplex_clock.now() if duplex_clock is not None else 0.0)
+                )
+                last_turn_cell_meta = dict(cell_meta)
+                last_turn_cell_calls = list(cell_calls)
+                last_turn_verdict = dict(verdict) if verdict is not None else None
+                last_turn_execution_certain = execution_certain
 
                 if worker_cancelled or host_cancelled:
                     stop_reason = "cancelled"
@@ -1839,6 +2044,14 @@ class StatelessCodeLoop(Planner):
             if watcher_thread is not None:
                 watcher_thread.join(timeout=1.0)
             duplex_summary: dict[str, Any] | None = None
+            inter_turn_stats: dict[str, Any] | None = None
+            if speculator is not None:
+                try:
+                    speculator.close()
+                    inter_turn_stats = speculator.stats()
+                except Exception:
+                    cleanup_complete = False
+                    logger.exception("Failed to close inter-turn speculator")
             if duplex_executor is not None:
                 try:
                     duplex_executor.close()
@@ -1848,13 +2061,25 @@ class StatelessCodeLoop(Planner):
                 write_timings_jsonl(
                     self.output_dir / "duplex_timings.jsonl", duplex_timings
                 )
+                overlap_summary = summarize_turn_overlap(duplex_spans)
+                intra_ms = float(overlap_summary.get("total_overlap_saved_ms") or 0.0)
+                inter_ms = (
+                    float(inter_turn_stats.get("total_inter_turn_overlap_ms") or 0.0)
+                    if inter_turn_stats is not None
+                    else 0.0
+                )
                 duplex_summary = {
                     "statements_executed": duplex_stmts,
                     "coalesced_statements": duplex_coalesced,
                     "stream_aborts": duplex_aborts,
-                    "prefetch_hints": duplex_prefetch,
                     "clocks": summarize_clocks(duplex_timings),
-                    "overlap": summarize_turn_overlap(duplex_spans),
+                    "overlap": overlap_summary,
+                    **(
+                        {"inter_turn_pipeline": inter_turn_stats}
+                        if inter_turn_stats is not None
+                        else {}
+                    ),
+                    "total_overlap_ms": round(intra_ms + inter_ms, 2),
                 }
                 (self.output_dir / "duplex_report.json").write_text(
                     json.dumps(duplex_summary, ensure_ascii=False, indent=2) + "\n",

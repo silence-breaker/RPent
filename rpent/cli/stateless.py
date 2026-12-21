@@ -39,6 +39,7 @@ DEFAULT_CODEX_STREAM_MAX_RETRIES = 0
 STATELESS_BACKENDS = ("codex", "api", "stream")
 _API_LIKE_BACKENDS = frozenset({"api", "stream"})
 STATELESS_TOOL_CHOICES = ("auto", "required", "python")
+DUPLEX_PIPELINE_MODES = ("off", "adaptive", "strict")
 
 
 def _flag_was_passed(argv: Sequence[str], flag: str) -> bool:
@@ -87,6 +88,15 @@ def add_stateless_cli_args(parser: argparse.ArgumentParser) -> None:
         help=(
             "Override tool_choice for --planner stateless --stateless-backend api "
             "(auto, required, or python). Defaults to auto for Qwen models and python otherwise."
+        ),
+    )
+    parser.add_argument(
+        "--duplex-pipeline",
+        choices=DUPLEX_PIPELINE_MODES,
+        default="off",
+        help=(
+            "Inter-turn speculative pre-trigger mode for --stateless-backend stream: "
+            "off (default), adaptive, or strict."
         ),
     )
     parser.add_argument(
@@ -297,6 +307,7 @@ _STATELESS_ONLY_FLAGS = (
     "--observer-mid-act-min-steps",
     "--observer-mid-act-confirm-count",
     "--observer-planning-poll-interval-s",
+    "--duplex-pipeline",
 )
 
 
@@ -403,6 +414,12 @@ def validate_stateless_args(
         raise ValueError(
             "--stateless-tool-choice requires --stateless-backend api/stream"
         )
+    if (
+        argv is not None
+        and _flag_was_passed(argv, "--duplex-pipeline")
+        and backend != "stream"
+    ):
+        raise ValueError("--duplex-pipeline requires --stateless-backend stream")
     if (
         argv is not None
         and _flag_was_passed(argv, "--codex-stream-max-retries")
