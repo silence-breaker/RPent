@@ -96,7 +96,7 @@ def add_stateless_cli_args(parser: argparse.ArgumentParser) -> None:
         default=False,
         help=(
             "Opt-in inter-turn speculative pre-triggering for "
-            "--stateless-backend stream (useful for long-action tasks like RoboPaint; "
+            "--stateless-backend stream (useful for long-action streams; "
             "default: disabled)."
         ),
     )
