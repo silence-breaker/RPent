@@ -1103,7 +1103,9 @@ class StatelessCodeLoop(Planner):
                     cancelled_at_attempt = False
                     attempt_index = 0
 
-                    def _begin_speculator_for_turn(attempt_timeout_val: float | None) -> None:
+                    def _begin_speculator_for_turn(
+                        attempt_timeout_val: float | None,
+                    ) -> None:
                         if speculator is None or duplex_clock is None:
                             return
                         speculator.begin_turn(
@@ -1148,7 +1150,9 @@ class StatelessCodeLoop(Planner):
                             if exec_obj is not None
                             else res_obj.elapsed_s
                         )
-                        exec_s = exec_obj.exec_elapsed_s if exec_obj is not None else 0.0
+                        exec_s = (
+                            exec_obj.exec_elapsed_s if exec_obj is not None else 0.0
+                        )
                         aborted_turn = bool(
                             res_obj.status != "completed"
                             or (

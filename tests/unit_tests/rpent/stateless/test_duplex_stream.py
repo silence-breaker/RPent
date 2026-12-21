@@ -587,7 +587,9 @@ def test_inter_turn_pipeline_overlaps_multi_act_robopaint_style(
             self.send_header("Content-Type", "text/event-stream")
             self.end_headers()
             try:
-                if cur >= 1:
+                if cur == 0:
+                    time.sleep(0.05)
+                else:
                     time.sleep(0.08)
                 self.wfile.write(_sse_tool_chunk(code, f"pipe_t{cur + 1}"))
                 self.wfile.write(b"data: [DONE]\n\n")
@@ -806,9 +808,9 @@ def test_inter_turn_pipeline_discards_on_finish(
 
 
 def test_robopaint_stream_prompt_mentions_incremental_execution() -> None:
-    from robots.robopaint.lento.prompts import RoboPaintPromptBundle
+    from robots.robopaint.lento.prompts import build_robopaint_prompt_bundle
 
-    bundle = RoboPaintPromptBundle(prompts={})
+    bundle = build_robopaint_prompt_bundle()
     stream_text = bundle.render(
         "system",
         variables={

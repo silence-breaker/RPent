@@ -739,10 +739,12 @@ class StreamingApiStatelessBackend:
                     _dispatch_stmts(tail, flush=True)
         except Exception as exc:
             stream_done_t = clock.now()
-            if self._cancel_event.is_set() or abort_ev.is_set():
+            if self._cancel_event.is_set():
                 stream_aborted = True
                 status = "cancelled"
                 error_text = "cancelled"
+            elif abort_ev.is_set():
+                stream_aborted = True
             else:
                 status = "error"
                 error_text = f"{type(exc).__name__}: {exc}"
@@ -757,7 +759,9 @@ class StreamingApiStatelessBackend:
                 self._active_aborts.discard(abort_ev)
 
         code = _resolve_final_code(raw_args_parts, dispatched_sources)
-        if status == "completed" and (self._cancel_event.is_set() or stream_aborted):
+        if status == "completed" and (
+            self._cancel_event.is_set() or (stream_aborted and code is None)
+        ):
             status = "cancelled"
             error_text = "cancelled"
         if status == "completed" and code is None:
@@ -997,7 +1001,11 @@ class SpeculativeTurnHandle:
             )
             with self._lock:
                 self._outcome = outcome
-                cb = self._on_stream_done if self._committed and not self._cancelled else None
+                cb = (
+                    self._on_stream_done
+                    if self._committed and not self._cancelled
+                    else None
+                )
                 self._on_stream_done = None
             if cb is not None:
                 try:
@@ -1260,6 +1268,7 @@ class InterTurnSpeculator:
                 self._taint_reason = "act_error"
                 pending, self._pending = self._pending, None
                 timer, self._timer = self._timer, None
+                should_store = False
             else:
                 pending = None
                 timer = None
@@ -1311,7 +1320,9 @@ class InterTurnSpeculator:
                         for i, png in enumerate(pngs)
                     ]
                 except Exception:
-                    logger.debug("speculative snapshot image fetch failed", exc_info=True)
+                    logger.debug(
+                        "speculative snapshot image fetch failed", exc_info=True
+                    )
             with self._lock:
                 if not self._triggered and not self._turn_tainted:
                     self._latest_state = dict(state)
@@ -1442,7 +1453,8 @@ class InterTurnSpeculator:
     def _compute_lead_wait_s(self) -> float:
         if self.ema_plan_s is None or self.ema_exec_s is None:
             return 0.0
-        return max(0.0, self.ema_exec_s - self.ema_plan_s)
+        raw = max(0.0, self.ema_exec_s - 1.25 * self.ema_plan_s)
+        return min(raw, 0.8 * self.ema_exec_s)
 
     def _cancel_timer(self) -> None:
         with self._lock:
