@@ -30,7 +30,10 @@ from rpent.utils.streaming import ParsedStatement
 from rpent.utils.telemetry import ActionTiming, SessionClock
 
 if TYPE_CHECKING:
-    from rpent.stateless.duplex_stream import StreamingApiStatelessBackend, _StreamOutcome
+    from rpent.stateless.duplex_stream import (
+        StreamingApiStatelessBackend,
+        _StreamOutcome,
+    )
 
 logger = get_logger("stateless.duplex_pipeline")
 

@@ -105,7 +105,11 @@ class StreamingApiStatelessBackend:
             raise ValueError(f"unsupported reasoning effort: {reasoning_effort}")
         if max_tokens < 1 or not math.isfinite(timeout_s) or timeout_s <= 0:
             raise ValueError("max_tokens and timeout_s must be positive")
-        if tool_choice is not None and tool_choice not in {"auto", "required", "python"}:
+        if tool_choice is not None and tool_choice not in {
+            "auto",
+            "required",
+            "python",
+        }:
             raise ValueError(
                 f"unsupported tool_choice {tool_choice!r}; expected 'auto', 'required', or 'python'"
             )
@@ -343,7 +347,13 @@ class StreamingApiStatelessBackend:
                 self._close_conn(conn)
                 overflow = _parse_context_length_error(detail)
                 status, error_text = "error", f"HTTP {resp.status}: {detail}"
-                retryable = overflow is None and resp.status in {429, 500, 502, 503, 504}
+                retryable = overflow is None and resp.status in {
+                    429,
+                    500,
+                    502,
+                    503,
+                    504,
+                }
                 if overflow is not None:
                     error_meta.update(overflow)
             elif resp is not None:
@@ -471,7 +481,9 @@ class StreamingApiStatelessBackend:
                 obj = json.loads(payload)
             except json.JSONDecodeError:
                 continue
-            st.ingest(obj, clock.now(), headers_t, abort_ev, self._cancel_event, dispatch_fn)
+            st.ingest(
+                obj, clock.now(), headers_t, abort_ev, self._cancel_event, dispatch_fn
+            )
 
     def _build_body(
         self, system_prompt: str, user_text: str, images: Sequence[TurnImage]
@@ -526,7 +538,13 @@ class StreamingApiStatelessBackend:
             extra["chat_template_kwargs"] = {"enable_thinking": False}
         body.update(extra)
         if ov is not None:
-            for key in ("temperature", "top_p", "presence_penalty", "seed", "parallel_tool_calls"):
+            for key in (
+                "temperature",
+                "top_p",
+                "presence_penalty",
+                "seed",
+                "parallel_tool_calls",
+            ):
                 if (val := getattr(ov, key)) is not None:
                     body[key] = val
         return body
@@ -568,7 +586,12 @@ class _StreamOutcome:
 
 class _SseParseState:
     def __init__(
-        self, *, turn: int, frame_t: float, req_t: float, coalescer: StatementCoalescer | None
+        self,
+        *,
+        turn: int,
+        frame_t: float,
+        req_t: float,
+        coalescer: StatementCoalescer | None,
     ) -> None:
         self.turn, self.frame_t, self.req_t = turn, frame_t, req_t
         self.parser = IncrementalStatementParser()
@@ -797,7 +820,11 @@ def _split_xml_tool(
             if start_idx == -1:
                 max_k = min(len(_XML_OPEN_TAG) - 1, len(data) - pos)
                 tail_hold = next(
-                    (k for k in range(max_k, 0, -1) if _XML_OPEN_TAG.startswith(data[-k:])),
+                    (
+                        k
+                        for k in range(max_k, 0, -1)
+                        if _XML_OPEN_TAG.startswith(data[-k:])
+                    ),
                     0,
                 )
                 if tail_hold:

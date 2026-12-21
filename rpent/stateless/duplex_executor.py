@@ -179,7 +179,12 @@ class DuplexTurnExecutor:
         if isinstance(ltr, Mapping):
             state.last_tool_result = dict(ltr)
 
-        for key in ("interrupted", "timed_out", "observer_interrupted", "namespace_reset"):
+        for key in (
+            "interrupted",
+            "timed_out",
+            "observer_interrupted",
+            "namespace_reset",
+        ):
             if last_meta.get(key, False):
                 setattr(state, key, True)
 

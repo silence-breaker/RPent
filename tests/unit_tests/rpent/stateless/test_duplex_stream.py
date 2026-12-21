@@ -17,7 +17,11 @@ from typing import Any
 
 import pytest
 
-from rpent.cli.stateless import apply_stateless_cli_defaults, validate_stateless_args
+from rpent.cli.stateless import (
+    add_stateless_cli_args,
+    apply_stateless_cli_defaults,
+    validate_stateless_args,
+)
 from rpent.code_policy.toolkit import CodePolicyTools
 from rpent.dashboard.events import NullDashboardEventSink
 from rpent.prompt.stateless_code import (
@@ -112,19 +116,25 @@ class _FakeDuplexRobot(Toolkit):
             }
         )
 
-    def get_env_state(self, *, command: Any, result: Any, elapsed_s: float) -> ToolResult:
+    def get_env_state(
+        self, *, command: Any, result: Any, elapsed_s: float
+    ) -> ToolResult:
         del command, elapsed_s
         return ToolResult(data=result)
 
 
-def _sse_tool_chunk(args_fragment: str, *, call_id: str | None = None, name: str | None = None) -> bytes:
+def _sse_tool_chunk(
+    args_fragment: str, *, call_id: str | None = None, name: str | None = None
+) -> bytes:
     fn: dict[str, Any] = {"arguments": args_fragment}
     if name is not None:
         fn["name"] = name
     tc: dict[str, Any] = {"index": 0, "function": fn}
     if call_id is not None:
         tc["id"] = call_id
-    return f"data: {json.dumps({'choices': [{'delta': {'tool_calls': [tc]}}]})}\n\n".encode("utf-8")
+    return f"data: {json.dumps({'choices': [{'delta': {'tool_calls': [tc]}}]})}\n\n".encode(
+        "utf-8"
+    )
 
 
 def _sse_code_chunk(code: str, call_id: str) -> bytes:
@@ -161,7 +171,9 @@ def _sse_server(
         srv.server_close()
 
 
-def _send_sse_headers(handler: BaseHTTPRequestHandler, *, chunked: bool = False) -> None:
+def _send_sse_headers(
+    handler: BaseHTTPRequestHandler, *, chunked: bool = False
+) -> None:
     handler.send_response(200)
     handler.send_header("Content-Type", "text/event-stream")
     if chunked:
@@ -258,7 +270,9 @@ def test_duplex_stateless_loop_overlaps_execution_and_preserves_history(
         overlap_confirmed["ok"] = rob_ref[0].move_started.wait(timeout=3.0)
         time.sleep(0.08)
         h.wfile.write(
-            _sse_tool_chunk('robo.finish(status=\\"success\\", summary=\\"duplex\\")\\n"}')
+            _sse_tool_chunk(
+                'robo.finish(status=\\"success\\", summary=\\"duplex\\")\\n"}'
+            )
         )
         usage = {
             "choices": [],
@@ -280,7 +294,9 @@ def test_duplex_stateless_loop_overlaps_execution_and_preserves_history(
             be = StreamingApiStatelessBackend(
                 base_url=url, model_name="RLinf/Lento-1.0-Qwen"
             )
-            loop = StatelessCodeLoop(backend=be, output_dir=tmp_path / "out", max_cells=4)
+            loop = StatelessCodeLoop(
+                backend=be, output_dir=tmp_path / "out", max_cells=4
+            )
             assert loop.duplex_pipeline is False
             res = loop.solve(
                 system_prompt=_SYS,
@@ -290,13 +306,19 @@ def test_duplex_stateless_loop_overlaps_execution_and_preserves_history(
             )
         assert overlap_confirmed["ok"] is True
         assert res.stop_reason == "finish"
-        assert res.finish_result is not None and res.finish_result["status"] == "success"
+        assert (
+            res.finish_result is not None and res.finish_result["status"] == "success"
+        )
         assert rob.calls == ["move_pose:[0.1, 0.2, 0.9]", "finish:success"]
-        rep = json.loads((tmp_path / "out" / "stateless" / "duplex_report.json").read_text("utf-8"))
+        rep = json.loads(
+            (tmp_path / "out" / "stateless" / "duplex_report.json").read_text("utf-8")
+        )
         assert rep["statements_executed"] == 2
         assert rep["coalesced_statements"] == 1
         assert rep["overlap"]["total_overlap_saved_ms"] > 0
-        t1 = json.loads((tmp_path / "out" / "stateless" / "turn_0001.json").read_text("utf-8"))
+        t1 = json.loads(
+            (tmp_path / "out" / "stateless" / "turn_0001.json").read_text("utf-8")
+        )
         assert t1["execution"]["cell_id"] == "cell_000001"
         assert t1["execution"]["primitive_call_count"] == 2
         assert "x = 0.1" in t1["code"] and "robo.finish" in t1["code"]
@@ -326,10 +348,14 @@ def test_duplex_mid_stream_abort_on_exception(
                 h.wfile.flush()
                 rob_ref[0].fail_called.wait(timeout=3.0)
                 time.sleep(0.15)
-                h.wfile.write(_sse_tool_chunk('robo.move_pose(xyz=[0.9, 0.9, 0.9])\\n"}'))
+                h.wfile.write(
+                    _sse_tool_chunk('robo.move_pose(xyz=[0.9, 0.9, 0.9])\\n"}')
+                )
             else:
                 h.wfile.write(
-                    _sse_code_chunk('robo.finish(status="success", summary="recovered")\n', "c1")
+                    _sse_code_chunk(
+                        'robo.finish(status="success", summary="recovered")\n', "c1"
+                    )
                 )
             h.wfile.write(b"data: [DONE]\n\n")
             h.wfile.flush()
@@ -355,7 +381,9 @@ def test_duplex_mid_stream_abort_on_exception(
             )
         assert res.stop_reason == "finish"
         assert rob.calls == ["fail_action", "finish:success"]
-        t1 = json.loads((tmp_path / "out_abort" / "stateless" / "turn_0001.json").read_text("utf-8"))
+        t1 = json.loads(
+            (tmp_path / "out_abort" / "stateless" / "turn_0001.json").read_text("utf-8")
+        )
         assert t1["execution"]["exception"] is not None
         assert t1["duplex"]["stream_aborted"] is True
     finally:
@@ -364,7 +392,10 @@ def test_duplex_mid_stream_abort_on_exception(
 
 def test_cli_stateless_backend_stream_validation() -> None:
     parser = argparse.ArgumentParser()
-    apply_stateless_cli_defaults(parser, argparse.Namespace(planner="stateless"), ["--planner", "stateless"])
+    add_stateless_cli_args(parser)
+    apply_stateless_cli_defaults(
+        parser, argparse.Namespace(planner="stateless"), ["--planner", "stateless"]
+    )
     parsed = parser.parse_args([])
     assert parsed.duplex_pipeline is False
     args = argparse.Namespace(
@@ -447,7 +478,12 @@ def test_inter_turn_pipeline_overlaps_multi_act_robopaint_style(
 
     with _sse_server(_handle) as url:
         rob, res, st = _run_loop(
-            tmp_path, monkeypatch, url, name="pipe", move_sleep_s=0.12, duplex_pipeline=True
+            tmp_path,
+            monkeypatch,
+            url,
+            name="pipe",
+            move_sleep_s=0.12,
+            duplex_pipeline=True,
         )
     assert res.stop_reason == "finish"
     assert len(req_times) == 3
@@ -489,12 +525,19 @@ def test_inter_turn_pipeline_discards_on_act_error_and_recovers(
 
     with _sse_server(_handle) as url:
         rob, res, st = _run_loop(
-            tmp_path, monkeypatch, url, name="pipe_err", move_sleep_s=0.15, duplex_pipeline=True
+            tmp_path,
+            monkeypatch,
+            url,
+            name="pipe_err",
+            move_sleep_s=0.15,
+            duplex_pipeline=True,
         )
     assert res.stop_reason == "finish"
     assert "move_pose:[0.9, 0.9, 0.9]" not in rob.calls
     assert "fail_action" in rob.calls and "finish:success" in rob.calls
-    pipe = json.loads((st / "duplex_report.json").read_text("utf-8"))["inter_turn_pipeline"]
+    pipe = json.loads((st / "duplex_report.json").read_text("utf-8"))[
+        "inter_turn_pipeline"
+    ]
     assert spec_started.is_set()
     assert pipe["discarded"] >= 1 and pipe["committed"] == 0
 
@@ -519,7 +562,12 @@ def test_inter_turn_pipeline_discards_on_finish(
         )
     assert res.stop_reason == "finish"
     assert req_count["n"] == 1
-    assert json.loads((st / "duplex_report.json").read_text("utf-8"))["inter_turn_pipeline"]["launched"] == 0
+    assert (
+        json.loads((st / "duplex_report.json").read_text("utf-8"))[
+            "inter_turn_pipeline"
+        ]["launched"]
+        == 0
+    )
 
 
 def test_robopaint_stream_prompt_mentions_incremental_execution() -> None:
@@ -527,7 +575,9 @@ def test_robopaint_stream_prompt_mentions_incremental_execution() -> None:
 
     bundle = build_robopaint_prompt_bundle()
     base = {"policy_mode": "code", "planner": "stateless", "transport": "api"}
-    stream_text = bundle.render("system", variables={**base, "stateless_backend": "stream"})
+    stream_text = bundle.render(
+        "system", variables={**base, "stateless_backend": "stream"}
+    )
     assert "The host executes it only after the model turn ends." not in stream_text
     assert "execute incrementally" in stream_text and "python(code=...)" in stream_text
     api_text = bundle.render("system", variables={**base, "stateless_backend": "api"})
