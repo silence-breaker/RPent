@@ -39,7 +39,7 @@ DEFAULT_CODEX_STREAM_MAX_RETRIES = 0
 STATELESS_BACKENDS = ("codex", "api", "stream")
 _API_LIKE_BACKENDS = frozenset({"api", "stream"})
 STATELESS_TOOL_CHOICES = ("auto", "required", "python")
-DUPLEX_PIPELINE_MODES = ("adaptive", "strict")
+DUPLEX_PIPELINE_MODES = ("off", "adaptive", "strict")
 
 
 def _flag_was_passed(argv: Sequence[str], flag: str) -> bool:
@@ -92,21 +92,11 @@ def add_stateless_cli_args(parser: argparse.ArgumentParser) -> None:
     )
     parser.add_argument(
         "--duplex-pipeline",
-        action=argparse.BooleanOptionalAction,
-        default=False,
-        help=(
-            "Opt-in inter-turn speculative pre-triggering for "
-            "--stateless-backend stream (useful for long-action streams; "
-            "default: disabled)."
-        ),
-    )
-    parser.add_argument(
-        "--duplex-pipeline-mode",
         choices=DUPLEX_PIPELINE_MODES,
-        default="adaptive",
+        default="off",
         help=(
-            "Validation mode for inter-turn speculative turns under "
-            "--stateless-backend stream: adaptive (default) or strict."
+            "Inter-turn speculative pre-trigger mode for --stateless-backend stream: "
+            "off (default), adaptive, or strict."
         ),
     )
     parser.add_argument(
@@ -318,8 +308,6 @@ _STATELESS_ONLY_FLAGS = (
     "--observer-mid-act-confirm-count",
     "--observer-planning-poll-interval-s",
     "--duplex-pipeline",
-    "--no-duplex-pipeline",
-    "--duplex-pipeline-mode",
 )
 
 
@@ -428,16 +416,10 @@ def validate_stateless_args(
         )
     if (
         argv is not None
-        and (
-            _flag_was_passed(argv, "--duplex-pipeline")
-            or _flag_was_passed(argv, "--no-duplex-pipeline")
-            or _flag_was_passed(argv, "--duplex-pipeline-mode")
-        )
+        and _flag_was_passed(argv, "--duplex-pipeline")
         and backend != "stream"
     ):
-        raise ValueError(
-            "--duplex-pipeline/--duplex-pipeline-mode require --stateless-backend stream"
-        )
+        raise ValueError("--duplex-pipeline requires --stateless-backend stream")
     if (
         argv is not None
         and _flag_was_passed(argv, "--codex-stream-max-retries")

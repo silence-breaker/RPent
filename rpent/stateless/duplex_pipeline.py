@@ -246,7 +246,7 @@ class InterTurnSpeculator:
         format_image_label: Callable[[Mapping[str, Any], int], str] | None = None,
     ) -> None:
         if mode not in {"adaptive", "strict"}:
-            raise ValueError(f"unsupported duplex_pipeline_mode: {mode!r}")
+            raise ValueError(f"unsupported duplex_pipeline mode: {mode!r}")
         self._backend = backend
         self.mode = mode
         self._ema_alpha = ema_alpha

@@ -400,8 +400,7 @@ class StatelessCodeLoop(Planner):
         inference_context: InferenceContext | None = None,
         evict_on_turn_end: bool = True,
         auto_bind_observer: bool = True,
-        duplex_pipeline: bool = False,
-        duplex_pipeline_mode: str = "adaptive",
+        duplex_pipeline: str = "off",
     ) -> None:
         if (
             full_feedback_layout is not None
@@ -410,10 +409,8 @@ class StatelessCodeLoop(Planner):
             raise ValueError(
                 f"unsupported full_feedback_layout: {full_feedback_layout!r}"
             )
-        if duplex_pipeline_mode not in {"adaptive", "strict"}:
-            raise ValueError(
-                f"unsupported duplex_pipeline_mode: {duplex_pipeline_mode!r}"
-            )
+        if duplex_pipeline not in {"off", "adaptive", "strict"}:
+            raise ValueError(f"unsupported duplex_pipeline: {duplex_pipeline!r}")
         if max_cells is not None and (type(max_cells) is not int or max_cells < 1):
             raise ValueError("max_cells must be a positive integer or None")
         if type(max_input_tokens) is not int or max_input_tokens < 1:
@@ -469,8 +466,7 @@ class StatelessCodeLoop(Planner):
         self.full_feedback_layout = full_feedback_layout
         self.inference_context = inference_context
         self.evict_on_turn_end = bool(evict_on_turn_end)
-        self.duplex_pipeline = bool(duplex_pipeline)
-        self.duplex_pipeline_mode = duplex_pipeline_mode
+        self.duplex_pipeline = duplex_pipeline
         self._standalone_evict_supported: bool | None = None
         if (
             async_observer is None
@@ -822,12 +818,12 @@ class StatelessCodeLoop(Planner):
 
             duplex_executor = DuplexTurnExecutor(toolkit, stop_event=stop_event)
             duplex_clock = SessionClock()
-            if self.duplex_pipeline and callable(
+            if self.duplex_pipeline != "off" and callable(
                 getattr(self.backend, "start_speculative_turn", None)
             ):
                 speculator = InterTurnSpeculator(
                     self.backend,
-                    mode=self.duplex_pipeline_mode,
+                    mode=self.duplex_pipeline,
                     format_image_label=_format_camera_label,
                 )
 

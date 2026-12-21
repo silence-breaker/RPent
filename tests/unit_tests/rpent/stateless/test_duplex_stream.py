@@ -188,8 +188,7 @@ def _run_loop(
     *,
     name: str,
     move_sleep_s: float = 0.05,
-    duplex_pipeline: bool = False,
-    duplex_pipeline_mode: str = "adaptive",
+    duplex_pipeline: str = "off",
     turn_retry_backoff_s: float = 0.0,
 ) -> tuple[_FakeDuplexRobot, Any, Path]:
     monkeypatch.setattr(logging_module, "_output_dir", tmp_path)
@@ -205,7 +204,6 @@ def _run_loop(
             output_dir=out,
             max_cells=5,
             duplex_pipeline=duplex_pipeline,
-            duplex_pipeline_mode=duplex_pipeline_mode,
             turn_retry_backoff_s=turn_retry_backoff_s,
         )
         res = loop.solve(
@@ -297,7 +295,7 @@ def test_duplex_stateless_loop_overlaps_execution_and_preserves_history(
             loop = StatelessCodeLoop(
                 backend=be, output_dir=tmp_path / "out", max_cells=4
             )
-            assert loop.duplex_pipeline is False
+            assert loop.duplex_pipeline == "off"
             res = loop.solve(
                 system_prompt=_SYS,
                 user_message="Move and finish",
@@ -397,7 +395,7 @@ def test_cli_stateless_backend_stream_validation() -> None:
         parser, argparse.Namespace(planner="stateless"), ["--planner", "stateless"]
     )
     parsed = parser.parse_args([])
-    assert parsed.duplex_pipeline is False
+    assert parsed.duplex_pipeline == "off"
     args = argparse.Namespace(
         planner="stateless",
         stateless_backend="stream",
@@ -416,12 +414,26 @@ def test_cli_stateless_backend_stream_validation() -> None:
             "stateless",
             "--stateless-backend",
             "stream",
+            "--duplex-pipeline",
+            "adaptive",
             "--base-url",
             "http://127.0.0.1:8000/v1",
             "--model",
             "RLinf/Lento-1.0",
         ],
     )
+    with pytest.raises(ValueError, match="requires --stateless-backend stream"):
+        validate_stateless_args(
+            argparse.Namespace(**{**vars(args), "stateless_backend": "api"}),
+            argv=[
+                "--planner",
+                "stateless",
+                "--stateless-backend",
+                "api",
+                "--duplex-pipeline",
+                "adaptive",
+            ],
+        )
 
 
 def test_duplex_consecutive_turns_no_keepalive_retry(
@@ -483,7 +495,7 @@ def test_inter_turn_pipeline_overlaps_multi_act_robopaint_style(
             url,
             name="pipe",
             move_sleep_s=0.12,
-            duplex_pipeline=True,
+            duplex_pipeline="adaptive",
         )
     assert res.stop_reason == "finish"
     assert len(req_times) == 3
@@ -530,7 +542,7 @@ def test_inter_turn_pipeline_discards_on_act_error_and_recovers(
             url,
             name="pipe_err",
             move_sleep_s=0.15,
-            duplex_pipeline=True,
+            duplex_pipeline="adaptive",
         )
     assert res.stop_reason == "finish"
     assert "move_pose:[0.9, 0.9, 0.9]" not in rob.calls
@@ -558,7 +570,7 @@ def test_inter_turn_pipeline_discards_on_finish(
 
     with _sse_server(_handle) as url:
         _, res, st = _run_loop(
-            tmp_path, monkeypatch, url, name="pipe_fin", duplex_pipeline=True
+            tmp_path, monkeypatch, url, name="pipe_fin", duplex_pipeline="adaptive"
         )
     assert res.stop_reason == "finish"
     assert req_count["n"] == 1
