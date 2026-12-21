@@ -338,7 +338,7 @@ def build_planner(
     max_cells: int = 120,
     max_input_tokens: int = 300_000,
     stateless_tool_choice: str | None = None,
-    duplex_pipeline: bool = True,
+    duplex_pipeline: bool = False,
     duplex_pipeline_mode: str = "adaptive",
     turn_retries: int = 3,
     capacity_fast_retries: int | None = None,

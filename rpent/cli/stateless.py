@@ -93,10 +93,11 @@ def add_stateless_cli_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--duplex-pipeline",
         action=argparse.BooleanOptionalAction,
-        default=True,
+        default=False,
         help=(
-            "Enable or disable inter-turn speculative pre-triggering for "
-            "--stateless-backend stream (default: enabled)."
+            "Opt-in inter-turn speculative pre-triggering for "
+            "--stateless-backend stream (useful for long-action tasks like RoboPaint; "
+            "default: disabled)."
         ),
     )
     parser.add_argument(
