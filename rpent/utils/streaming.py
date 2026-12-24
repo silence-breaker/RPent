@@ -68,14 +68,16 @@ class IncrementalStatementParser:
     Strips ``<think>...</think>`` reasoning blocks and Qwen XML ``python(code)``
     envelope tags, latches ``<interrupt>`` control tags across arbitrary chunk
     boundaries, and preserves Python ``<`` comparisons.
+
+    A compound statement ends at the next top-level line, so blank lines and
+    comments inside its body never split it.
     """
 
     def __init__(self) -> None:
         self._buf = ""
         self._lines: list[str] = []
         self._start_t: float | None = None
-        self._held: list[str] | None = None
-        self._held_t: float | None = None
+        self._line_t: float | None = None
         self._in_fence = self._seen_fence = False
         self._in_think = False
         self._interrupt_pending = False
@@ -91,10 +93,7 @@ class IncrementalStatementParser:
     @property
     def unparsed_tail(self) -> str:
         """Return any buffered text not yet emitted as a statement."""
-        parts = (
-            list(self._held or []) + self._lines + ([self._buf] if self._buf else [])
-        )
-        return "".join(parts)
+        return "".join(self._lines) + self._buf
 
     def consume_interrupt(self) -> bool:
         """Return and clear whether an ``<interrupt>`` control tag was observed."""
@@ -112,6 +111,8 @@ class IncrementalStatementParser:
             return []
         out: list[ParsedStatement] = []
         for ch in visible:
+            if not self._buf:
+                self._line_t = now
             self._buf += ch
             if ch != "\n" and self._start_t is None and not ch.isspace():
                 self._start_t = now
@@ -134,8 +135,6 @@ class IncrementalStatementParser:
         if self._buf:
             tail, self._buf = self._buf + "\n", ""
             out.extend(self._process(tail, now))
-        if self._held is not None:
-            out.extend(self._pop_held(now))
         if self._lines:
             src = "".join(self._lines)
             if not src.strip():
@@ -204,7 +203,6 @@ class IncrementalStatementParser:
             return []
         if (
             not self._lines
-            and self._held is None
             and not self._in_fence
             and s.isidentifier()
             and not keyword.iskeyword(s)
@@ -214,52 +212,31 @@ class IncrementalStatementParser:
         if not s or s.startswith("#"):
             if self._lines:
                 self._lines.append(line)
-                return self._eval(now, saw_blank=not s)
-            self._start_t = None
-            return self._pop_held(now) if self._held is not None and not s else []
+            else:
+                self._start_t = None
+            return []
 
         out: list[ParsedStatement] = []
-        if self._held is not None:
-            if _is_cont(line):
-                self._lines, self._start_t = self._held + [line], self._held_t
-                self._held = self._held_t = None
-                return self._eval(now, saw_blank=False)
-            out.extend(self._pop_held(now))
         if self._lines and len(line) == len(line.lstrip()) and not _is_cont(line):
             if self._parse(self._lines) is not None:
                 out.extend(self._pop_stmt(now))
         if not self._lines and self._start_t is None:
-            self._start_t = now
+            self._start_t = self._line_t
         self._lines.append(line)
-        out.extend(self._eval(now, saw_blank=False))
+        tree = self._parse(self._lines)
+        if tree is not None and not isinstance(tree.body[-1], _COMPOUND):
+            out.extend(self._pop_stmt(now))
         return out
 
     def _toggle_fence(self, now: float | None) -> list[ParsedStatement]:
         if not self._in_fence:
             self._lines, self._start_t = [], None
-            self._held, self._held_t = None, None
             self._in_fence = self._seen_fence = True
             return []
         self._in_fence = False
-        out: list[ParsedStatement] = []
-        if self._held is not None:
-            out.extend(self._pop_held(now))
         if self._lines and self._parse(self._lines) is not None:
-            out.extend(self._pop_stmt(now))
-        return out
-
-    def _eval(self, now: float | None, *, saw_blank: bool) -> list[ParsedStatement]:
-        tree = self._parse(self._lines)
-        if tree is None:
-            return []
-        last = tree.body[-1]
-        if isinstance(last, _COMPOUND) and not saw_blank:
-            return []
-        if _needs_lookahead(last):
-            self._held, self._held_t = list(self._lines), self._start_t
-            self._lines, self._start_t = [], None
-            return []
-        return self._pop_stmt(now)
+            return self._pop_stmt(now)
+        return []
 
     def _parse(self, lines: list[str]) -> ast.Module | None:
         src = "".join(lines)
@@ -270,11 +247,6 @@ class IncrementalStatementParser:
         except SyntaxError:
             return None
         return tree if tree.body else None
-
-    def _pop_held(self, dt: float | None) -> list[ParsedStatement]:
-        assert self._held is not None
-        ls, st, self._held, self._held_t = self._held, self._held_t, None, None
-        return self._emit_many("".join(ls), st, dt)
 
     def _pop_stmt(self, dt: float | None) -> list[ParsedStatement]:
         ls, st, self._lines, self._start_t = self._lines, self._start_t, [], None
@@ -288,6 +260,7 @@ class IncrementalStatementParser:
             return [self._emit(src, st, dt)]
         sub = IncrementalStatementParser()
         stmts = sub.feed(inner, now=st) + sub.flush(now=dt)
+        self._lines = sub._lines
         return [self._emit(x.source, st, dt) for x in stmts if x.source.strip()]
 
     def _emit(self, src: str, st: float | None, dt: float | None) -> ParsedStatement:
@@ -537,16 +510,6 @@ def _open_multiline(source: str) -> bool:
     except (tokenize.TokenError, IndentationError):
         return True
     return depth > 0
-
-
-def _needs_lookahead(stmt: ast.stmt) -> bool:
-    if isinstance(stmt, ast.If):
-        return not stmt.orelse or (
-            len(stmt.orelse) == 1 and isinstance(stmt.orelse[0], ast.If)
-        )
-    if isinstance(stmt, (ast.For, ast.AsyncFor, ast.While)):
-        return not stmt.orelse
-    return isinstance(stmt, ast.Try) and not stmt.finalbody
 
 
 def _unwrap_tool_call_code(src: str) -> str | None:

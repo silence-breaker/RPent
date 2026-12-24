@@ -388,6 +388,119 @@ def test_duplex_mid_stream_abort_on_exception(
         pol.close()
 
 
+def test_blank_line_inside_a_loop_runs_the_whole_program(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    code = (
+        "for z in [0.1, 0.2]:\n"
+        "    robo.move_pose(xyz=[0.0, 0.0, z])\n"
+        "\n"
+        "    robo.move_pose(xyz=[0.5, 0.0, z])\n"
+        'robo.finish(status="success", summary="stacked")'
+    )
+
+    def _handle(h: BaseHTTPRequestHandler, idx: int, body: dict[str, Any]) -> None:
+        del idx, body
+        _send_sse_headers(h)
+        h.wfile.write(_sse_code_chunk(code, "c0") + b"data: [DONE]\n\n")
+        h.wfile.flush()
+
+    with _sse_server(_handle) as url:
+        rob, res, st = _run_loop(tmp_path, monkeypatch, url, name="blank_line")
+    assert res.stop_reason == "finish"
+    assert rob.calls == [
+        "move_pose:[0.0, 0.0, 0.1]",
+        "move_pose:[0.5, 0.0, 0.1]",
+        "move_pose:[0.0, 0.0, 0.2]",
+        "move_pose:[0.5, 0.0, 0.2]",
+        "finish:success",
+    ]
+    assert json.loads((st / "turn_0001.json").read_text("utf-8"))["code"] == code
+
+
+@pytest.mark.parametrize("duplex_pipeline", ["off", "adaptive"])
+@pytest.mark.parametrize(
+    ("broken", "error_type"),
+    [
+        ("robo.move_pose(xyz=[0.4, 0.5, 0.6)", "SyntaxError"),
+        ("    robo.move_pose(xyz=[0.4, 0.5, 0.6])", "IndentationError"),
+    ],
+)
+def test_code_that_does_not_parse_is_reported_to_the_model(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    broken: str,
+    error_type: str,
+    duplex_pipeline: str,
+) -> None:
+    code = f"robo.move_pose(xyz=[0.1, 0.2, 0.3])\nheight = 0.6\n{broken}"
+
+    def _handle(h: BaseHTTPRequestHandler, idx: int, body: dict[str, Any]) -> None:
+        del idx
+        told = error_type in json.dumps(body["messages"])
+        reply = 'robo.finish(status="success")' if told else code
+        _send_sse_headers(h)
+        try:
+            h.wfile.write(_sse_code_chunk(reply, "c0") + b"data: [DONE]\n\n")
+            h.wfile.flush()
+        except OSError:
+            return
+
+    with _sse_server(_handle) as url:
+        rob, res, st = _run_loop(
+            tmp_path,
+            monkeypatch,
+            url,
+            name="broken",
+            duplex_pipeline=duplex_pipeline,
+        )
+    assert res.stop_reason == "finish"
+    assert rob.calls == ["move_pose:[0.1, 0.2, 0.3]", "finish:success"]
+    t1 = json.loads((st / "turn_0001.json").read_text("utf-8"))
+    assert t1["code"] == code
+    assert t1["execution"]["exception"]["type"] == error_type
+
+
+def test_program_without_a_streamed_statement_runs_whole(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    code = 'summary = "<think>"\nrobo.finish(status="success", summary=summary)'
+
+    def _handle(h: BaseHTTPRequestHandler, idx: int, body: dict[str, Any]) -> None:
+        del idx, body
+        _send_sse_headers(h)
+        h.wfile.write(_sse_code_chunk(code, "c0") + b"data: [DONE]\n\n")
+        h.wfile.flush()
+
+    with _sse_server(_handle) as url:
+        rob, res, st = _run_loop(tmp_path, monkeypatch, url, name="whole")
+    assert res.stop_reason == "finish"
+    assert rob.calls == ["finish:success"]
+    t1 = json.loads((st / "turn_0001.json").read_text("utf-8"))
+    assert t1["execution"]["exception"] is None
+
+
+def test_reply_cut_by_the_token_limit_stops_as_truncated(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def _handle(h: BaseHTTPRequestHandler, idx: int, body: dict[str, Any]) -> None:
+        del idx, body
+        _send_sse_headers(h)
+        h.wfile.write(
+            _sse_tool_chunk(
+                '{"code": "robo.move_pose(xyz=[0.1, ', call_id="c0", name="python"
+            )
+        )
+        end = {"choices": [{"delta": {}, "finish_reason": "length"}]}
+        h.wfile.write(f"data: {json.dumps(end)}\n\ndata: [DONE]\n\n".encode("utf-8"))
+        h.wfile.flush()
+
+    with _sse_server(_handle) as url:
+        rob, res, _ = _run_loop(tmp_path, monkeypatch, url, name="truncated")
+    assert res.stop_reason == "response_truncated"
+    assert rob.calls == []
+
+
 def test_cli_stateless_backend_stream_validation() -> None:
     parser = argparse.ArgumentParser()
     add_stateless_cli_args(parser)

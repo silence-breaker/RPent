@@ -695,6 +695,12 @@ class _SseParseState:
                 flushed.extend(self.coalescer.push(item))
             flushed.extend(self.coalescer.flush())
             tail = flushed
+        index = len(self.dispatched_sources) + len(tail)
+        if index and (rest := self.parser.unparsed_tail.rstrip()):
+            # The loop runs a program whole only if no statement was streamed.
+            # Otherwise run the rest here, indentation included, so that the
+            # model sees its syntax error.
+            tail.append(ParsedStatement(index, rest, done_t=stream_done_t))
         if tail:
             self._emit(tail, True, abort_ev, cancel_ev, dispatch_fn)
 
